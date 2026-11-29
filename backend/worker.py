@@ -153,23 +153,127 @@ def _encode_stems_parallel_vbr(
                 pass
 
 
+def _compact_enumerated_list_line(line: str, max_items: int = 4) -> str:
+    """Compact long comma-separated enumerations (e.g., yt-dlp's 200-country geo-block list) while keeping head + count."""
+    if len(line) <= 220 or line.count(",") < 8:
+        return line
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 9:
+        return line
+    trailing = "." if line.rstrip().endswith(".") else ""
+    head = ", ".join(parts[:max_items])
+    return f"{head}, ... (+{len(parts) - max_items} more){trailing}"
+
+
+def summarize_worker_stderr(stderr_text: str, max_chars: int = 1200) -> str:
+    """Summarize worker stderr while preserving BOTH error headers/tracebacks and final exception lines.
+
+    Unlike raw tail slicing (`stderr[-1500:]`), this compacts giant comma-separated lists (such as yt-dlp's
+    200+ country geo-restriction dump), removes verbatim duplicates, and preserves head + tail on overflow.
+    """
+    raw = (stderr_text or "").strip()
+    if not raw:
+        return ""
+    lines: list[str] = []
+    seen: set[str] = set()
+    for raw_ln in raw.splitlines():
+        ln = _compact_enumerated_list_line(raw_ln.strip())
+        if not ln:
+            continue
+        if ln in seen:
+            continue
+        seen.add(ln)
+        lines.append(ln)
+    joined = "\n".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+    if max_chars < 120:
+        return joined[:max_chars]
+    half = (max_chars - 44) // 2
+    omitted = len(joined) - (half * 2)
+    return f"{joined[:half].rstrip()}\n... [truncated {omitted} chars] ...\n{joined[-half:].lstrip()}"
+
+
+def classify_worker_error(raw_exc: object) -> tuple[str, str, bool]:
+    """Classify worker/yt-dlp failures into (category, user_message, expected_rejection).
+
+    expected_rejection=True denotes external YouTube/video policy limits (geo-block, private/deleted,
+    age gate, live stream, >15min limit) that are NOT backend bugs and should log as WARNING rather than
+    triggering system error alerts.
+    """
+    raw = str(raw_exc or "").strip()
+    low = raw.lower()
+
+    # Check age restriction BEFORE generic "sign in to confirm" (YouTube age errors start with "Sign in to confirm your age")
+    if "sign in to confirm your age" in low or (
+        "age" in low and any(k in low for k in ("confirm", "restrict", "inappropriate"))
+    ):
+        return ("age_restricted", "此影片有年齡限制，暫時無法處理（請轉唱其他版本）", True)
+
+    if any(
+        k in low
+        for k in (
+            "not made this video available in your country",
+            "not available in your country",
+            "blocked it in your country",
+            "geo-restricted",
+            "geo restricted",
+            "georestricted",
+            "you might want to use a vpn or a proxy",
+        )
+    ):
+        return ("geo_restricted", "此影片受地區限制（未開放目前地區觀看），請轉唱其他版本", True)
+
+    if any(k in low for k in ("sign in to confirm", "not a bot", "use --cookies", "cookies are no longer valid")):
+        return ("bot_check", "此影片需要 YouTube 驗證，暫時無法處理（請稍後再試或轉唱其他版本）", False)
+
+    if (
+        "唔支援直播" in raw
+        or "live event will begin" in low
+        or "premieres in" in low
+        or "this live stream recording is not available" in low
+        or ("live" in low and ("stream" in low or "offline" in low))
+    ):
+        return ("live_stream", "唔支援直播或尚未首播影片，請揀選一般 MV 或歌曲", True)
+
+    if "超過 15 分鐘" in raw:
+        return ("duration_limit", raw, True)
+
+    if any(
+        k in low
+        for k in (
+            "video unavailable",
+            "this video is unavailable",
+            "private video",
+            "this video is private",
+            "members-only",
+            "available to this channel's members",
+            "join this channel",
+            "copyright",
+            "has been removed",
+            "removed by the uploader",
+            "no longer available",
+            "account associated with this video has been terminated",
+            "not available in this app",
+        )
+    ):
+        return ("unavailable", "此影片已被刪除、設為私人／會員限定或版權封鎖，請轉唱其他版本", True)
+
+    if "搵唔到 ffmpeg" in low:
+        return ("ffmpeg_missing", raw, False)
+    if "ai 輸出音軌不完整" in low or "vbr 編碼失敗" in low:
+        return ("incomplete_stems", raw, False)
+    if "out of memory" in low:
+        return ("oom", "伺服器記憶體暫時緊張，請稍後再試", False)
+    if "http error 429" in low or "too many requests" in low:
+        return ("rate_limited", "YouTube 暫時限制連線次數，請稍後再試", False)
+
+    return ("unknown", "暫時無法處理此影片，請稍後再試", False)
+
+
 def friendly_error_message(exc: Exception) -> str:
     """Convert raw yt-dlp / PyTorch / OS exceptions into clean user-facing Cantonese messages."""
-    raw = str(exc or "").strip()
-    low = raw.lower()
-    if any(k in low for k in ("sign in to confirm", "not a bot", "use --cookies")):
-        return "此影片需要 YouTube 驗證，暫時無法處理（請稍後再試或轉唱其他版本）"
-    if "age" in low and ("confirm" in low or "restrict" in low or "sign in" in low):
-        return "此影片有年齡限制，暫時無法處理"
-    if any(k in low for k in ("video unavailable", "private video", "members-only", "copyright")):
-        return "此影片無法讀取或已被設為私人／受地區限制"
-    if "live" in low and ("唔支援" in raw or "stream" in low):
-        return "唔支援直播影片，請揀選一般 MV 或歌曲"
-    if "超過 15 分鐘" in raw or "搵唔到 ffmpeg" in low or "ai 輸出音軌不完整" in low:
-        return raw
-    if "out of memory" in low:
-        return "伺服器記憶體暫時緊張，請稍後再試"
-    return "暫時無法處理此影片，請稍後再試"
+    return classify_worker_error(exc)[1]
 
 
 from atomic_io import write_json_atomic
@@ -661,13 +765,16 @@ def main() -> int:
         print(f"[Worker] {y_exc}", file=sys.stderr, flush=True)
         return 2
     except Exception as exc:
-        clean_msg = friendly_error_message(exc)
+        err_cat, clean_msg, is_expected = classify_worker_error(exc)
         update(
             status="error",
             error=clean_msg,
+            error_category=err_cat,
+            expected_rejection=is_expected,
             stage_text=f"處理失敗：{clean_msg}",
         )
-        print(f"[Worker Error] {exc}", file=sys.stderr, flush=True)
+        tag = "[Worker Rejected]" if is_expected else "[Worker Error]"
+        print(f"{tag} ({err_cat}) {summarize_worker_stderr(str(exc), max_chars=800)}", file=sys.stderr, flush=True)
         return 1
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

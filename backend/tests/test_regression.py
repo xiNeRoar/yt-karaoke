@@ -2114,6 +2114,136 @@ def test_gate5_yrc_quality_and_dual_track_duet_invariants() -> None:
     print("[PASS] Gate 5 YRC word quality, HK KTV speaker color-coding (incl. F0/paren tags/cross-song isolation), MC banter filter & Dual-Track Counterpoint")
 
 
+def test_worker_error_classification_and_stderr_summary() -> None:
+    import re
+    import types
+    import separator as sep
+    import worker as wk
+
+    # 1) Geo-restriction with 200+ country dump MUST classify as geo_restricted (expected_rejection=True)
+    countries = ", ".join(f"Country{i}" for i in range(210))
+    geo_err = (
+        "ERROR: [youtube] lYEK3z0-pr4: The uploader has not made this video available in your country\n"
+        f"This video is available in {countries}.\n"
+        "You might want to use a VPN or a proxy server (with --proxy) to workaround."
+    )
+    cat, msg, is_exp = wk.classify_worker_error(geo_err)
+    assert cat == "geo_restricted" and is_exp is True, f"Geo error misclassified: {(cat, msg, is_exp)}"
+    assert "地區限制" in msg and "請稍後再試" not in msg, f"Geo message encourages retry spam: {msg}"
+    assert wk.friendly_error_message(RuntimeError(geo_err)) == msg
+
+    # Copyright-in-country variant
+    c_geo, _, exp_geo = wk.classify_worker_error(
+        "ERROR: [youtube] abc: This video contains content from SME, who has blocked it in your country on copyright grounds"
+    )
+    assert c_geo == "geo_restricted" and exp_geo is True
+
+    # 2) Age restriction MUST NOT be misclassified as bot_check even though both start with "Sign in to confirm"
+    c_age, m_age, exp_age = wk.classify_worker_error(
+        "ERROR: [youtube] xyz: Sign in to confirm your age. This video may be inappropriate for some users."
+    )
+    assert c_age == "age_restricted" and exp_age is True and "年齡限制" in m_age
+
+    # 3) Bot check / cookie expiry MUST stay expected_rejection=False so [ERROR] alerts still fire!
+    c_bot, m_bot, exp_bot = wk.classify_worker_error(
+        "ERROR: [youtube] eu47: Sign in to confirm you’re not a bot. Use --cookies-from-browser for authentication."
+    )
+    assert c_bot == "bot_check" and exp_bot is False and "YouTube 驗證" in m_bot
+
+    # 4) Other expected video limits vs real runtime failures
+    assert wk.classify_worker_error("ERROR: Private video. Sign in if you've been granted access")[0::2] == ("unavailable", True)
+    assert wk.classify_worker_error("ERROR: Premieres in 45 minutes")[0::2] == ("live_stream", True)
+    assert wk.classify_worker_error("影片長度超過 15 分鐘（46 分鐘），為保護磁碟同資源已暫停處理。")[0::2] == ("duration_limit", True)
+    assert wk.classify_worker_error("torch.OutOfMemoryError: CUDA out of memory")[0::2] == ("oom", False)
+    assert wk.classify_worker_error("RuntimeError: unexpected failure")[0::2] == ("unknown", False)
+
+    # 5) summarize_worker_stderr compacts 200-country dump & preserves BOTH header and tail (never tail-only slice!)
+    raw_stderr = (
+        "[Worker] yt-dlp init vid=lYEK3z0-pr4 auth=cookies.txt js=['deno']\n"
+        f"{geo_err}\n"
+        f"[Worker Rejected] (geo_restricted) {geo_err}\n"
+    )
+    summary = wk.summarize_worker_stderr(raw_stderr, max_chars=900)
+    assert len(summary) <= 900, f"Summary exceeded max_chars: {len(summary)}"
+    assert "The uploader has not made this video available in your country" in summary, f"Lost error header: {summary}"
+    assert "(+206 more)" in summary, f"Country list was not compacted: {summary}"
+    assert "You might want to use a VPN or a proxy server" in summary, f"Lost error tail: {summary}"
+
+    long_tb = "Traceback (most recent call last):\n  File \"worker.py\", line 10, in main\n" + (
+        "\n".join(f"progress line {i} " + ("x" * 40) for i in range(60))
+    ) + "\nRuntimeError: fatal backend crash"
+    tb_sum = wk.summarize_worker_stderr(long_tb, max_chars=600)
+    assert "Traceback (most recent call last):" in tb_sum and "RuntimeError: fatal backend crash" in tb_sum, tb_sum
+
+    # 6) separator.py uses summarize_worker_stderr (zero raw stderr[-1500:] tail slicing) & logs expected rejections as WARNING
+    sep_src = (BACKEND / "separator.py").read_text(encoding="utf-8")
+    assert "[-1500:]" not in sep_src and "[-400:]" not in sep_src, "separator.py still has raw tail-only stderr slicing!"
+    assert "summarize_worker_stderr" in sep_src and "classify_worker_error" in sep_src
+
+    # End-to-end _run_worker_subprocess classification test (geo-block -> warning, bot-check -> error)
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        fake_mgr = sep.KaraokeSeparatorManager.__new__(sep.KaraokeSeparatorManager)
+        fake_mgr._lock = threading.RLock()
+        fake_mgr._worker_lock = threading.Lock()
+        fake_mgr._active_procs = {}
+        fake_mgr._queued_keys = {"lYEK3z0-pr4__pure", "botvid12345__pure"}
+        fake_mgr.device_mode = "auto"
+        fake_mgr.cache_dir = tdir / "cache"
+        fake_mgr.cache_dir.mkdir(parents=True, exist_ok=True)
+        logs: list[tuple[str, str, str]] = []
+        fake_mgr.log = types.SimpleNamespace(
+            info=lambda c, m: logs.append(("INFO", c, m)),
+            warning=lambda c, m: logs.append(("WARNING", c, m)),
+            error=lambda c, m: logs.append(("ERROR", c, m)),
+            trigger_sync_async=lambda: None,
+        )
+
+        orig_popen = sep.subprocess.Popen
+        orig_gpu = sep.query_nvidia_gpu
+        orig_jobs_dir = sep.JOBS_DIR
+        try:
+            sep.JOBS_DIR = tdir / "jobs"
+            sep.JOBS_DIR.mkdir(parents=True, exist_ok=True)
+            sep.query_nvidia_gpu = lambda: (False, "CPU Only", 0.0, 0.0)
+
+            def _make_fake_proc(stderr_payload: str):
+                class _FakeProc:
+                    def __init__(self, *a, **kw):
+                        self.returncode = 1
+                    def communicate(self, timeout=None):
+                        return ("", stderr_payload)
+                    def kill(self):
+                        pass
+                return _FakeProc
+
+            # Case A: geo-restricted -> WARNING (no [ERROR] / [Worker Error]) + clean status_file
+            sf_geo = sep.JOBS_DIR / "lYEK3z0-pr4__pure.json"
+            sep.subprocess.Popen = _make_fake_proc(raw_stderr)
+            fake_mgr._run_worker_subprocess("lYEK3z0-pr4", "pure", "https://www.youtube.com/watch?v=lYEK3z0-pr4", sf_geo)
+            geo_status = json.loads(sf_geo.read_text(encoding="utf-8"))
+            assert geo_status["status"] == "error" and geo_status["error_category"] == "geo_restricted"
+            assert geo_status["expected_rejection"] is True and "地區限制" in geo_status["error"]
+            assert any(lvl == "WARNING" and "lYEK3z0-pr4" in m and "not made this video available in your country" in m for lvl, _, m in logs), logs
+            assert not any(lvl == "ERROR" for lvl, _, _ in logs), f"Geo rejection logged as ERROR: {logs}"
+            assert not any(re.search(r"\[(ERROR|Worker Error)\]", m, re.IGNORECASE) for _, _, m in logs), logs
+
+            # Case B: bot_check -> ERROR (must still trigger error log + alert)
+            logs.clear()
+            sf_bot = sep.JOBS_DIR / "botvid12345__pure.json"
+            sep.subprocess.Popen = _make_fake_proc("ERROR: [youtube] botvid12345: Sign in to confirm you're not a bot")
+            fake_mgr._run_worker_subprocess("botvid12345", "pure", "https://www.youtube.com/watch?v=botvid12345", sf_bot)
+            bot_status = json.loads(sf_bot.read_text(encoding="utf-8"))
+            assert bot_status["error_category"] == "bot_check" and bot_status["expected_rejection"] is False
+            assert any(lvl == "ERROR" and "botvid12345" in m for lvl, _, m in logs), logs
+        finally:
+            sep.subprocess.Popen = orig_popen
+            sep.query_nvidia_gpu = orig_gpu
+            sep.JOBS_DIR = orig_jobs_dir
+
+    print("[PASS] Worker error classification (geo/age/bot/unavailable), stderr summarization & WARNING-vs-ERROR routing")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -2139,6 +2269,7 @@ def main() -> int:
     test_multilingual_p0_and_p1_invariants()
     test_storage_and_gateway_resilience()
     test_lock_heartbeat_during_queue_wait()
+    test_worker_error_classification_and_stderr_summary()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

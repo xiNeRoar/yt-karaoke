@@ -13,6 +13,7 @@ from atomic_io import acquire_lock_with_heartbeat as _acquire_lock_with_heartbea
 from atomic_io import write_json_atomic as _write_json_atomic
 from logger import CloudSyncedLogger
 from storage import GoogleDriveStorage, find_rclone_exe
+from worker import classify_worker_error, summarize_worker_stderr
 
 MODELS: Dict[str, Dict[str, str]] = {
     "pure": {
@@ -308,7 +309,7 @@ class KaraokeSeparatorManager:
                     self._hq_upgrade_backoff[key] = time.time() + 21600
                 self.log.warning(
                     "HQUpgrade",
-                    f"Upgrade skipped for {vid} ({mode}, rc={proc.returncode}), retry in 6h: {(stderr_text or '')[-400:]}",
+                    f"Upgrade skipped for {vid} ({mode}, rc={proc.returncode}), retry in 6h: {summarize_worker_stderr(stderr_text or '', max_chars=400)}",
                 )
                 return False
 
@@ -768,7 +769,7 @@ class KaraokeSeparatorManager:
                     _, stderr_text = proc.communicate()
                     self.log.error(
                         "Separate",
-                        f"Worker timeout ({video_id}, {mode}) after 600s | stderr: {(stderr_text or '')[-1500:]}",
+                        f"Worker timeout ({video_id}, {mode}) after 600s | stderr: {summarize_worker_stderr(stderr_text or '', max_chars=1200)}",
                     )
                     raise RuntimeError("處理逾時（超過 10 分鐘），已自動中止保護系統資源。")
                 finally:
@@ -777,22 +778,36 @@ class KaraokeSeparatorManager:
 
                 if proc.returncode != 0:
                     cur = self._read_job_status(video_id, mode) or {}
+                    stderr_summary = summarize_worker_stderr(stderr_text or "", max_chars=1200)
+                    cls_cat, cls_msg, cls_expected = classify_worker_error(stderr_text or "")
+                    err_cat = str(cur.get("error_category") or cls_cat)
+                    is_expected = bool(cur["expected_rejection"]) if "expected_rejection" in cur else cls_expected
+                    user_msg = str(cur.get("error") or cls_msg)
                     if cur.get("status") != "error":
                         cur.update(
                             {
                                 "video_id": video_id,
                                 "mode": mode,
                                 "status": "error",
-                                "error": "暫時無法處理此影片，請稍後再試",
-                                "stage_text": "處理失敗：暫時無法處理此影片，請稍後再試",
+                                "error": user_msg,
+                                "error_category": err_cat,
+                                "expected_rejection": is_expected,
+                                "stage_text": f"處理失敗：{user_msg}",
                                 "updated_at": time.time(),
                             }
                         )
                         _write_json_atomic(status_file, cur)
-                    self.log.error(
-                        "Separate",
-                        f"Worker failed ({video_id}, {mode}, rc={proc.returncode}): {(stderr_text or '')[-1500:]}",
-                    )
+                    if is_expected:
+                        safe_detail = stderr_summary.replace("[Worker Error]", "[Worker]")
+                        self.log.warning(
+                            "Separate",
+                            f"Rejected ({video_id}, {mode}, reason={err_cat}): {user_msg} | {safe_detail}",
+                        )
+                    else:
+                        self.log.error(
+                            "Separate",
+                            f"Worker failed ({video_id}, {mode}, rc={proc.returncode}): {stderr_summary}",
+                        )
                     return
 
                 # Zero-wait instant play: mark 'ready' immediately (serving straight from fast local NVMe SSD!)
@@ -1396,7 +1411,7 @@ class KaraokeSeparatorManager:
                     stderr_text, _ = proc.communicate()
                     self.log.error(
                         "Lyrics",
-                        f"Worker timeout ({video_id}) after {lyrics_timeout}s | stderr: {(stderr_text or '')[-1500:]}",
+                        f"Worker timeout ({video_id}) after {lyrics_timeout}s | stderr: {summarize_worker_stderr(stderr_text or '', max_chars=1200)}",
                     )
                     raise RuntimeError("歌詞生成逾時")
                 finally:
@@ -1479,7 +1494,7 @@ class KaraokeSeparatorManager:
                     if proc.returncode != 0:
                         self.log.error(
                             "Lyrics",
-                            f"Worker failed ({video_id}, rc={proc.returncode}): {(stderr_text or '')[-1500:]}",
+                            f"Worker failed ({video_id}, rc={proc.returncode}): {summarize_worker_stderr(stderr_text or '', max_chars=1200)}",
                         )
                     else:
                         self.log.error("Lyrics", f"Worker exited 0 without output ({video_id})")
