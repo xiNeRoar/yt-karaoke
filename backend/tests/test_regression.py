@@ -2244,6 +2244,190 @@ def test_worker_error_classification_and_stderr_summary() -> None:
     print("[PASS] Worker error classification (geo/age/bot/unavailable), stderr summarization & WARNING-vs-ERROR routing")
 
 
+def test_full_catalog_audit_structural_invariants() -> None:
+    """Lock in all 8 structural root-cause fixes discovered during the full 89-song catalog audit."""
+    import numpy as np
+    import lyrics_worker as lw
+    import separator as sep
+
+    # 1) HTML tags, CC stage cues, and unmatched/lenticular brackets (backend)
+    sub_san = lw._sanitize_subtitle_lines([
+        {"start": 1.0, "end": 3.0, "text": "<b>突然望鏡中 垂頭擺尾是誰</b>", "words": []},
+        {"start": 3.5, "end": 6.0, "text": "[MALE VOICE] WHEN I WAS 16 MY FATHER SAID:", "words": []},
+        {"start": 6.5, "end": 9.0, "text": "【這個白痴受你矇騙亦可以", "words": []},
+        {"start": 9.5, "end": 12.0, "text": "(Embrace your nightmare in the dark", "words": []},
+        {"start": 12.5, "end": 15.0, "text": "Now here let's start to face My Heart)", "words": []},
+    ])
+    assert sub_san is not None and len(sub_san) == 5, sub_san
+    assert sub_san[0]["text"] == "突然望鏡中 垂頭擺尾是誰", sub_san[0]
+    assert sub_san[1]["text"] == "WHEN I WAS 16 MY FATHER SAID:", sub_san[1]
+    assert sub_san[2]["text"] == "這個白痴受你矇騙亦可以", sub_san[2]
+    assert sub_san[3]["text"] == "Embrace your nightmare in the dark", sub_san[3]
+    assert sub_san[4]["text"] == "Now here let's start to face My Heart", sub_san[4]
+    # Balanced inline duet parens MUST remain 100% intact
+    assert lw._clean_inline_lyric_markup("合：冰島（福島）某地方") == "合：冰島（福島）某地方"
+
+    # 2) Compound bilingual & parenthesized production credits (CREDIT_LINE_RE + output gate)
+    for cred in (
+        "( Vocal )：Gary Tong",
+        "( Electric Guitar )：MJ Tam",
+        "混音工程師 Mixing Engineer：SSimon Li at nOiz",
+        "編曲 Arranger : Palmtrees / Tat Tong 唐達",
+        "製作人Producer : Tat Tong 唐達",
+        "母帶後期工程師 Mastering Engineer : Randy Merrill",
+    ):
+        assert lw.CREDIT_LINE_RE.match(cred), f"CREDIT_LINE_RE missed credit line: {cred!r}"
+    for real_lyric in (
+        "突然望鏡中 垂頭擺尾是誰",
+        "WHEN I WAS 16 MY FATHER SAID:",
+        "To hug someone to kiss someone",
+        "男：唯獨壯烈離座 女：難道抱着殘像",
+    ):
+        assert not lw.CREDIT_LINE_RE.match(real_lyric), f"CREDIT_LINE_RE false-matched real lyric: {real_lyric!r}"
+
+    san_out = lw._sanitize_lyric_lines_output([
+        {"start": 10.0, "end": 13.0, "text": "<b>第一句歌詞?</b>", "words": [{"start": 10.0, "end": 13.0, "word": "<b>第一句歌詞?</b>"}]},
+        {"start": 14.0, "end": 17.0, "text": "第二句歌詞", "words": [{"start": 14.0, "end": 17.0, "word": "第二句歌詞"}]},
+        {"start": 18.0, "end": 21.0, "text": "第三句歌詞", "words": [{"start": 18.0, "end": 21.0, "word": "第三句歌詞"}]},
+        {"start": 22.0, "end": 25.0, "text": "( Vocal )：Gary Tong", "words": [{"start": 22.0, "end": 25.0, "word": "Gary"}]},
+        {"start": 26.0, "end": 29.0, "text": "混音工程師 Mixing Engineer：Simon Li", "words": [{"start": 26.0, "end": 29.0, "word": "Simon"}]},
+    ])
+    assert [x["text"] for x in san_out] == ["第一句歌詞", "第二句歌詞", "第三句歌詞"], san_out
+
+    # 3) Collab artist deduplication & post-bracket clauses (_is_collab_duet_title)
+    assert lw._is_collab_duet_title("Merry Go Round LUV TOWN, LUV TOWN", "LUV TOWN, LUV TOWN") is False
+    assert lw._is_collab_duet_title("Sam Smith - Dancing With A Stranger") is False
+    assert lw._is_collab_duet_title("The Single《The Best Is Yet To Come》6號@RubberdBand & Alan 布志綸") is True
+    assert lw._is_collab_duet_title("《CHILL CLUB》小肥 X J.Arie《逼得寵物太緊》") is True
+
+    # 4) 2-char CJK mid-clause substring guard when artist does NOT match (_track_matches_title)
+    assert lw._track_matches_title(
+        "秘密",
+        "某說唱歌手",
+        "中文字幕・美國亞裔流行音樂人 keshi x MINDSET 節目訪談揭露最深秘密・Revealing My Deepest Secrets",
+    ) == 0.0
+    assert lw._track_matches_title("秘密", "某歌手", "素人翻唱《秘密》Live") > 1.0
+    assert lw._track_matches_title("十年", "陳奕迅", "陳奕迅 - 十年 Official MV") > 1.5
+
+    # 5) Single-line un-parenthesized 2-speaker duet ('男：Lead 女：Counter') & 5-char mid-line paren ('合：冰島（福島）某地方')
+    def _mock_align(txt_s: str, ws: float, we: float, nb: float):
+        toks = lw._tokenize_line_for_ctc(txt_s)
+        dur = max(0.3, min(we, nb) - ws)
+        step_w = dur / max(1, len(toks))
+        return (
+            [{"word": tk, "start": round(ws + k * step_w, 3), "end": round(ws + (k + 1) * step_w, 3)} for k, tk in enumerate(toks)],
+            0.35,
+            0.35,
+        )
+
+    duet_in = [
+        {
+            "start": 10.0,
+            "end": 12.1,
+            "text": "男：唯獨壯烈離座 女：難道抱着殘像",
+            "words": _mock_align("男：唯獨壯烈離座 女：難道抱着殘像", 10.0, 12.1, 12.2)[0],
+        },
+        {
+            "start": 12.2,
+            "end": 15.8,
+            "text": "合：冰島（福島）某地方",
+            "words": _mock_align("合：冰島（福島）某地方", 12.2, 15.8, 16.0)[0],
+        },
+    ]
+    exp_duet, n_pairs = lw._expand_and_align_duet_counterpoint(duet_in, 20.0, 0.0, _mock_align, title_hint="麥浚龍 X 謝安琪 羅生門")
+    assert n_pairs == 2 and len(exp_duet) == 4, (n_pairs, exp_duet)
+    norm_duet = lw._normalize_duet_speakers_and_clean_text(exp_duet)
+    assert [(x["text"], x.get("speaker"), x.get("duet_track")) for x in norm_duet] == [
+        ("唯獨壯烈離座", "male", "lead"),
+        ("難道抱着殘像", "female", "counter"),
+        ("冰島某地方", "all", "lead"),
+        ("福島", "all", "counter"),
+    ], norm_duet
+
+    # 6) Acoustic mid-word silence decay trim & interlude line splitter (_trim_and_split_interlude_spanning_lines)
+    # 20ms dB profile: active (-20 dB) everywhere except 10.0s..28.0s (-65 dB silent solo)
+    db20_sim = np.full(2000, -20.0, dtype=np.float32)
+    db20_sim[500:1400] = -65.0  # 10.0s .. 28.0s pure silence
+    hog_lines = [{
+        "start": 7.0,
+        "end": 30.0,
+        "text": "得過且過的屈居 不進則退",
+        "words": [
+            {"word": "得", "start": 7.0, "end": 7.4},
+            {"word": "過", "start": 7.4, "end": 7.8},
+            {"word": "且", "start": 7.8, "end": 8.2},
+            {"word": "過", "start": 8.2, "end": 8.6},
+            {"word": "的", "start": 8.6, "end": 9.0},
+            {"word": "屈", "start": 9.0, "end": 9.4},
+            {"word": "居", "start": 9.4, "end": 28.1},  # Stretched across 18s silent break!
+            {"word": "不", "start": 28.1, "end": 28.5},
+            {"word": "進", "start": 28.5, "end": 28.9},
+            {"word": "則", "start": 28.9, "end": 29.3},
+            {"word": "退", "start": 29.3, "end": 30.0},
+        ],
+    }, {
+        # Sustained 4.5s rock note with continuous active vocal energy MUST NOT be trimmed!
+        "start": 31.0,
+        "end": 35.5,
+        "text": "Yeah",
+        "words": [{"word": "Yeah", "start": 31.0, "end": 35.5}],
+    }]
+    split_res = lw._trim_and_split_interlude_spanning_lines(hog_lines, db20_sim, -40.0)
+    assert len(split_res) == 3, split_res
+    assert split_res[0]["text"] == "得過且過的屈居" and split_res[0]["end"] <= 10.3, split_res[0]
+    assert split_res[1]["text"] == "不進則退" and split_res[1]["start"] >= 28.0, split_res[1]
+    assert split_res[2]["words"][0]["end"] == 35.5, split_res[2]
+
+    # 7) _build_ctc_blocks mid-phrase 65s guard & manager.clear_lyrics_mem_cache()
+    cont_lines = [{"start": float(k * 3), "end": float(k * 3 + 2.92), "text": f"連續歌詞第{k}行"} for k in range(26)]
+    blks = lw._build_ctc_blocks(cont_lines, interlude_gap=3.0, max_span_sec=65.0)
+    # 26 lines * 3s = 78s (<95s) with 0.08s gaps -> MUST stay 1 unbroken block instead of slicing mid-chorus at 65s!
+    assert len(blks) == 1, blks
+
+    mgr_m = sep.KaraokeSeparatorManager.__new__(sep.KaraokeSeparatorManager)
+    mgr_m._lock = threading.RLock()
+    mgr_m._lyrics_mem_cache = sep.OrderedDict([("vid1", {"lines": [1]}), ("vid2", {"lines": [2]})])
+    mgr_m._lyrics_gdrive_missing = {"vid3": 123.0}
+    assert mgr_m.clear_lyrics_mem_cache("vid1") == 1 and "vid1" not in mgr_m._lyrics_mem_cache and "vid2" in mgr_m._lyrics_mem_cache
+    assert mgr_m.clear_lyrics_mem_cache() == 1 and len(mgr_m._lyrics_mem_cache) == 0 and len(mgr_m._lyrics_gdrive_missing) == 0
+
+    # 8) Frontend 60fps KTV final-word 100% completion & HTML/bracket sanitizer (Node VM)
+    node_js = r"""
+    const fs = require("fs"), vm = require("vm");
+    const src = fs.readFileSync(process.argv[1], "utf8");
+    const i0 = src.indexOf("const _wordSegmenters =");
+    const i1 = src.indexOf("let lyricsReqSeq = 0;");
+    const makeSlot = () => ({ lastSpeaker: "", lastText: "", wrap: { dataset: {} }, baseEl: { textContent: "", style: {} }, fillEl: { textContent: "", style: {} } });
+    const makeDot = () => ({ classList: { toggle() {} } });
+    const st = { lyricsEnabled: true, lyricsLoading: false, lyricsLines: [], lyricsOffsetSec: 0, active: false };
+    const vid = { currentTime: 0 };
+    const ov = { root: { classList: { add(){}, remove(){} } }, topSlot: makeSlot(), bottomSlot: makeSlot(), countdownEl: { textContent: "", dataset: {}, classList: { add(){}, remove(){} } }, cdDots: [makeDot(), makeDot(), makeDot()], statusEl: { textContent: "" } };
+    const code = `let state = __st; const engine = { isPlaying: false, getCurrentPosition: () => 0 }; function ensureLyricsOverlay(){return __ov;} function isAdPlaying(){return false;} function getVideoElement(){return __vid;}\n` + src.slice(i0, i1) + `\nconst _os = setSlotContent; setSlotContent = function(sl, t, p, sp){ sl.t = t; sl.p = p; return _os(sl, t, p, sp); }; module.exports = { normalizeKtvLines, renderLyricsFrame };`;
+    const m = { exports: {} };
+    vm.runInNewContext(code, { Intl, Math, Number, String, Array, Set, Object, RegExp, __st: st, __ov: ov, __vid: vid, module: m });
+    const lines = m.exports.normalizeKtvLines([
+      { start: 10.0, end: 12.0, text: "<b>[MALE VOICE] 【第一句測試</b>", words: [{ start: 10.0, end: 11.98, word: "<b>第一句測" }, { start: 11.98, end: 12.0, word: "試</b>" }] },
+      { start: 12.0, end: 14.5, text: "第二句緊接開始", words: [{ start: 12.0, end: 14.5, word: "第二句緊接開始" }] },
+      { start: 14.6, end: 17.0, text: "第三句預載測試", words: [{ start: 14.6, end: 17.0, word: "第三句預載測試" }] },
+    ]);
+    if (lines[0].text !== "第一句測試") throw new Error("Dirty text: " + lines[0].text);
+    st.lyricsLines = lines;
+    let maxP0 = 0;
+    for (let ms = 9800; ms <= 15000; ms += 16) {
+      vid.currentTime = ms / 1000;
+      m.exports.renderLyricsFrame();
+      if (ov.topSlot.t === "第一句測試" && ov.topSlot.p > maxP0) maxP0 = ov.topSlot.p;
+    }
+    if (maxP0 < 0.99) throw new Error("Line 0 stuck at " + maxP0);
+    """
+    r_node = subprocess.run(
+        ["node", "-e", node_js, str(BACKEND.parent / "extension" / "content.js")],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert r_node.returncode == 0, f"Frontend 60fps invariant test failed: {r_node.stderr}"
+    print("[PASS] Full 89-song audit structural invariants (HTML/CC/brackets, bilingual credits, 2-spk duets, solo split, 60fps 100% hold)")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -2270,6 +2454,7 @@ def main() -> int:
     test_storage_and_gateway_resilience()
     test_lock_heartbeat_during_queue_wait()
     test_worker_error_classification_and_stderr_summary()
+    test_full_catalog_audit_structural_invariants()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

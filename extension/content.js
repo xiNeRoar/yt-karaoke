@@ -1181,12 +1181,58 @@
       return [head, ...splitLongCjkPiece(tail, charOffset + bestCut, charMap, maxUnits)];
     }
 
-    const stripQuestionMarks = (s) =>
-      String(s || "")
+    const INLINE_HTML_RE = /<\/?(?:b|i|u|s|em|strong|font|span|ruby|rt|rp|br|sub|sup|mark|small)\b[^>]*>/gi;
+    const CC_STAGE_CUE_RE =
+      /[\[\(（【]\s*(?:(?:male|female|man|woman|boy|girl|child|kids?|crowd|audience|singer|vocalist|narrator|speaker)\s+(?:voice|voices|singer|vocal|vocals|speaking|singing)|(?:spoken|speaking|whispering|singing|music|applause|laughter|cheering|cheers|instrumental|sighs?|groans?|gasps?|crying|sobbing|coughing|breathing|screaming|humming|chuckles?|clapping|(?:upbeat|soft|gentle|dramatic|sad|happy|loud|quiet)\s+music))\s*[\]\)）】]/gi;
+
+    const stripUnmatchedBrackets = (str) => {
+      let s = String(str || "").trim();
+      if (!s || !/[()（）\[\]【】]/.test(s)) return s;
+      if (s.startsWith("【") && s.endsWith("】") && !s.slice(1, -1).includes("】")) {
+        const inner = s.slice(1, -1).trim();
+        if (inner && !/^(?:男聲?|女聲?|合唱?|齊|男女合?|male|female|all|both|chorus)$/i.test(inner)) {
+          s = inner;
+        }
+      }
+      const openKind = { "(": "p", "（": "p", "[": "s", "【": "l" };
+      const closeKind = { ")": "p", "）": "p", "]": "s", "】": "l" };
+      const stacks = { p: [], s: [], l: [] };
+      const drop = new Set();
+      for (let idx = 0; idx < s.length; idx++) {
+        const ch = s[idx];
+        if (openKind[ch]) stacks[openKind[ch]].push(idx);
+        else if (closeKind[ch]) {
+          const st = stacks[closeKind[ch]];
+          if (st.length > 0) st.pop();
+          else drop.add(idx);
+        }
+      }
+      for (const st of Object.values(stacks)) {
+        for (const idx of st) drop.add(idx);
+      }
+      if (drop.size === 0) return s;
+      let outS = "";
+      for (let idx = 0; idx < s.length; idx++) {
+        if (!drop.has(idx)) outS += s[idx];
+      }
+      return outS.replace(/\s+/g, " ").trim();
+    };
+
+    const stripQuestionMarks = (s, stripUnmatched = true) => {
+      let clean = String(s || "")
+        .replace(/&amp;/gi, "&")
+        .replace(/&#39;|&apos;/gi, "'")
+        .replace(/&quot;/gi, '"')
+        .replace(INLINE_HTML_RE, " ")
+        .replace(CC_STAGE_CUE_RE, " ")
+        .replace(/^[♪♫♬♩\s]+|[♪♫♬♩\s]+$/g, "");
+      if (stripUnmatched) clean = stripUnmatchedBrackets(clean);
+      return clean
         .replace(/(?<=[^\s])[?？]+(?=[^\s])/g, " ")
         .replace(/[?？]+/g, "")
         .replace(/\s+/g, " ")
         .trim();
+    };
 
     // Backward-compatibility fallback for older cached duet lyrics that still have raw '男：'/'女：'/'合：' or '（男）'/'（女）'/'（合）' prefixes
     const hasExplicitSpeakerMeta = rawLines.some((l) => l && typeof l.speaker === "string" && l.speaker);
@@ -1212,9 +1258,13 @@
       const duetTrack = line && typeof line.duet_track === "string" ? line.duet_track : "";
       let speaker = line && typeof line.speaker === "string" ? line.speaker : "";
       const rawWords = Array.isArray(line.words) ? line.words : [];
+      const hasParens = /[()（）]/.test(text);
+      const hasSq = /[\[\]【】]/.test(text);
       const words = [];
       for (const w of rawWords) {
-        const cleanW = stripQuestionMarks(w && w.word ? String(w.word) : "");
+        let cleanW = stripQuestionMarks(w && w.word ? String(w.word) : "", false);
+        if (!hasParens) cleanW = cleanW.replace(/[()（）]+/g, "").trim();
+        if (!hasSq) cleanW = cleanW.replace(/[\[\]【】]+/g, "").trim();
         if (!cleanW) continue;
         words.push({ ...w, word: cleanW });
       }
@@ -1285,7 +1335,8 @@
       }
 
       if (subTexts.length <= 1) {
-        out.push({ start, end, text, words, speaker, duetTrack });
+        const effEnd1 = words.length > 0 ? Math.max(end, Math.round(Number(words[words.length - 1].end) * 1000) / 1000) : end;
+        out.push({ start, end: effEnd1, text, words, speaker, duetTrack });
         continue;
       }
 
@@ -1338,8 +1389,8 @@
               ? "counter"
               : "";
         out.push({
-          start: Math.round(subStart * 100) / 100,
-          end: Math.round(subEnd * 100) / 100,
+          start: Math.round(subStart * 1000) / 1000,
+          end: Math.round(subEnd * 1000) / 1000,
           text: stxt,
           words: subWords,
           speaker,
@@ -1435,9 +1486,10 @@
         if (now < w.start) {
           return acc / totalWeight;
         }
-        if (now <= w.end) {
-          const wDur = Math.max(0.05, w.end - w.start);
-          const frac = Math.max(0, Math.min(1, (now - w.start) / wDur));
+        const effWEnd = Math.min(line.end, Number(w.end));
+        if (now <= effWEnd) {
+          const wDur = Math.max(0.012, effWEnd - Number(w.start));
+          const frac = Math.max(0, Math.min(1, (now - Number(w.start)) / wDur));
           return (acc + wt * frac) / totalWeight;
         }
         acc += wt + gapsAfter[i];
@@ -1551,15 +1603,29 @@
     let countdownSec = -1;
 
     if (activeIdx !== -1) {
-      // Classic HK KTV alternating slots: only pre-load next line when NOT entering an interlude
+      // Classic HK KTV alternating slots: only pre-load next line when NOT entering an interlude,
+      // AND hold the just-finished previous row at 100% full color for 0.22s on tight back-to-back transitions
+      // (when activeIdx + 1 has >= 0.55s read-ahead margin) so the final syllable visibly completes 100%!
       const cur = lines[activeIdx];
+      const prevLine = activeIdx > 0 ? lines[activeIdx - 1] : null;
+      const holdJustFinishedPrev =
+        !!prevLine &&
+        !cur.isSectionStart &&
+        !prevLine.isSectionEnd &&
+        !cur.duetTrack &&
+        !prevLine.duetTrack &&
+        prevLine.ktvSlot === 1 - cur.ktvSlot &&
+        now >= prevLine.end &&
+        now - prevLine.end < 0.22 &&
+        (activeIdx + 1 >= lines.length || lines[activeIdx + 1].start - now >= 0.55);
       const hasImmediateNext = activeIdx + 1 < lines.length && !cur.isSectionEnd;
+      const otherIdx = holdJustFinishedPrev ? activeIdx - 1 : hasImmediateNext ? activeIdx + 1 : -1;
       if (cur.ktvSlot === 0) {
         topIdx = activeIdx;
-        if (hasImmediateNext) bottomIdx = activeIdx + 1;
+        bottomIdx = otherIdx;
       } else {
         bottomIdx = activeIdx;
-        if (hasImmediateNext) topIdx = activeIdx + 1;
+        topIdx = otherIdx;
       }
     } else if (nextUpcomingIdx !== -1) {
       const nextLine = lines[nextUpcomingIdx];

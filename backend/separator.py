@@ -1168,6 +1168,19 @@ class KaraokeSeparatorManager:
     def _lyrics_status_file(self, video_id: str) -> Path:
         return JOBS_DIR / f"lyrics__{video_id}.json"
 
+    def clear_lyrics_mem_cache(self, video_id: Optional[str] = None) -> int:
+        """Evict cached in-memory lyrics (all or single video_id) so refreshed Google Drive lyrics load immediately."""
+        with self._lock:
+            if video_id:
+                had = int(video_id in self._lyrics_mem_cache)
+                self._lyrics_mem_cache.pop(video_id, None)
+                self._lyrics_gdrive_missing.pop(video_id, None)
+                return had
+            cnt = len(self._lyrics_mem_cache)
+            self._lyrics_mem_cache.clear()
+            self._lyrics_gdrive_missing.clear()
+            return cnt
+
     def get_lyrics(self, video_id: str, mode: str = "pure") -> dict:
         # 1) Ultra-fast bounded LRU in-memory cache (~4KB/song, 0 MB local disk, <1ms response!)
         with self._lock:

@@ -18,6 +18,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
 import gc
+import html
 import io
 import json
 import os
@@ -54,23 +55,30 @@ HALLUCINATION_RE = re.compile(
     re.IGNORECASE,
 )
 GARBAGE_CHARS_RE = re.compile(r"[\ufffd\u0400-\u04FF]")  # Replacement char or Cyrillic hallucinations
-CREDIT_LINE_RE = re.compile(
-    r"^\s*(?:"
-    r"(?:(?:Production|Music|Song|Audio|Video|MV|Album|Track)\s+Credits?|Credits?|人員名單|製作名單|幕後名單)\s*[:：\-]?\s*$"
-    r"|(?:作[詞词](?:\s*/\s*作曲)?|作曲|[編编]曲|[監监][製制]|[製制]作人|混音|[縮缩]混|[錄录]音|和[音聲声]|母[帶带]|"
+_ZH_CREDIT_ROLE_PAT = (
+    r"(?:作[詞词](?:\s*/\s*作曲)?|作曲|[編编]曲|[監监][製制]|[製制]作人|混音|[縮缩]混|[錄录]音|和[音聲声]|母[帶带]|"
     r"出品|[發发]行|原唱|翻唱|演唱|主唱|[詞词]曲|吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|弦[樂乐]|企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|"
-    r"[詞词]|曲|[編编]|[監监]|OP|SP|ISRC)\s*[:：\-]"
-    r"|(?:(?:(?:Acoustic|Electric|Lead|Rhythm|Bass|Additional|Live|Backing|Background|Vocal|Strings?|Brass|Horn|Woodwind|Co-|Executive|Assistant|Chief|Sound|Audio|Mixing|Mastering|Recording|Music|Creative|Art|MV|Video)\s+)*"
+    r"[詞词]|曲|[編编]|[監监]|OP|SP|ISRC"
+    r"|[\u4e00-\u9fff]{0,4}(?:吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|[鋼钢]琴|提琴|弦[樂乐]|管[樂乐]|和[音聲声]|合音|人[聲声]|"
+    r"[錄录]音|混音|[縮缩]混|母[帶带]|[製制]作|配唱|[編编]曲|[監监][製制]|企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|版[權权]|"
+    r"[發发]行|出品)(?:[室棚師师組组團团手長长人理監监員员]|工程[師师]|指導|指导|[總总][監监]|[編编][寫写]|助理|[團团][隊队]|[設设][計计]|[處处]理)?)"
+)
+_EN_CREDIT_ROLE_PAT = (
+    r"(?:(?:(?:Acoustic|Electric|Lead|Rhythm|Bass|Additional|Live|Backing|Background|Vocal|Strings?|Brass|Horn|Woodwind|Co-|Executive|Assistant|Chief|Sound|Audio|Mixing|Mastering|Recording|Music|Creative|Art|MV|Video)\s+)*"
     r"(?:Lyricist|Lyrics|Words|Composer|Composed|Music|Written|Arranger|Arranged|Arrangement|Producer|Produced|Production|"
     r"Director|Directed|Mixed|Mixing|Mastered|Mastering|Recorded|Recording|Engineered|Engineer|Engineering|Programmed|Programming|"
     r"Synthesizers?|Synths?|Guitars?|Bass|Drums?|Percussion|Piano|Keyboards?|Keys|Strings?|Violin|Viola|Cello|Flute|Saxophone|Trumpet|Trombone|Horns?|Harp|Band|Orchestra|"
     r"Vocalist|Backing\s+Vocals?|Background\s+Vocals?|Harmony|Vocals?|Chorus|Studio|Label|Publisher|Published|Copyright)"
     r"(?:\s*(?:&|and|/|,)\s*(?:[A-Za-z][A-Za-z\s-]{1,24}))*"
-    r"(?:\s+by)?)\s*[:：\-]"
-    r"|(?:[\u4e00-\u9fff]{0,4}(?:吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|[鋼钢]琴|提琴|弦[樂乐]|管[樂乐]|和[音聲声]|合音|人[聲声]|"
-    r"[錄录]音|混音|[縮缩]混|母[帶带]|[製制]作|配唱|[編编]曲|[監监][製制]|企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|版[權权]|"
-    r"[發发]行|出品)(?:[室棚師师組组團团手長长人理監监員员]|工程[師师]|指導|指导|[總总][監监]|[編编][寫写]|助理|[團团][隊队]|[設设][計计]|[處处]理)?)\s*[:：]"
-    r")",
+    r"(?:\s+by)?)"
+)
+CREDIT_LINE_RE = re.compile(
+    rf"^\s*(?:"
+    rf"(?:(?:Production|Music|Song|Audio|Video|MV|Album|Track)\s+Credits?|Credits?|人員名單|製作名單|幕後名單)\s*[:：\-]?\s*$"
+    rf"|(?:{_ZH_CREDIT_ROLE_PAT}|{_EN_CREDIT_ROLE_PAT})\s*[:：\-]"
+    rf"|(?:{_ZH_CREDIT_ROLE_PAT}\s*{_EN_CREDIT_ROLE_PAT}|{_EN_CREDIT_ROLE_PAT}\s*{_ZH_CREDIT_ROLE_PAT})\s*[:：\-]"
+    rf"|[\(\[（【]\s*(?:{_ZH_CREDIT_ROLE_PAT}|{_EN_CREDIT_ROLE_PAT}|{_ZH_CREDIT_ROLE_PAT}\s*{_EN_CREDIT_ROLE_PAT}|{_EN_CREDIT_ROLE_PAT}\s*{_ZH_CREDIT_ROLE_PAT})\s*[\)\]）】]\s*[:：]"
+    rf")",
     re.IGNORECASE,
 )
 SECTION_HEADER_RE = re.compile(
@@ -414,25 +422,143 @@ def _strip_lyric_question_marks(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+_INLINE_HTML_TAG_RE = re.compile(
+    r"</?(?:b|i|u|s|em|strong|font|span|ruby|rt|rp|br|sub|sup|mark|small)\b[^>]*>",
+    re.IGNORECASE,
+)
+_CC_STAGE_CUE_RE = re.compile(
+    r"[\[\(（【]\s*(?:"
+    r"(?:male|female|man|woman|boy|girl|child|kids?|crowd|audience|singer|vocalist|narrator|speaker)\s+"
+    r"(?:voice|voices|singer|vocal|vocals|speaking|singing)"
+    r"|(?:spoken|speaking|whispering|singing|music|applause|laughter|cheering|cheers|instrumental|"
+    r"sighs?|groans?|gasps?|crying|sobbing|coughing|breathing|screaming|humming|chuckles?|clapping|"
+    r"(?:upbeat|soft|gentle|dramatic|sad|happy|loud|quiet)\s+music)"
+    r")\s*[\]\)）】]",
+    re.IGNORECASE,
+)
+
+
+def _strip_unmatched_brackets_on_line(text: str) -> str:
+    """Strip unmatched/orphan brackets ('【', '】', '[', ']', '(', ')', '（', '）') on a single line
+    and unwrap outer chorus lenticular brackets '【...】' while preserving balanced inline/duet parens!
+    """
+    if not text:
+        return text
+    s = text.strip()
+    # Unwrap full-line lenticular section brackets '【...】' (except canonical speaker tags like '【男】...')
+    if s.startswith("【") and s.endswith("】") and "】" not in s[1:-1]:
+        inner = s[1:-1].strip()
+        if inner and _norm_speaker_key(inner) not in (_DUET_MALE_KEYS | _DUET_FEMALE_KEYS | _DUET_ALL_KEYS):
+            s = inner
+    if not any(ch in s for ch in "()（）[]【】"):
+        return s
+    open_to_kind = {"(": "p", "（": "p", "[": "s", "【": "l"}
+    close_to_kind = {")": "p", "）": "p", "]": "s", "】": "l"}
+    stacks: dict[str, list[int]] = {"p": [], "s": [], "l": []}
+    drop_idxs: set[int] = set()
+    for idx, ch in enumerate(s):
+        ok = open_to_kind.get(ch)
+        if ok:
+            stacks[ok].append(idx)
+        else:
+            ck = close_to_kind.get(ch)
+            if ck:
+                if stacks[ck]:
+                    stacks[ck].pop()
+                else:
+                    drop_idxs.add(idx)
+    for st in stacks.values():
+        drop_idxs.update(st)
+    if not drop_idxs:
+        return s
+    return re.sub(r"\s+", " ", "".join(ch for idx, ch in enumerate(s) if idx not in drop_idxs)).strip()
+
+
+def _clean_inline_lyric_markup(text: str, strip_unmatched: bool = True) -> str:
+    """Strip HTML tags/entities ('<b>...</b>', '&#39;'), CC accessibility stage cues ('[MALE VOICE]', '[Applause]'),
+    music-note symbols ('♪'), unmatched orphan brackets, and '?'/'？'.
+    """
+    if not text:
+        return ""
+    s = html.unescape(str(text)) if ("&" in str(text) and ";" in str(text)) else str(text)
+    if "<" in s and ">" in s:
+        s = _INLINE_HTML_TAG_RE.sub(" ", s)
+    if any(b in s for b in "[【(（"):
+        s = _CC_STAGE_CUE_RE.sub(" ", s)
+    s = re.sub(r"^[♪♫♬♩\s]+|[♪♫♬♩\s]+$", "", s)
+    if strip_unmatched:
+        s = _strip_unmatched_brackets_on_line(s)
+    s = _strip_lyric_question_marks(s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _sanitize_subtitle_lines(sub_lines: Optional[list[dict]]) -> Optional[list[dict]]:
+    """Sanitize cached or downloaded YouTube subtitle lines BEFORE Stage-2 CTC tokenization so raw HTML tags
+    (e.g. '<b>...</b>') or '[MALE VOICE]' cues in historical meta.json never turn into phantom CTC tokens!
+    """
+    if not sub_lines:
+        return sub_lines
+    out: list[dict] = []
+    non_lyric_cue_re = re.compile(r"^[\[\(（【][^\]\)）】]{1,32}[\]\)）】]$")
+    for ln in sub_lines:
+        raw_t = str(ln.get("text") or "").strip()
+        if not raw_t or non_lyric_cue_re.match(raw_t):
+            continue
+        clean_t = _clean_inline_lyric_markup(raw_t, strip_unmatched=True)
+        if (
+            not clean_t
+            or non_lyric_cue_re.match(clean_t)
+            or CREDIT_LINE_RE.match(clean_t)
+            or SECTION_HEADER_RE.match(clean_t)
+            or _is_instrumental_placeholder(clean_t)
+        ):
+            continue
+        out.append({**ln, "text": clean_t})
+    return out if len(out) >= 4 else None
+
+
 def _sanitize_lyric_lines_output(
     lines: list[dict],
     audio_16k: Optional[np.ndarray] = None,
     title_hint: str = "",
 ) -> list[dict]:
     """Enforce clean KTV display text on every emitted line & word across all exit paths
-    (zero '?' / '？' and authentic HK KTV speaker color-coding without raw '男：'/'女：' prefixes).
+    (zero HTML tags, zero CC stage cues, zero unmatched brackets, zero leaked credit lines,
+    zero '?' / '？', and authentic HK KTV speaker color-coding without raw '男：'/'女：' prefixes).
     """
-    cleaned = _normalize_duet_speakers_and_clean_text(list(lines or []), audio_16k=audio_16k)
+    pre_cleaned: list[dict] = []
+    filter_credits = len(lines or []) >= 4
+    for ln in (lines or []):
+        raw_t = _clean_inline_lyric_markup(str(ln.get("text") or ""), strip_unmatched=True)
+        if not raw_t:
+            continue
+        if filter_credits and (
+            CREDIT_LINE_RE.match(raw_t) or SECTION_HEADER_RE.match(raw_t) or _is_instrumental_placeholder(raw_t)
+        ):
+            continue
+        pre_cleaned.append({**ln, "text": raw_t})
+
+    cleaned = _normalize_duet_speakers_and_clean_text(pre_cleaned, audio_16k=audio_16k)
     cleaned = _infer_untagged_duet_speakers_from_audio(cleaned, audio_16k=audio_16k, title_hint=title_hint)
     out: list[dict] = []
     for ln in cleaned:
-        clean_t = _strip_lyric_question_marks(str(ln.get("text") or ""))
+        clean_t = _clean_inline_lyric_markup(str(ln.get("text") or ""), strip_unmatched=True)
         if not clean_t:
             continue
+        if filter_credits and (
+            CREDIT_LINE_RE.match(clean_t) or SECTION_HEADER_RE.match(clean_t) or _is_instrumental_placeholder(clean_t)
+        ):
+            continue
+        has_parens = any(ch in clean_t for ch in "()（）")
+        has_sq = any(ch in clean_t for ch in "[]【】")
         ws_in = ln.get("words") or []
         ws_out = []
         for w in ws_in:
-            wt = _strip_lyric_question_marks(str(w.get("word") or ""))
+            wt = _clean_inline_lyric_markup(str(w.get("word") or ""), strip_unmatched=False)
+            if not has_parens:
+                wt = re.sub(r"[()（）]+", "", wt).strip()
+            if not has_sq:
+                wt = re.sub(r"[\[\]【】]+", "", wt).strip()
             if not wt:
                 continue
             ws_out.append({"start": w["start"], "end": w["end"], "word": wt})
@@ -476,14 +602,16 @@ def clean_lyric_lines(raw_lines: list[str]) -> list[str]:
     is_non_zh = _is_non_chinese_cjk("\n".join(raw_lines or []))
     staged: list[str] = []
     for raw in raw_lines:
-        s = re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", "", raw).replace("\u3000", " ")).strip()
+        s0 = _clean_inline_lyric_markup(raw, strip_unmatched=False)
+        s = re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", "", s0).replace("\u3000", " ")).strip()
+        s = _strip_unmatched_brackets_on_line(s)
         if not s:
             continue
         if CREDIT_LINE_RE.match(s) or SECTION_HEADER_RE.match(s) or _is_instrumental_placeholder(s):
             continue
         if not staged and (_OPENING_TITLE_ARTIST_RE.match(s) or _OPENING_DUET_CREDIT_RE.match(s)):
             continue
-        hk = _strip_lyric_question_marks(s if is_non_zh else to_hk_traditional(s))
+        hk = _clean_inline_lyric_markup(s if is_non_zh else to_hk_traditional(s), strip_unmatched=True)
         if hk:
             staged.append(hk)
 
@@ -525,9 +653,11 @@ def parse_lrc(lrc_text: str) -> list[dict]:
         timestamps = ts_re.findall(s_raw)
         if not timestamps:
             continue
-        # Strip ALL [mm:ss.xx] tags, enhanced-LRC <mm:ss.xx> tags, and leading [Chorus]/[Verse] tags
+        # Strip ALL [mm:ss.xx] tags, enhanced-LRC <mm:ss.xx> tags, HTML markup, and leading [Chorus]/[Verse] tags
         text = inline_ts_re.sub("", ts_re.sub("", s_raw)).strip()
+        text = _clean_inline_lyric_markup(text, strip_unmatched=False)
         text = bracket_tag_re.sub("", text).strip()
+        text = _strip_unmatched_brackets_on_line(text)
         if not text or CREDIT_LINE_RE.match(text) or SECTION_HEADER_RE.match(text) or _is_instrumental_placeholder(text):
             continue
         for mins_s, secs_s in timestamps:
@@ -653,43 +783,57 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "") -> bool:
     if DUET_GLOBAL_COLLAB_RE.search(t_clean) or DUET_GLOBAL_COLLAB_RE.search(yt_artist or ""):
         return True
 
-    def _clause_has_multi_artists(cl: str) -> bool:
+    def _clause_has_multi_artists(cl: str, allow_slash_comma: bool = True) -> bool:
         c = (cl or "").strip()
         if not c or len(c) < 3:
             return False
         # Reject R&B or digit-adjacent '&' (e.g. '1&2')
         c_no_rnb = re.sub(r"\bR\s*&\s*B\b|\d+\s*[&＆x×/]\s*\d+", " ", c, flags=re.IGNORECASE)
-        for sep_pat in (
-            r"\s+(?:x|×|with)\s+",
-            r"\s*[×&＆、/]\s*",
-            r"\s*[,，]\s*",
-        ):
+        sep_pats = (
+            (r"\s+(?:x|×|with)\s+", r"\s*[×&＆、/]\s*", r"\s*[,，]\s*")
+            if allow_slash_comma
+            else (r"\s+(?:x|×|with)\s+", r"\s*[×&＆、]\s*")
+        )
+        for sep_pat in sep_pats:
             parts = [p.strip() for p in re.split(sep_pat, c_no_rnb, flags=re.IGNORECASE) if p.strip()]
             if len(parts) == 2 and all(2 <= len(p) <= 32 for p in parts):
+                # Deduplicate Topic-channel doubled artist credits (e.g. 'LUV TOWN, LUV TOWN')!
+                norm_parts = {_norm_lyrics_cmp(p) for p in parts if _norm_lyrics_cmp(p)}
+                if len(norm_parts) < 2:
+                    continue
                 if not any(VERSION_TAG_RE.search(p) for p in parts):
                     # Reject series/format suffixes such as 'THE FIRST TAKE' or 'Official MV'
                     if not any(re.search(r"\b(?:first\s+take|live|mv|official|concert|ost|karaoke)\b", p, re.I) for p in parts):
                         return True
         return False
 
-    artist_clauses: list[str] = []
+    artist_clauses: list[tuple[str, bool]] = []
     if yt_artist and yt_artist.strip():
-        artist_clauses.append(yt_artist.strip())
+        artist_clauses.append((yt_artist.strip(), True))
 
     # 1) Explicit 'by <artists>' clause (e.g. '《相愛很難》 by 梅艷芳、張學友 ( Anita Mui / Jacky Cheung )')
     m_by = re.search(r"\bby\s+([^()（）\[\]【】|｜]+)", t_clean, re.IGNORECASE)
     if m_by:
-        artist_clauses.append(m_by.group(1).strip())
+        artist_clauses.append((m_by.group(1).strip(), True))
 
     # 2) Leading artist clause before title delimiter (' - ', ' – ', ' — ', '《', '「', '『')
     m_head = re.split(r"\s[-—–]\s|[《「『]", t_clean, maxsplit=1)
     if len(m_head) >= 2 and m_head[0].strip():
-        artist_clauses.append(m_head[0].strip())
+        artist_clauses.append((m_head[0].strip(), True))
     elif len(m_head) == 1:
         # No explicit artist-title delimiter: inspect stripped title directly ONLY for explicit artist separators
-        artist_clauses.append(t_clean)
+        artist_clauses.append((t_clean, False))
 
-    return any(_clause_has_multi_artists(cl) for cl in artist_clauses)
+    # 3) Post-bracket artist clauses (e.g. 'The Single《The Best Is Yet To Come》6號@RubberdBand & Alan 布志綸'
+    #    or '《CHILL CLUB》小肥 X J.Arie《逼得寵物太緊》') — ONLY when title quotes exist, so song titles like
+    #    'Sam Smith - Dancing With A Stranger' are never scanned as artist clauses!
+    if re.search(r"[《》「」『』]", t_clean):
+        for outside_seg in re.split(r"《[^《》]*》|「[^「」]*」|『[^『』]*』", t_clean):
+            os_s = outside_seg.strip()
+            if len(os_s) >= 4:
+                artist_clauses.append((os_s, False))
+
+    return any(_clause_has_multi_artists(cl, allow_sc) for cl, allow_sc in artist_clauses)
 
 
 def _has_verified_duet_tags(lines: list[str], min_tagged_lines: int = 4) -> bool:
@@ -839,10 +983,10 @@ def parse_yrc(yrc_text: str) -> list[dict]:
     lines: list[dict] = []
     for line_s, line_e, toks in parsed_rows:
         joined_raw = "".join(t[2] for t in toks)
-        text = re.sub(r"\s+", " ", joined_raw).strip()
+        text = _clean_inline_lyric_markup(re.sub(r"\s+", " ", joined_raw).strip(), strip_unmatched=True)
         if not text or CREDIT_LINE_RE.match(text) or SECTION_HEADER_RE.match(text) or _is_instrumental_placeholder(text):
             continue
-        clean_text = _strip_lyric_question_marks(text if is_non_zh else to_hk_traditional(text))
+        clean_text = _clean_inline_lyric_markup(text if is_non_zh else to_hk_traditional(text), strip_unmatched=True)
         if not clean_text:
             continue
 
@@ -1042,6 +1186,17 @@ def _yrc_passes_word_quality_gate(
             cnt_syl = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", m_inl.group(2).strip()))
             if lead_syl >= 3.0 and cnt_syl >= 2.0:
                 inline_duets += 1
+        else:
+            spk_ms_y = _iter_duet_spk_matches(txt)
+            if len(spk_ms_y) == 2 and spk_ms_y[0][0] == 0 and spk_ms_y[1][0] > spk_ms_y[0][1]:
+                k1_y = _norm_speaker_key(spk_ms_y[0][2])
+                k2_y = _norm_speaker_key(spk_ms_y[1][2])
+                if k1_y != k2_y and k1_y not in (_DUET_ALL_KEYS | {"d"}) and k2_y not in (_DUET_ALL_KEYS | {"d"}):
+                    lead_syl = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", txt[: spk_ms_y[1][0]]))
+                    cnt_syl = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", txt[spk_ms_y[1][0] :]))
+                    dur_y = float(ln["end"]) - float(ln["start"])
+                    if lead_syl >= 3.0 and cnt_syl >= 3.0 and (dur_y / max(1.0, lead_syl + cnt_syl)) < 0.28:
+                        inline_duets += 1
 
         if idx + 1 < n_lines:
             nxt = yrc_lines[idx + 1]
@@ -1163,6 +1318,101 @@ def _yrc_passes_word_quality_gate(
         "duets": duet_cnt,
     }
     return (not bad), stats
+
+
+def _trim_and_split_interlude_spanning_lines(
+    lines: list[dict],
+    db20: np.ndarray,
+    global_thr: float,
+) -> list[dict]:
+    """First-principles acoustic post-alignment pass for both YRC & Stage-2 CTC:
+    1. Trims any stretched word (>2.4s) whose vocal energy stays continuously below `global_thr`
+       for >=1.80s (90 x 20ms frames) back to `last_active_t + 0.22s` (preserves genuine sustained
+       screams/ritardandos where vocal energy stays active!).
+    2. Splits non-duet lines across >=4.5s internal silent instrumental breaks (>=75% silent frames)
+       into two clean KTV lines so the overlay hides during the solo and re-enters cleanly!
+    """
+    if not lines or len(db20) == 0:
+        return lines
+    n_db = len(db20)
+    out: list[dict] = []
+    for ln in lines:
+        ws_orig = [dict(w) for w in (ln.get("words") or [])]
+        if not ws_orig:
+            out.append(dict(ln))
+            continue
+        trimmed_any = False
+        for w in ws_orig:
+            w_s = float(w["start"])
+            w_e = float(w["end"])
+            if (w_e - w_s) > 2.40:
+                f0 = max(0, int((w_s + 0.35) / 0.02))
+                f1 = min(n_db, int(w_e / 0.02))
+                if f1 - f0 >= 95:
+                    last_act_f = f0
+                    quiet_run = 0
+                    cut_f = -1
+                    for f in range(f0, f1):
+                        if db20[f] > global_thr:
+                            last_act_f = f
+                            quiet_run = 0
+                        else:
+                            quiet_run += 1
+                            if quiet_run >= 90:  # >= 1.80s continuous vocal silence
+                                cut_f = last_act_f
+                                break
+                    if cut_f >= 0:
+                        new_we = round(max(w_s + 0.35, min(w_e, cut_f * 0.02 + 0.22)), 3)
+                        if new_we < w_e - 0.50:
+                            w["end"] = new_we
+                            trimmed_any = True
+
+        ln_copy = dict(ln)
+        ln_copy["words"] = ws_orig
+        if trimmed_any:
+            ln_copy["end"] = round(max(float(ln_copy["start"]) + 0.15, float(ws_orig[-1]["end"])), 2)
+
+        # Check for >= 4.5s silent instrumental break inside a non-duet line
+        if not ln_copy.get("duet_track") and len(ws_orig) >= 4:
+            split_k = -1
+            best_gap = 0.0
+            for k in range(len(ws_orig) - 1):
+                g_s = float(ws_orig[k]["end"])
+                g_e = float(ws_orig[k + 1]["start"])
+                g_dur = g_e - g_s
+                if g_dur >= 4.5 and g_dur > best_gap:
+                    f_gs = max(0, int((g_s + 0.20) / 0.02))
+                    f_ge = min(n_db, int((g_e - 0.20) / 0.02))
+                    if f_ge > f_gs + 50 and float(np.mean(db20[f_gs:f_ge] <= global_thr)) >= 0.75:
+                        best_gap = g_dur
+                        split_k = k
+            if split_k >= 0:
+                ws_a = ws_orig[: split_k + 1]
+                ws_b = ws_orig[split_k + 1 :]
+                raw_txt = str(ln_copy.get("text") or "")
+                # Locate exact split offset in `raw_txt` after matching `ws_a` characters
+                pos = 0
+                for wa in ws_a:
+                    for ch_w in str(wa.get("word") or ""):
+                        if ch_w.isspace():
+                            continue
+                        idx_f = raw_txt.find(ch_w, pos)
+                        if idx_f >= 0:
+                            pos = idx_f + 1
+                while pos < len(raw_txt) and raw_txt[pos] in " ,，、；;":
+                    pos += 1
+                txt_a = raw_txt[:pos].strip()
+                txt_b = raw_txt[pos:].strip()
+                if txt_a and txt_b:
+                    sa = round(float(ws_a[0]["start"]), 2)
+                    ea = round(max(sa + 0.15, float(ws_a[-1]["end"])), 2)
+                    sb = round(float(ws_b[0]["start"]), 2)
+                    eb = round(max(sb + 0.15, float(ws_b[-1]["end"])), 2)
+                    out.append({**ln_copy, "start": sa, "end": ea, "text": txt_a, "words": ws_a})
+                    out.append({**ln_copy, "start": sb, "end": eb, "text": txt_b, "words": ws_b})
+                    continue
+        out.append(ln_copy)
+    return out
 
 
 def _verify_and_shift_yrc_against_vocals(
@@ -1342,6 +1592,7 @@ def _verify_and_shift_yrc_against_vocals(
 
     if len(out_lines) < 6:
         return None
+    out_lines = _trim_and_split_interlude_spanning_lines(out_lines, db20, thr20)
     out_lines = _normalize_duet_speakers_and_clean_text(out_lines, audio_16k=audio_16k)
     out_lines = _enforce_strict_monotonic_bounds(out_lines, first_onset, audio_dur)
     print(
@@ -1577,6 +1828,20 @@ def _track_matches_title(
         if len(v_norm) >= 2 and v_norm in y_norm:
             if has_cjk_v:
                 cjk_len = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", v_norm))
+                # Symmetric 2-char CJK boundary guard when artist does NOT match (prevents 2-char words buried inside
+                # long prose titles like '節目訪談揭露最深秘密' from hijacking random songs named '秘密' / '訪談'!).
+                if cjk_len == 2 and len(v_norm) == 2 and not artist_matched:
+                    is_delimited_2cjk = bool(
+                        re.search(
+                            rf"(?:^|[\s《》「」『』【】\[\]()（）［］\-—–/|｜'\"‘’・:：,，、]){re.escape(v_norm)}(?:$|[\s《》「」『』【】\[\]()（）［］\-—–/|｜'\"‘’・:：,，、])",
+                            y_simp,
+                        )
+                    )
+                    if not is_delimited_2cjk:
+                        # Reject if buried inside a >=5-char CJK run rather than an isolated short title clause
+                        for cjk_run in re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", y_simp):
+                            if v_norm in cjk_run and len(cjk_run) >= 5:
+                                return 0.0
                 return 1.20 + min(0.55, cjk_len * 0.11)
             word_cnt = max(1, len(v_words.split()))
             # Word-boundary & complete-segment guard for single English words without artist match
@@ -1791,6 +2056,7 @@ def fetch_official_lyrics(
     best_lines: list[str] = []
     best_source = ""
     best_score = 0.0
+    best_artist_matched = False
 
     ne_headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://music.163.com/"}
     ne_queries: list[str] = []
@@ -1890,6 +2156,7 @@ def fetch_official_lyrics(
                     best_score = max(best_score, match_sc)
                     best_lines = cand_lines
                     best_source = f"LRCLIB ({tr_name})"
+                    best_artist_matched = _artist_match_level(it.get("artistName") or "", match_context) > 0.0
                     if best_synced_score < best_score - 0.05 or (
                         lrc_duet_upgrade
                         and best_synced is not None
@@ -1982,6 +2249,8 @@ def fetch_official_lyrics(
                                 best_score = sc
                                 best_lines = yrc_clean
                                 best_source = f"NetEase YRC ({s.get('name') or ''})"
+                                ne_ar_str = " / ".join((a.get("name") or "") for a in (s.get("ar") or s.get("artists") or []) if a.get("name"))
+                                best_artist_matched = _artist_match_level(ne_ar_str, match_context) > 0.0
                                 best_synced = parsed_yrc
                                 best_synced_score = sc
                                 best_synced_is_yrc = True
@@ -2029,6 +2298,8 @@ def fetch_official_lyrics(
                         best_score = max(best_score, sc)
                         best_lines = ne_clean_lines
                         best_source = f"NetEase ({s.get('name') or ''})"
+                        ne_ar_str = " / ".join((a.get("name") or "") for a in (s.get("ar") or s.get("artists") or []) if a.get("name"))
+                        best_artist_matched = _artist_match_level(ne_ar_str, match_context) > 0.0
                         if not is_live_or_alt and dur_ok and (
                             not best_synced_is_yrc or prefer_duet_upgrade
                         ):
@@ -2059,12 +2330,30 @@ def fetch_official_lyrics(
     # 3) Unified YouTube Description fusion:
     #    Catches 改詞版 / parodies / brand-new tracks AND official duet MVs whose description carries artist-published
     #    speaker labels (e.g. 'C:' / 'M:' / 'D:' or '男：' / '女：') that crowd-sourced LRCLIB/NetEase/YRC stripped!
-    if yt_desc and (not best_lines or _pool_duet_tag_count(best_lines) < 2):
+    if yt_desc and (not best_lines or _pool_duet_tag_count(best_lines) < 2 or not best_artist_matched):
         desc_lines = extract_lyrics_from_description(yt_desc)
         if desc_lines:
-            if not best_lines:
+            def _cjk_line_frac(ls_p: list[str]) -> float:
+                if not ls_p:
+                    return 0.0
+                return sum(1 for x in ls_p if re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", x)) / len(ls_p)
+
+            desc_cjk = _cjk_line_frac(desc_lines) >= 0.45
+            best_cjk = _cjk_line_frac(best_lines) >= 0.45 if best_lines else desc_cjk
+            ctx_has_cjk = bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", match_context))
+            cross_script_hijack = (
+                bool(best_lines)
+                and (not best_artist_matched)
+                and len(desc_lines) >= 10
+                and (desc_cjk != best_cjk)
+                and (desc_cjk == ctx_has_cjk)
+            )
+            if not best_lines or cross_script_hijack:
                 best_lines = desc_lines
                 best_source = "YouTube Description"
+                if cross_script_hijack:
+                    best_synced = None
+                    best_synced_score = 0.0
             elif _has_verified_duet_tags(desc_lines) and _sources_represent_same_song(best_lines, desc_lines):
                 best_lines = desc_lines
                 best_source = "YouTube Description (Official Duet)"
@@ -2375,6 +2664,9 @@ def search_official_lyrics_pools_by_sung_phrases(asr_segs: list[dict], artist_hi
                         continue
                     # Script-aware verification (strips unsung speaker tags like '（男）'/'男：' before matching!)
                     hit_lines = 0
+                    cjk_pool_lines = 0
+                    cjk_hit_lines = 0
+                    valid_pool_lines = 0
                     spk_tagged_cnt = 0
                     for ln in set(lines):
                         if _iter_duet_spk_matches(ln):
@@ -2383,14 +2675,24 @@ def search_official_lyrics_pools_by_sung_phrases(asr_segs: list[dict], artist_hi
                         nln = _norm_lyrics_cmp(sung_ln)
                         if len(nln) < 4:
                             continue
+                        valid_pool_lines += 1
                         is_cjk_ln = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff]", sung_ln)) >= 4
+                        if is_cjk_ln:
+                            cjk_pool_lines += 1
                         if (is_cjk_ln and nln[:4] in asr_blob) or any(
                             _lyric_similarity(seg["text"], sung_ln) >= (0.45 if is_cjk_ln else 0.52) for seg in asr_segs
                         ):
                             hit_lines += 1
-                    if hit_lines >= 3:
-                        artists = "/".join((a.get("name") or "") for a in (s.get("ar") or s.get("artists") or []))
-                        ar_bonus = (3.5 * _artist_match_level(artists, artist_hint)) if artist_hint else 0.0
+                            if is_cjk_ln:
+                                cjk_hit_lines += 1
+                    artists = "/".join((a.get("name") or "") for a in (s.get("ar") or s.get("artists") or []))
+                    ar_bonus = (3.5 * _artist_match_level(artists, artist_hint)) if artist_hint else 0.0
+                    # Script & coverage consistency: a predominantly CJK song MUST match >=3 CJK lines (never rescue
+                    # a Mandarin song from 3 English words in an English interview!), and artist-unmatched rescues
+                    # require >=4 matched lines and >=18% unique-line coverage!
+                    cjk_script_ok = (cjk_pool_lines < max(4, int(0.40 * max(1, valid_pool_lines)))) or (cjk_hit_lines >= 3)
+                    min_req_hits = 3 if ar_bonus > 0.0 else max(4, int(0.18 * max(1, valid_pool_lines)))
+                    if cjk_script_ok and hit_lines >= min_req_hits:
                         duet_bonus = 2.0 if spk_tagged_cnt >= 2 else 0.0
                         rank_sc = float(hit_lines) + ar_bonus + duet_bonus
                         prev_best = best_by_title.get(base_t)
@@ -2548,7 +2850,7 @@ def _download_json3_subtitles(json3_url: str, chosen_lang: str) -> Optional[list
                     if (k0 == "en") != (k1 == "en"):
                         raw_joined = sub_lines[0] if k0 == "en" else sub_lines[1]
             text = re.sub(r"\s+", " ", raw_joined.replace("\n", " ")).strip()
-            text = re.sub(r"^[♪♫\s]+|[♪♫\s]+$", "", text).strip()
+            text = _clean_inline_lyric_markup(text, strip_unmatched=True)
             if not text or non_lyric_cue_re.match(text) or CREDIT_LINE_RE.match(text) or SECTION_HEADER_RE.match(text) or _is_instrumental_placeholder(text):
                 continue
             start_s = round((ev.get("tStartMs") or 0) / 1000.0, 2)
@@ -5395,7 +5697,8 @@ def _build_ctc_blocks(
                 if prev_same and nxt_same:
                     script_switch = True
 
-        if gap >= interlude_gap or span > max_span_sec or script_switch:
+        span_break = (span > max_span_sec and gap >= 0.55) or (span > 95.0)
+        if gap >= interlude_gap or span_break or script_switch:
             blocks.append((cur, False))
             cur = [idx]
         else:
@@ -5900,11 +6203,55 @@ def _rescue_drifted_repeated_choruses(
                                 rescued_count += 1
                     continue
 
+            # Adjacent Empty-Island Relocation: when an entire repeated chorus (`tgt_igap < 12.0`) was compressed
+            # AFTER an uncovered active-vocal gap (e.g. Children Song MV L39..L42 crushed into 6.0s right after a 16.3s
+            # uncovered chorus island!) or BEFORE one, relocate onto the contiguous active vocal span matching `ref_full_span`!
+            if relocated_island is None and tgt_cr > 0 and len(db20) > 0:
+                cur_s0 = float(tgt_sub[0]["start"])
+                cur_e1 = float(tgt_sub[-1]["end"])
+                cur_span = max(0.5, cur_e1 - cur_s0)
+                prev_b_adj = float(out[tgt_s - 1]["end"]) if tgt_s > 0 else 0.0
+                next_b_adj = float(out[tgt_s + blk_len]["start"]) if (tgt_s + blk_len < n) else audio_dur
+                if cur_span < ref_full_span * 0.65:
+                    if (cur_s0 - prev_b_adj) >= 5.0:
+                        scan_lo = max(0, int(max(prev_b_adj + 0.08, cur_e1 - ref_full_span * 1.22) / 0.02))
+                        scan_hi = min(len(db20), int(cur_s0 / 0.02))
+                        pre_act_s: Optional[float] = None
+                        for idx_f in range(scan_lo, max(scan_lo, scan_hi - 35)):
+                            if db20[idx_f] > global_thr and int(np.sum(db20[idx_f : idx_f + 35] > global_thr)) >= 25:
+                                pre_act_s = idx_f * 0.02
+                                break
+                        if pre_act_s is not None:
+                            i_p0, i_p1 = int(pre_act_s / 0.02), scan_hi
+                            act_frac = float(np.mean(db20[i_p0:i_p1] > global_thr)) if i_p1 > i_p0 else 0.0
+                            cand_span = cur_e1 - pre_act_s
+                            if cand_span >= ref_full_span * 0.72 and act_frac >= 0.35:
+                                relocated_island = (
+                                    pre_act_s,
+                                    min(next_b_adj, max(cur_e1, pre_act_s + ref_full_span * 1.06)),
+                                )
+                    if relocated_island is None and (next_b_adj - cur_e1) >= 5.0:
+                        scan_lo = max(0, int(cur_e1 / 0.02))
+                        scan_hi = min(len(db20), int(min(next_b_adj - 0.08, cur_s0 + ref_full_span * 1.22) / 0.02))
+                        last_act_e: Optional[float] = None
+                        for idx_f in range(scan_hi - 1, min(scan_hi - 1, scan_lo + 34), -1):
+                            if db20[idx_f] > global_thr and int(np.sum(db20[idx_f - 34 : idx_f + 1] > global_thr)) >= 25:
+                                last_act_e = (idx_f + 1) * 0.02
+                                break
+                        if last_act_e is not None:
+                            i_p0, i_p1 = scan_lo, int(last_act_e / 0.02)
+                            act_frac = float(np.mean(db20[i_p0:i_p1] > global_thr)) if i_p1 > i_p0 else 0.0
+                            cand_span = last_act_e - cur_s0
+                            if cand_span >= ref_full_span * 0.72 and act_frac >= 0.35:
+                                relocated_island = (cur_s0, min(next_b_adj, last_act_e))
+
             max_rat = 1.0
-            for m in range(blk_len - 1):
+            for m in range(blk_len):
                 da = max(0.15, float(ref_sub[m]["end"]) - float(ref_sub[m]["start"]))
                 db = max(0.15, float(tgt_sub[m]["end"]) - float(tgt_sub[m]["start"]))
-                max_rat = max(max_rat, da / db, db / da)
+                max_rat = max(max_rat, da / db)
+                if m < blk_len - 1:
+                    max_rat = max(max_rat, db / da)
 
             # Expressive Slow-Outro Protection: NEVER touch a healthy high-confidence chorus!
             if relocated_island is None and tgt_cr == 0 and tgt_hg == 0 and tgt_bs == 0 and tgt_sc >= 0.13:
@@ -6016,9 +6363,9 @@ def _rescue_drifted_repeated_choruses(
                 (
                     max(
                         (float(ref_sub[m]["end"]) - float(ref_sub[m]["start"])) / max(0.15, float(guided[m]["end"]) - float(guided[m]["start"])),
-                        (float(guided[m]["end"]) - float(guided[m]["start"])) / max(0.15, float(ref_sub[m]["end"]) - float(ref_sub[m]["start"])),
+                        ((float(guided[m]["end"]) - float(guided[m]["start"])) / max(0.15, float(ref_sub[m]["end"]) - float(ref_sub[m]["start"]))) if m < blk_len - 1 else 1.0,
                     )
-                    for m in range(blk_len - 1)
+                    for m in range(blk_len)
                 ),
                 default=1.0,
             )
@@ -6033,9 +6380,9 @@ def _rescue_drifted_repeated_choruses(
                 (
                     max(
                         (float(ref_sub[m]["end"]) - float(ref_sub[m]["start"])) / max(0.15, float(chosen[m]["end"]) - float(chosen[m]["start"])),
-                        (float(chosen[m]["end"]) - float(chosen[m]["start"])) / max(0.15, float(ref_sub[m]["end"]) - float(ref_sub[m]["start"])),
+                        ((float(chosen[m]["end"]) - float(chosen[m]["start"])) / max(0.15, float(ref_sub[m]["end"]) - float(ref_sub[m]["start"]))) if m < blk_len - 1 else 1.0,
                     )
-                    for m in range(blk_len - 1)
+                    for m in range(blk_len)
                 ),
                 default=1.0,
             )
@@ -6195,6 +6542,7 @@ def _expand_and_align_duet_counterpoint(
             and not DUET_INLINE_COUNTERPOINT_RE.match(txt)
             and not DUET_PAREN_SPEAKER_LINE_RE.match(txt)
             and not DUET_BARE_PAREN_COUNTERPOINT_RE.match(txt)
+            and len(_iter_duet_spk_matches(txt)) < 2
             and "/" not in txt
             and "／" not in txt
         ):
@@ -6309,7 +6657,7 @@ def _expand_and_align_duet_counterpoint(
                         sl_a = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", cand_l))
                         sl_b = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", mid_c))
                         if (
-                            sl_a >= 6.0
+                            sl_a >= 5.0
                             and sl_b >= 2.0
                             and not VERSION_TAG_RE.search(mid_c)
                             and not SECTION_HEADER_RE.match(mid_c)
@@ -6318,6 +6666,21 @@ def _expand_and_align_duet_counterpoint(
                             lead_a_txt, cnt_a_txt = cand_l, mid_c
                             infer_cnt_opp = not bool(DUET_LEAD_SPEAKER_RE.match(cnt_a_txt))
                             mid_anchor_prefix_toks = len(_tokenize_line_for_ctc(pre_m))
+
+        # Pattern A2: Single-line un-parenthesized 2-speaker duet ('男：Lead 女：Counter', e.g. 《羅生門》)!
+        # Automatically splits sequential call-and-response cleanly AND aligns overlapping counterpoint in 20ms Dual-Track!
+        if not (lead_a_txt and cnt_a_txt):
+            spk_ms_a = _iter_duet_spk_matches(txt)
+            if len(spk_ms_a) == 2 and spk_ms_a[0][0] == 0 and spk_ms_a[1][0] > spk_ms_a[0][1]:
+                before_m2 = txt[: spk_ms_a[1][0]].rstrip()
+                if not before_m2.endswith(("(", "（", "[", "【")):
+                    k1_a = _norm_speaker_key(spk_ms_a[0][2])
+                    k2_a = _norm_speaker_key(spk_ms_a[1][2])
+                    if k1_a and k2_a and k1_a != k2_a and k1_a not in chorus_all_keys and k2_a not in chorus_all_keys:
+                        cand_l = txt[: spk_ms_a[1][0]].strip()
+                        cand_c = txt[spk_ms_a[1][0] :].strip()
+                        if cand_l and cand_c:
+                            lead_a_txt, cnt_a_txt = cand_l, cand_c
 
         if lead_a_txt and cnt_a_txt:
             syl_a = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", lead_a_txt))
@@ -7535,6 +7898,7 @@ def refine_lines_with_ctc(
         out_lines, single_fixes = _apply_single_line_acoustic_safeguards(
             out_lines, audio_dur, db20, global_thr, _align_single_local
         )
+        out_lines = _trim_and_split_interlude_spanning_lines(out_lines, db20, global_thr)
         out_lines = _normalize_duet_speakers_and_clean_text(out_lines, audio_16k=audio_16k)
         out_lines = _enforce_strict_monotonic_bounds(out_lines, first_onset, audio_dur)
 
@@ -8265,6 +8629,9 @@ def main() -> int:
             if fetched_dur > 0:
                 duration = fetched_dur
 
+        if yt_lines:
+            yt_lines = _sanitize_subtitle_lines(yt_lines)
+
         full_title_hint = f"{title} {yt_artist}".strip()
 
         def _emit_lyrics_result(
@@ -8301,6 +8668,8 @@ def main() -> int:
             cached_vocal_profile = detect_vocal_energy_profile(vocals_path)
             audio_16k_yt, db_prof_yt, step_yt, onset_yt = cached_vocal_profile
             cc_covers_vocals = True
+            uncov_head_cc = 0.0
+            uncov_tail_cc = 0.0
             if len(db_prof_yt) > 0 and step_yt > 0:
                 cov_thr = _adaptive_vocal_threshold_db(db_prof_yt, margin_db=2.0)
                 active_mask = db_prof_yt > cov_thr
@@ -8315,6 +8684,65 @@ def main() -> int:
                     if cov_ratio < 0.55:
                         cc_covers_vocals = False
                         print(f"[Lyrics] Skipping partial YouTube CC (vocal coverage={cov_ratio:.2f} < 0.55)", file=sys.stderr, flush=True)
+                    else:
+                        h_idx = max(0, int((float(yt_lines[0]["start"]) - 2.5) / step_yt))
+                        t_idx = min(len(db_prof_yt), int((float(yt_lines[-1]["end"]) + 3.5) / step_yt))
+                        uncov_head_cc = float(np.sum(active_mask[:h_idx])) * step_yt if h_idx > 0 else 0.0
+                        uncov_tail_cc = float(np.sum(active_mask[t_idx:])) * step_yt if t_idx < len(db_prof_yt) else 0.0
+
+            def _get_prefetched_official() -> tuple[Optional[list[dict]], list[str], str]:
+                nonlocal prefetched_official
+                if prefetched_official is None:
+                    prefetched_official = fetch_official_lyrics(
+                        title, duration, yt_desc,
+                        yt_track=yt_track, yt_artist=yt_artist, yt_channel=yt_channel,
+                    )
+                return prefetched_official
+
+            # Truncated YouTube CC Completeness Upgrade: when CC stops early (>=9.0s active singing left uncovered)
+            # AND official/description lyrics represent the SAME song and provably continue with >=2 extra sung lines
+            # (>=8 normalized chars) after CC's final line or before CC's opening line (zero percentage heuristics, never Story MV acting!):
+            if cc_covers_vocals and (uncov_tail_cc >= 9.0 or uncov_head_cc >= 9.0):
+                _, cand_off_cmp, cand_src_cmp = _get_prefetched_official()
+                cc_clean_cmp = clean_lyric_lines([ln.get("text", "") for ln in yt_lines])
+                if cand_off_cmp and cc_clean_cmp and _pools_are_same_song(cc_clean_cmp, cand_off_cmp):
+                    cc_chars = sum(len(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))) for x in cc_clean_cmp)
+                    off_chars = sum(len(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))) for x in cand_off_cmp)
+                    tail_missing = False
+                    if uncov_tail_cc >= 9.0 and not any(_lyric_similarity(cand_off_cmp[-1], x) >= 0.65 for x in cc_clean_cmp[-3:]):
+                        # Locate where CC's final line sits inside official lyrics
+                        match_tail_idxs = [
+                            k_o for k_o, o_ln in enumerate(cand_off_cmp)
+                            if _lyric_similarity(o_ln, cc_clean_cmp[-1]) >= 0.70
+                        ]
+                        if match_tail_idxs:
+                            last_k = match_tail_idxs[-1]
+                            rem_lines = cand_off_cmp[last_k + 1 :]
+                            rem_chars = sum(len(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))) for x in rem_lines)
+                            tail_missing = (len(rem_lines) >= 2 and rem_chars >= 6)
+                        else:
+                            tail_missing = (off_chars >= cc_chars + 10)
+                    head_missing = False
+                    if uncov_head_cc >= 9.0 and not any(_lyric_similarity(cand_off_cmp[0], x) >= 0.65 for x in cc_clean_cmp[:3]):
+                        match_head_idxs = [
+                            k_o for k_o, o_ln in enumerate(cand_off_cmp)
+                            if _lyric_similarity(o_ln, cc_clean_cmp[0]) >= 0.70
+                        ]
+                        if match_head_idxs:
+                            first_k = match_head_idxs[0]
+                            pre_lines = cand_off_cmp[:first_k]
+                            pre_chars = sum(len(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))) for x in pre_lines)
+                            head_missing = (len(pre_lines) >= 2 and pre_chars >= 6)
+                        else:
+                            head_missing = (off_chars >= cc_chars + 10)
+                    if off_chars >= cc_chars + 6 and (tail_missing or head_missing):
+                        cc_covers_vocals = False
+                        print(
+                            f"[Lyrics] Upgrading truncated YouTube CC (uncov_head={uncov_head_cc:.1f}s, "
+                            f"uncov_tail={uncov_tail_cc:.1f}s) -> complete official lyrics ({cand_src_cmp}).",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
             # Unified Duet Source Fusion: if CC has <2 speaker tags on a collaboration video or a video whose
             # description has duet tags, check official sources first so untagged CC never strips duet roles!
@@ -8322,11 +8750,7 @@ def main() -> int:
             if cc_covers_vocals and _pool_duet_tag_count([ln.get("text", "") for ln in yt_lines]) < 2:
                 desc_has_duet = bool(yt_desc and _has_verified_duet_tags(extract_lyrics_from_description(yt_desc)))
                 if _is_collab_duet_title(full_title_hint, yt_artist) or desc_has_duet:
-                    cand_sync, cand_off, cand_src = fetch_official_lyrics(
-                        title, duration, yt_desc,
-                        yt_track=yt_track, yt_artist=yt_artist, yt_channel=yt_channel,
-                    )
-                    prefetched_official = (cand_sync, cand_off, cand_src)
+                    cand_sync, cand_off, cand_src = _get_prefetched_official()
                     cc_plain = [ln.get("text", "") for ln in yt_lines]
                     if cand_off and _has_verified_duet_tags(cand_off) and _sources_represent_same_song(cc_plain, cand_off, min_completeness=0.75):
                         cc_upgraded_to_duet = True
@@ -8346,6 +8770,47 @@ def main() -> int:
                     title_hint=full_title_hint,
                 )
                 if yt_eng and len(yt_ref) >= 4:
+                    # Two-factor Post-CTC Studio Chatter Trim: uses true 20ms CTC vocal bounds (unaffected by YouTube's
+                    # padded dDurationMs subtitle boxes!) to strip isolated <=1.35s pre/post-song speech bursts separated
+                    # by >=4.8s silence AND verified absent from the song's official lyrics!
+                    if len(yt_ref) >= 6:
+                        def _is_post_ctc_speech_burst(idx_c: int) -> bool:
+                            ln_c = yt_ref[idx_c]
+                            dur_c = max(0.05, float(ln_c["end"]) - float(ln_c["start"]))
+                            if dur_c > 1.35:
+                                return False
+                            gap_c = (
+                                (float(yt_ref[1]["start"]) - float(ln_c["end"]))
+                                if idx_c == 0
+                                else (float(ln_c["start"]) - float(yt_ref[-2]["end"]))
+                            )
+                            if gap_c < 4.8:
+                                return False
+                            syl_c = max(1.0, estimate_syllable_units(ln_c.get("text", "")))
+                            return (dur_c / syl_c) <= 0.22
+
+                        chk_h = _is_post_ctc_speech_burst(0)
+                        chk_t = _is_post_ctc_speech_burst(-1)
+                        if chk_h or chk_t:
+                            _, cand_off_ch, _ = _get_prefetched_official()
+                            cc_texts_ch = [ln.get("text", "") for ln in yt_ref]
+                            if cand_off_ch and _sources_represent_same_song(cc_texts_ch, cand_off_ch, min_completeness=0.70):
+                                if chk_t and len(yt_ref) >= 6:
+                                    t_norm = _norm_lyrics_cmp(yt_ref[-1].get("text", ""))
+                                    in_off_t = any(
+                                        (t_norm and t_norm in _norm_lyrics_cmp(x)) or _lyric_similarity(yt_ref[-1]["text"], x) >= 0.45
+                                        for x in cand_off_ch[-4:]
+                                    )
+                                    if not in_off_t:
+                                        yt_ref = yt_ref[:-1]
+                                if chk_h and len(yt_ref) >= 6:
+                                    h_norm = _norm_lyrics_cmp(yt_ref[0].get("text", ""))
+                                    in_off_h = any(
+                                        (h_norm and h_norm in _norm_lyrics_cmp(x)) or _lyric_similarity(yt_ref[0]["text"], x) >= 0.45
+                                        for x in cand_off_ch[:4]
+                                    )
+                                    if not in_off_h:
+                                        yt_ref = yt_ref[1:]
                     return _emit_lyrics_result(
                         "youtube_sub_ctc" if yt_eng == "ctc" else "youtube_sub_qwen3",
                         "同步字幕",

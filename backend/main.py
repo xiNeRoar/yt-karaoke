@@ -361,10 +361,11 @@ def get_recent_logs(lines: int = 120, x_admin_token: Optional[str] = Header(defa
 def gdrive_sync(x_admin_token: Optional[str] = Header(default=None)):
     _require_admin(x_admin_token)
     count = manager.gdrive.sync_index_from_remote(force_full_scan=True)
+    evicted = manager.clear_lyrics_mem_cache()
     if manager.gdrive.is_configured():
         manager.storage_mode = "gdrive"
         manager.save_config()
-    return {"status": "ok", "gdrive_count": count, "storage_mode": manager.storage_mode}
+    return {"status": "ok", "gdrive_count": count, "lyrics_mem_evicted": evicted, "storage_mode": manager.storage_mode}
 
 
 # -------------------- Invite Codes & Device-Binding Admin API (Tray App Only) --------------------
