@@ -2698,7 +2698,85 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     )
     assert "Case 3B (ASR-Verified Anchor-Absorbed Trailing Line)" in lw_src
     assert "Case 1B (ASR-Verified Anchor-Absorbed Leading Line)" in lw_src
-    print("[PASS] Zero-uncovered-singing structural invariants (precision/Trad-Simp rescue dedup, M2i Vocal-Mass Conservation, edge tail walk)")
+
+    # 4) Unified Speaker-Tag Output Contract (standalone '男：'/'女：'/'合：'/'J+T:' folding, compound duet keys,
+    #    solo 'T:' protection when 'J+T:' exists, and explicit parenthesized-counterpoint lookahead guard!)
+    raw_standalone = [
+        "女：",
+        "想約他 私訊他",
+        "男：",
+        "藍剔 誘惑你等他",
+        "（女）",
+        "一堆廢話 願意覆嗎",
+        "合",
+        "被退出驚訝什麼",
+        "J+T:",
+        "答我 解說一下",
+    ]
+    folded_clean = lw.clean_lyric_lines(raw_standalone)
+    assert folded_clean == [
+        "女： 想約他 私訊他",
+        "男： 藍剔 誘惑你等他",
+        "女： 一堆廢話 願意覆嗎",
+        "合： 被退出驚訝什麼",
+        "J+T： 答我 解説一下",
+    ], f"Standalone speaker folding failed: {folded_clean}"
+    lrc_standalone = "[00:22.00]男：\n[00:22.50]藍剔 誘惑你等他\n[00:25.00]女：\n[00:25.50]一堆廢話 願意覆嗎\n"
+    parsed_st = lw.parse_lrc(lrc_standalone)
+    assert [(x["start"], x["text"]) for x in parsed_st] == [
+        (22.5, "男：藍剔 誘惑你等他"),
+        (25.5, "女：一堆廢話 願意覆嗎"),
+    ], parsed_st
+
+    # Compound key 'J+T:' -> 'all', solo 'T:' MUST stay a solo singer (NOT 'all'!), and defense-in-depth drops bare '男：'
+    # Synthesize 220Hz (Terence 'T:') vs 350Hz (Jace 'J:') pure sine waves for YIN F0 verification
+    sr = 16000
+    t_ax = np.arange(sr * 14, dtype=np.float32) / sr
+    sig = np.zeros_like(t_ax)
+    sig[sr * 1 : sr * 4] = 0.25 * np.sin(2.0 * np.pi * 350.0 * t_ax[sr * 1 : sr * 4])  # J: 350 Hz (female)
+    sig[sr * 4 : sr * 7] = 0.25 * np.sin(2.0 * np.pi * 165.0 * t_ax[sr * 4 : sr * 7])  # T: 165 Hz (male)
+    sig[sr * 7 : sr * 10] = 0.25 * np.sin(2.0 * np.pi * 260.0 * t_ax[sr * 7 : sr * 10])  # J+T
+    sig[sr * 10 : sr * 13] = 0.25 * np.sin(2.0 * np.pi * 165.0 * t_ax[sr * 10 : sr * 13])
+    duet_jt = [
+        {"start": 1.0, "end": 4.0, "text": "J: 想約他 私訊他", "words": []},
+        {"start": 4.0, "end": 7.0, "text": "T: 藍剔 誘惑你等他", "words": []},
+        {"start": 7.0, "end": 10.0, "text": "J+T: 被退出驚訝什麼", "words": []},
+        {"start": 10.0, "end": 10.2, "text": "男：", "words": []},
+        {"start": 10.2, "end": 13.0, "text": "封鎖了嗎 就放下", "words": []},
+    ]
+    norm_jt = lw._normalize_duet_speakers_and_clean_text(duet_jt, audio_16k=sig)
+    assert [(x["text"], x.get("speaker")) for x in norm_jt] == [
+        ("想約他 私訊他", "female"),
+        ("藍剔 誘惑你等他", "male"),
+        ("被退出驚訝什麼", "all"),
+        ("封鎖了嗎 就放下", "male"),
+    ], f"Compound J+T / solo T / bare-header defense failed: {norm_jt}"
+
+    # Lookahead guard: J+T chorus line MUST NOT steal next solo J line away from its explicit (T: ...) counterpoint!
+    def _mock_align_jt(txt_s: str, ws: float, we: float, nb: float):
+        toks = lw._tokenize_line_for_ctc(txt_s)
+        dur = max(0.3, min(we, nb) - ws)
+        step_w = dur / max(1, len(toks))
+        return (
+            [{"word": tk, "start": round(ws + k * step_w, 3), "end": round(ws + (k + 1) * step_w, 3)} for k, tk in enumerate(toks)],
+            0.35,
+            0.35,
+        )
+    exp_jt, n_p_jt = lw._expand_and_align_duet_counterpoint(
+        [
+            {"start": 10.0, "end": 12.5, "text": "J+T: 被退出驚訝什麼", "words": _mock_align_jt("J+T: 被退出驚訝什麼", 10.0, 12.5, 12.6)[0]},
+            {"start": 12.6, "end": 16.0, "text": "J: 誰管我 獨來獨往大時大節未提及我", "words": _mock_align_jt("J: 誰管我 獨來獨往大時大節未提及我", 12.6, 16.0, 16.1)[0]},
+            {"start": 16.0, "end": 16.4, "text": "(T: 誰想你 獨來獨往大時大節未提及我)", "words": _mock_align_jt("(T: 誰想你 獨來獨往大時大節未提及我)", 16.0, 16.4, 16.5)[0]},
+        ],
+        20.0,
+        0.0,
+        _mock_align_jt,
+        title_hint="Jace Chan x Terence Lam - 隔離",
+    )
+    assert n_p_jt == 1 and len(exp_jt) == 3, (n_p_jt, exp_jt)
+    assert not exp_jt[0].get("duet_track"), f"J+T chorus line wrongly paired as lead: {exp_jt}"
+    assert exp_jt[1].get("duet_track") == "lead" and exp_jt[2].get("duet_track") == "counter", exp_jt
+    print("[PASS] Zero-uncovered-singing & unified speaker-tag Output Contract (precision/Trad-Simp rescue, M2i Vocal-Mass, standalone folding, J+T/T: roles)")
 
 
 def main() -> int:

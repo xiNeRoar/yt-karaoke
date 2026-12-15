@@ -502,19 +502,34 @@ def _sanitize_subtitle_lines(sub_lines: Optional[list[dict]]) -> Optional[list[d
         return sub_lines
     out: list[dict] = []
     non_lyric_cue_re = re.compile(r"^[\[\(（【][^\]\)）】]{1,32}[\]\)）】]$")
+    pending_spk = ""
     for ln in sub_lines:
         raw_t = str(ln.get("text") or "").strip()
-        if not raw_t or non_lyric_cue_re.match(raw_t):
+        if not raw_t:
+            continue
+        sp_only = _extract_standalone_speaker_prefix(raw_t)
+        if sp_only:
+            pending_spk = sp_only
+            continue
+        if non_lyric_cue_re.match(raw_t):
             continue
         clean_t = _clean_inline_lyric_markup(raw_t, strip_unmatched=True)
+        if not clean_t:
+            continue
+        sp_only_c = _extract_standalone_speaker_prefix(clean_t)
+        if sp_only_c:
+            pending_spk = sp_only_c
+            continue
         if (
-            not clean_t
-            or non_lyric_cue_re.match(clean_t)
+            non_lyric_cue_re.match(clean_t)
             or CREDIT_LINE_RE.match(clean_t)
             or SECTION_HEADER_RE.match(clean_t)
             or _is_instrumental_placeholder(clean_t)
         ):
             continue
+        if pending_spk and not DUET_LEAD_SPEAKER_RE.match(clean_t):
+            clean_t = f"{pending_spk}{clean_t}"
+        pending_spk = ""
         out.append({**ln, "text": clean_t})
     return out if len(out) >= 4 else None
 
@@ -573,8 +588,11 @@ def _sanitize_lyric_lines_output(
             CREDIT_LINE_RE.match(clean_t) or SECTION_HEADER_RE.match(clean_t) or _is_instrumental_placeholder(clean_t)
         ):
             continue
+        if clean_t:
+            if _extract_standalone_speaker_prefix(clean_t):
+                continue
         clean_t = _normalize_ktv_display_punctuation(clean_t)
-        if not clean_t:
+        if not clean_t or _extract_standalone_speaker_prefix(clean_t):
             continue
         has_parens = any(ch in clean_t for ch in "()（）")
         has_sq = any(ch in clean_t for ch in "[]【】")
@@ -643,12 +661,26 @@ def clean_lyric_lines(raw_lines: list[str]) -> list[str]:
         if hk:
             staged.append(hk)
 
+    # Fold standalone speaker-header lines ('女：', '男：', '合：', '（男）', 'J+T:', bare canonical '男'/'女'/'合')
+    # onto the immediately following sung lyric line so they NEVER become phantom 1-char lines in Whisper/CTC!
+    folded: list[str] = []
+    pending_spk = ""
+    for hk in staged:
+        sp_only = _extract_standalone_speaker_prefix(hk)
+        if sp_only:
+            pending_spk = sp_only
+            continue
+        if pending_spk and not DUET_LEAD_SPEAKER_RE.match(hk):
+            hk = f"{pending_spk}{hk}"
+        pending_spk = ""
+        folded.append(hk)
+
     out: list[str] = []
-    n_st = len(staged)
-    for idx, hk in enumerate(staged):
+    n_st = len(folded)
+    for idx, hk in enumerate(folded):
         keep_intact = (
-            (idx + 1 < n_st and _are_parallel_duet_lines(hk, staged[idx + 1]))
-            or (idx > 0 and _are_parallel_duet_lines(staged[idx - 1], hk))
+            (idx + 1 < n_st and _are_parallel_duet_lines(hk, folded[idx + 1]))
+            or (idx > 0 and _are_parallel_duet_lines(folded[idx - 1], hk))
         )
         if keep_intact:
             out.append(hk)
@@ -714,6 +746,7 @@ def parse_lrc(lrc_text: str) -> list[dict]:
     primary_bilingual = max(pair_scripts, key=pair_scripts.get) if pair_scripts else ""
 
     lines: list[dict] = []
+    pending_spk_lrc = ""
     i_d = 0
     while i_d < len(raw_entries):
         j_d = i_d + 1
@@ -737,6 +770,14 @@ def parse_lrc(lrc_text: str) -> list[dict]:
                         break
         clean_text = _strip_lyric_question_marks(chosen["text"] if is_non_zh else to_hk_traditional(chosen["text"]))
         if clean_text:
+            sp_only_lrc = _extract_standalone_speaker_prefix(clean_text)
+            if sp_only_lrc:
+                pending_spk_lrc = sp_only_lrc
+                i_d = j_d
+                continue
+            if pending_spk_lrc and not DUET_LEAD_SPEAKER_RE.match(clean_text):
+                clean_text = f"{pending_spk_lrc}{clean_text}"
+            pending_spk_lrc = ""
             lines.append({"start": chosen["start"], "end": 0.0, "text": clean_text, "words": []})
         i_d = j_d
 
@@ -751,27 +792,57 @@ def parse_lrc(lrc_text: str) -> list[dict]:
 YRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
 YRC_WORD_RE = re.compile(r"\((\d+),(\d+)(?:,\d+)?\)(.*?)(?=\(\d+,\d+(?:,\d+)?\)|$)")
 BACKING_PAREN_LINE_RE = re.compile(r"^[\(（][^()（）]{1,28}[\)）]$")
-_CANON_BRACKET_SPK_PAT = (
-    r"[\(（\[【]\s*(?:男聲|男声|男|女聲|女声|女|合唱|男女合|男女|合|齊|齐|male|female|all|both|together|chorus|duet)\s*[\)）\]】]"
+_CANON_SPK_WORD_PAT = r"(?:男聲|男声|男|女聲|女声|女|合唱|男女合|男女|合|齊|齐|male|female|all|both|together|chorus|duet)"
+_CANON_BRACKET_SPK_PAT = rf"[\(（\[【]\s*{_CANON_SPK_WORD_PAT}\s*[\)）\]】]"
+_SPK_ATOM_PAT = r"(?:[\u4e00-\u9fff]{1,4}|[A-Za-z]{1,12})"
+# Unified speaker label grammar: single singer ('男', 'J', 'Terence', '陳蕾') OR compound duet chorus ('J+T', 'J&T', 'M+F', '男+女')
+_SPK_LABEL_PAT = rf"(?:{_SPK_ATOM_PAT}(?:\s*[+&＆/／×]\s*{_SPK_ATOM_PAT})?)"
+
+_STANDALONE_COLON_SPK_RE = re.compile(rf"^\s*({_SPK_LABEL_PAT})\s*[:：]\s*$", re.IGNORECASE)
+_STANDALONE_CANON_SPK_RE = re.compile(
+    rf"^\s*(?:[\(（\[【]\s*({_CANON_SPK_WORD_PAT})\s*[\)）\]】]|({_CANON_SPK_WORD_PAT}))\s*[:：]?\s*$",
+    re.IGNORECASE,
 )
+
+
+def _extract_standalone_speaker_prefix(line: str) -> str:
+    """If `line` is ONLY a speaker-header cue with ZERO sung lyric body (e.g. '女：', '男：', '合：',
+    'J:', 'J+T:', '（男）', or bare canonical '男'/'女'/'合'/'Chorus'), return canonical '<label>：'
+    so callers fold it onto the next sung line instead of emitting it as a phantom lyric!
+    """
+    s = (line or "").strip()
+    if not s or len(s) > 24:
+        return ""
+    m_c = _STANDALONE_COLON_SPK_RE.match(s)
+    if m_c:
+        lbl = re.sub(r"\s+", "", m_c.group(1))
+        return f"{lbl}：" if lbl else ""
+    m_b = _STANDALONE_CANON_SPK_RE.match(s)
+    if m_b:
+        lbl = re.sub(r"\s+", "", (m_b.group(1) or m_b.group(2) or ""))
+        return f"{lbl}：" if lbl else ""
+    return ""
+
+
 SPEAKER_PREFIX_RE = re.compile(
-    rf"^\s*(?:(?:[\u4e00-\u9fff]{{1,4}}|[A-Za-z]{{1,12}})\s*[:：]|{_CANON_BRACKET_SPK_PAT})\s*",
+    rf"^\s*(?:{_SPK_LABEL_PAT}\s*[:：]|{_CANON_BRACKET_SPK_PAT})\s*",
     re.IGNORECASE,
 )
 INLINE_SPEAKER_TAG_RE = re.compile(
-    rf"(?:(?:^|(?<=[\s\(（\[【]))(?:[\u4e00-\u9fff]{{1,4}}|[A-Za-z]{{1,12}})\s*[:：]|{_CANON_BRACKET_SPK_PAT})\s*",
+    rf"(?:(?:^|(?<=[\s\(（\[【])){_SPK_LABEL_PAT}\s*[:：]|{_CANON_BRACKET_SPK_PAT})\s*",
     re.IGNORECASE,
 )
 DUET_LEAD_SPEAKER_RE = re.compile(
-    rf"^\s*((?:[\u4e00-\u9fff]{{1,4}}|[A-Za-z]{{1,12}})\s*[:：]|{_CANON_BRACKET_SPK_PAT})\s*",
+    rf"^\s*({_SPK_LABEL_PAT}\s*[:：]|{_CANON_BRACKET_SPK_PAT})\s*",
     re.IGNORECASE,
 )
 DUET_INLINE_SPK_CAP_RE = re.compile(
-    rf"(?:(?:^|(?<=[\s\(（\[【]))((?:[\u4e00-\u9fff]{{1,4}}|[A-Za-z]{{1,12}})\s*[:：])|({_CANON_BRACKET_SPK_PAT}))\s*",
+    rf"(?:(?:^|(?<=[\s\(（\[【]))({_SPK_LABEL_PAT}\s*[:：])|({_CANON_BRACKET_SPK_PAT}))\s*",
     re.IGNORECASE,
 )
 DUET_INLINE_COUNTERPOINT_RE = re.compile(
-    r"^(.*?)[\(（]\s*((?:[\u4e00-\u9fff]{1,4}|[A-Za-z]{1,12})\s*[:：][^()（）]{2,28})[\)）]\s*$"
+    rf"^(.*?)[\(（]\s*({_SPK_LABEL_PAT}\s*[:：][^()（）]{{2,48}})[\)）]\s*$",
+    re.IGNORECASE,
 )
 DUET_BARE_PAREN_COUNTERPOINT_RE = re.compile(
     r"^([^()（）]{4,36}?)\s*[\(（]\s*([^()（）]{3,32}?)\s*[\)）]\s*$"
@@ -783,7 +854,8 @@ DUET_SLASH_COUNTERPOINT_RE = re.compile(
     r"^([^/／]{3,36}?)\s*[/／]\s*([^/／]{3,36})\s*$"
 )
 DUET_PAREN_SPEAKER_LINE_RE = re.compile(
-    r"^[\(（]\s*((?:[\u4e00-\u9fff]{1,4}|[A-Za-z]{1,12})\s*[:：][^()（）]{2,28})[\)）]\s*$"
+    rf"^[\(（]\s*({_SPK_LABEL_PAT}\s*[:：][^()（）]{{2,48}})[\)）]\s*$",
+    re.IGNORECASE,
 )
 DUET_GLOBAL_COLLAB_RE = re.compile(
     r"(?:(?<=\s)|^)(?:feat\.?|ft\.?|vs\.?|duet)(?=[\s.,)）\]】]|$)|合唱|對唱",
@@ -2384,8 +2456,9 @@ def fetch_official_lyrics(
 
     # 3) Unified YouTube Description fusion:
     #    Catches 改詞版 / parodies / brand-new tracks AND official duet MVs whose description carries artist-published
-    #    speaker labels (e.g. 'C:' / 'M:' / 'D:' or '男：' / '女：') that crowd-sourced LRCLIB/NetEase/YRC stripped!
-    if yt_desc and (not best_lines or _pool_duet_tag_count(best_lines) < 2 or not best_artist_matched):
+    #    speaker labels (e.g. 'C:'/'M:'/'D:', 'J:'/'T:'/'J+T:', or '男：'/'女：') that crowd-sourced LRCLIB/NetEase
+    #    stripped or degraded (when best_synced is None so zero verified YRC/synced timing is lost!).
+    if yt_desc and (not best_lines or _pool_duet_tag_count(best_lines) < 2 or not best_artist_matched or best_synced is None):
         desc_lines = extract_lyrics_from_description(yt_desc)
         if desc_lines:
             def _cjk_line_frac(ls_p: list[str]) -> float:
@@ -2403,13 +2476,21 @@ def fetch_official_lyrics(
                 and (desc_cjk != best_cjk)
                 and (desc_cjk == ctx_has_cjk)
             )
+            desc_richer_duet = (
+                _has_verified_duet_tags(desc_lines)
+                and _sources_represent_same_song(best_lines, desc_lines)
+                and (
+                    _pool_duet_tag_count(best_lines) < 2
+                    or (best_synced is None and _pool_duet_tag_count(desc_lines) > _pool_duet_tag_count(best_lines) + 2)
+                )
+            )
             if not best_lines or cross_script_hijack:
                 best_lines = desc_lines
                 best_source = "YouTube Description"
                 if cross_script_hijack:
                     best_synced = None
                     best_synced_score = 0.0
-            elif _has_verified_duet_tags(desc_lines) and _sources_represent_same_song(best_lines, desc_lines):
+            elif desc_richer_duet:
                 best_lines = desc_lines
                 best_source = "YouTube Description (Official Duet)"
                 if best_synced is not None and _pool_duet_tag_count([x.get("text", "") for x in best_synced]) < 2:
@@ -6737,7 +6818,12 @@ def _expand_and_align_duet_counterpoint(
 
     tag_count = sum(1 for ln in lines if _iter_duet_spk_matches((ln.get("text") or "").strip()))
     has_duet_context = (tag_count >= 2) or _is_collab_duet_title(title_hint)
-    chorus_all_keys = _DUET_ALL_KEYS | {"d"}
+    chorus_all_keys = set(_DUET_ALL_KEYS) | {"d"}
+    for ln_ck in lines:
+        for _, _, lbl_ck in _iter_duet_spk_matches((ln_ck.get("text") or "").strip()):
+            k_ck = _norm_speaker_key(lbl_ck)
+            if k_ck and re.search(r"[+&＆/／×,、]", k_ck):
+                chorus_all_keys.add(k_ck)
 
     # Compute per-line & local-neighborhood (±8 lines) solo syllable pace so fast-rap verses and slow-ballad
     # choruses inside the SAME song each use their own true local musical tempo (excluding duet counterpoint bars!)
@@ -6999,11 +7085,20 @@ def _expand_and_align_duet_counterpoint(
             nxt_raw = (nxt.get("text") or "").strip()
             m_p2 = DUET_PAREN_SPEAKER_LINE_RE.match(nxt_raw)
             is_paren_b = bool(m_p2)
-            # NEVER consume `nxt` into Pattern B if `nxt` is itself an inline Pattern-A counterpoint line!
-            nxt_is_inline_a = (not is_paren_b) and bool(
-                DUET_INLINE_COUNTERPOINT_RE.match(nxt_raw)
-                or (DUET_SLASH_COUNTERPOINT_RE.match(nxt_raw) and not CREDIT_LINE_RE.match(nxt_raw))
-                or (has_duet_context and DUET_BARE_PAREN_COUNTERPOINT_RE.match(nxt_raw))
+            # NEVER consume `nxt` into un-parenthesized Pattern B if `nxt` is itself an inline Pattern-A
+            # counterpoint line OR `lines[i + 2]` is an explicit parenthesized counterpoint partner for `nxt`!
+            nxt_owns_paren_counter = (
+                (not is_paren_b)
+                and (i + 2 < n)
+                and bool(DUET_PAREN_SPEAKER_LINE_RE.match((lines[i + 2].get("text") or "").strip()))
+            )
+            nxt_is_inline_a = (not is_paren_b) and (
+                nxt_owns_paren_counter
+                or bool(
+                    DUET_INLINE_COUNTERPOINT_RE.match(nxt_raw)
+                    or (DUET_SLASH_COUNTERPOINT_RE.match(nxt_raw) and not CREDIT_LINE_RE.match(nxt_raw))
+                    or (has_duet_context and DUET_BARE_PAREN_COUNTERPOINT_RE.match(nxt_raw))
+                )
             )
             cnt_txt = m_p2.group(1).strip() if m_p2 else nxt_raw
             m_csp = None if nxt_is_inline_a else DUET_LEAD_SPEAKER_RE.match(cnt_txt)
@@ -7360,14 +7455,16 @@ def _normalize_duet_speakers_and_clean_text(
     if not lines:
         return lines
 
-    # Scan all speaker tags across lines (colon '男：' AND bracketed canonical '（男）'/'(Female)')
+    # Scan all speaker tags across lines (colon '男：', bracketed canonical '（男）', AND standalone speaker headers!)
     seen_keys: list[str] = []
     explicit_role_lines = 0
     has_inferred_duet = any(ln.get("_infer_opp_speaker") or ln.get("_infer_opp_of_next") for ln in lines)
     for ln in lines:
         txt = (ln.get("text") or "").strip()
         line_has_explicit = False
-        for _, _, raw_lbl in _iter_duet_spk_matches(txt):
+        sp_standalone = _extract_standalone_speaker_prefix(txt)
+        iter_lbls = [sp_standalone] if sp_standalone else [lbl for _, _, lbl in _iter_duet_spk_matches(txt)]
+        for raw_lbl in iter_lbls:
             k = _norm_speaker_key(raw_lbl)
             if not k:
                 continue
@@ -7383,19 +7480,31 @@ def _normalize_duet_speakers_and_clean_text(
 
     seen_set = set(seen_keys)
     has_mf_pair = ("m" in seen_set) and ("f" in seen_set)
+    # Compound duet keys ('j+t', 'j&t', 'm+f', '男+女') are structurally 'all', AND their individual component
+    # keys ('j', 't') are provably individual solo singers — NEVER misclassify 't' (Terence) as 'all'!
+    compound_all_keys: set[str] = set()
+    compound_solo_parts: set[str] = set()
+    for k in seen_keys:
+        if re.search(r"[+&＆/／×,、]", k):
+            parts_k = [p.strip() for p in re.split(r"[+&＆/／×,、]+", k) if p.strip()]
+            if len(parts_k) >= 2:
+                compound_all_keys.add(k)
+                compound_solo_parts.update(parts_k)
 
     # Map every speaker key -> canonical HK KTV role ('male' | 'female' | 'all')
     role_map: dict[str, str] = {}
     unknown_keys: list[str] = []
     for k in seen_keys:
-        if k in _DUET_MALE_KEYS or (has_mf_pair and k == "m"):
+        if k in compound_all_keys:
+            role_map[k] = "all"
+        elif k in _DUET_MALE_KEYS or (has_mf_pair and k == "m"):
             role_map[k] = "male"
         elif k in _DUET_FEMALE_KEYS or (has_mf_pair and k == "f"):
             role_map[k] = "female"
         elif (
             k in _DUET_ALL_KEYS
             or (has_mf_pair and k in ("d", "t", "a", "c"))
-            or (k in ("d", "t") and len(seen_keys) >= 3)
+            or (k in ("d", "t") and len(seen_keys) >= 3 and k not in compound_solo_parts and not compound_all_keys)
         ):
             role_map[k] = "all"
         else:
@@ -7481,6 +7590,14 @@ def _normalize_duet_speakers_and_clean_text(
             cur_speaker = ""
         raw_txt = (ln.get("text") or "").strip()
         if not raw_txt:
+            continue
+        # Defense-in-depth: if a standalone speaker header ('男：'/'女：'/'合：'/'男'/'J+T:') ever reaches here,
+        # update cur_speaker and NEVER emit it as a KTV lyric line!
+        sp_standalone_ln = _extract_standalone_speaker_prefix(raw_txt)
+        if sp_standalone_ln:
+            k_st = _norm_speaker_key(sp_standalone_ln)
+            if k_st in role_map:
+                cur_speaker = role_map[k_st]
             continue
         m_pw = DUET_PAREN_SPEAKER_LINE_RE.match(raw_txt)
         txt = m_pw.group(1).strip() if m_pw else raw_txt
