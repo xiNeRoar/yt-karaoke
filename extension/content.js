@@ -1454,6 +1454,80 @@
       }
     }
 
+    // First-Principles Monotonic Slot Partition (eliminates i -> i+2 -> i -> i+2 double-flash flicker!):
+    // Assign each line k a strictly disjoint, monotonically ordered display lifetime [dispStart, dispEnd)
+    // on its assigned ktvSlot (0=top, 1=bottom), so forward playback can NEVER oscillate backwards or flash <150ms.
+    const sections = [];
+    for (let i = 0; i < out.length; i++) {
+      if (i === 0 || out[i].isSectionStart) {
+        sections.push([i, i]);
+      } else {
+        sections[sections.length - 1][1] = i;
+      }
+    }
+
+    const effLineEnd = (idx) => {
+      const ln = out[idx];
+      if (ln.duetTrack === "lead" && idx + 1 < out.length && out[idx + 1].duetTrack === "counter") {
+        return Math.max(ln.end, out[idx + 1].end);
+      }
+      if (ln.duetTrack === "counter" && idx > 0 && out[idx - 1].duetTrack === "lead") {
+        return Math.max(ln.end, out[idx - 1].end);
+      }
+      return ln.end;
+    };
+
+    for (let si = 0; si < sections.length; si++) {
+      const [secStart, secEnd] = sections[si];
+      const nextSecStart = si + 1 < sections.length ? out[sections[si + 1][0]].start : Infinity;
+      const secPreviewStart = Math.max(0, out[secStart].start - 3.5);
+      const secMaxDispEnd = Number.isFinite(nextSecStart) ? nextSecStart - 3.55 : Infinity;
+
+      const bySlot = [[], []];
+      for (let k = secStart; k <= secEnd; k++) {
+        bySlot[out[k].ktvSlot === 1 ? 1 : 0].push(k);
+      }
+
+      for (const seq of bySlot) {
+        for (let pos = 0; pos < seq.length; pos++) {
+          const k = seq[pos];
+          const eEnd = effLineEnd(k);
+          if (pos === 0) {
+            out[k].dispStart = Math.min(out[k].start, secPreviewStart);
+          }
+          if (pos + 1 < seq.length) {
+            const nxt = seq[pos + 1];
+            const gapSame = Math.max(0, out[nxt].start - eEnd);
+            const holdDur = gapSame >= 0.88 ? 0.28 : Math.min(0.22, gapSame * 0.35);
+            const boundary = Math.max(out[k].start + 0.15, Math.min(out[nxt].start, eEnd + holdDur));
+            if (gapSame > 4.5) {
+              out[k].dispEnd = Math.min(out[nxt].start, eEnd + 0.35);
+              out[nxt].dispStart = Math.max(out[k].dispEnd, out[nxt].start - 4.5);
+            } else {
+              out[k].dispEnd = boundary;
+              out[nxt].dispStart = boundary;
+            }
+          } else {
+            out[k].dispEnd = Math.max(eEnd, Math.min(eEnd + 0.45, secMaxDispEnd));
+          }
+        }
+      }
+    }
+
+    // Enforce global per-slot non-overlapping monotonicity across the entire song (even across section boundaries)
+    const lastBySlot = [-1, -1];
+    for (let i = 0; i < out.length; i++) {
+      const s = out[i].ktvSlot === 1 ? 1 : 0;
+      const prevIdx = lastBySlot[s];
+      if (prevIdx >= 0 && out[prevIdx].dispEnd > out[i].dispStart) {
+        out[prevIdx].dispEnd = out[i].dispStart;
+      }
+      if (out[i].dispEnd < out[i].dispStart) {
+        out[i].dispEnd = out[i].dispStart;
+      }
+      lastBySlot[s] = i;
+    }
+
     return out;
   }
 
@@ -1532,8 +1606,16 @@
         slot.fillEl.textContent = "";
         slot.lastText = "";
       }
-      slot.baseEl.style.clipPath = "none";
-      slot.fillEl.style.clipPath = "inset(0 100% 0 0)";
+      const emptyBase = "inset(-40px -40px -40px 0%)";
+      const emptyFill = "inset(-40px 100% -40px -40px)";
+      if (slot.lastBaseClip !== emptyBase) {
+        slot.baseEl.style.clipPath = emptyBase;
+        slot.lastBaseClip = emptyBase;
+      }
+      if (slot.lastFillClip !== emptyFill) {
+        slot.fillEl.style.clipPath = emptyFill;
+        slot.lastFillClip = emptyFill;
+      }
       return;
     }
     if (slot.lastText !== text) {
@@ -1542,17 +1624,27 @@
       slot.lastText = text;
     }
     const p = Math.max(0, Math.min(1, Number(progress) || 0));
+    let baseClip;
+    let fillClip;
     if (p <= 0) {
-      slot.baseEl.style.clipPath = "none";
-      slot.fillEl.style.clipPath = "inset(0 100% 0 0)";
+      baseClip = "inset(-40px -40px -40px 0%)";
+      fillClip = "inset(-40px 100% -40px -40px)";
     } else if (p >= 1) {
-      slot.baseEl.style.clipPath = "inset(0 0 0 100%)";
-      slot.fillEl.style.clipPath = "none";
+      baseClip = "inset(-40px -40px -40px 100%)";
+      fillClip = "inset(-40px 0% -40px -40px)";
     } else {
       const leftPct = (p * 100).toFixed(2);
       const rightPct = (100 - Number(leftPct)).toFixed(2);
-      slot.baseEl.style.clipPath = `inset(-40px -40px -40px ${leftPct}%)`;
-      slot.fillEl.style.clipPath = `inset(-40px ${rightPct}% -40px -40px)`;
+      baseClip = `inset(-40px -40px -40px ${leftPct}%)`;
+      fillClip = `inset(-40px ${rightPct}% -40px -40px)`;
+    }
+    if (slot.lastBaseClip !== baseClip) {
+      slot.baseEl.style.clipPath = baseClip;
+      slot.lastBaseClip = baseClip;
+    }
+    if (slot.lastFillClip !== fillClip) {
+      slot.fillEl.style.clipPath = fillClip;
+      slot.lastFillClip = fillClip;
     }
   }
 
@@ -1591,93 +1683,37 @@
     const baseTime = state.active && engine.isPlaying ? engine.getCurrentPosition() : video.currentTime;
     const now = baseTime + state.lyricsOffsetSec;
 
-    // Find current active line OR the upcoming line right before singing begins
-    let activeIdx = -1;
-    let nextUpcomingIdx = -1;
+    // Stateless Monotonic Slot Partition lookup: each slot has strictly disjoint, monotonically increasing
+    // [dispStart, dispEnd) intervals -> mathematically impossible to oscillate backwards or flash!
+    let topIdx = -1;
+    let bottomIdx = -1;
+    let countdownSec = -1;
+    let countdownLineIdx = -1;
 
     for (let i = 0; i < lines.length; i++) {
-      // Smooth KTV hold: keep finished line (or finished simultaneous duet pair) comfortably lit for 0.45s
-      const isFinishedDuetLead =
-        lines[i].duetTrack === "lead" &&
-        i + 1 < lines.length &&
-        lines[i + 1].duetTrack === "counter" &&
-        lines[i + 1].end <= lines[i].end + 0.05;
-      const nextIdx = isFinishedDuetLead ? i + 2 : i + 1;
-      const nextStart = nextIdx < lines.length ? lines[nextIdx].start : lines[i].end + 1.0;
-      const holdUntil = Math.min(nextStart - 0.05, lines[i].end + 0.45);
-      if (now >= lines[i].start && now <= Math.max(lines[i].end, holdUntil)) {
-        activeIdx = i;
-        break;
+      const ln = lines[i];
+      if (now >= ln.dispStart && now < ln.dispEnd) {
+        if (ln.ktvSlot === 0) {
+          topIdx = i;
+        } else {
+          bottomIdx = i;
+        }
       }
-      if (lines[i].start > now) {
-        nextUpcomingIdx = i;
+      if (countdownSec < 0 && ln.isSectionStart && now < ln.start) {
+        const allowCountdown = (i === 0 && ln.start >= 3.0) || i > 0;
+        const timeUntil = ln.start - now;
+        if (allowCountdown && timeUntil > 0 && timeUntil <= 3.0) {
+          countdownSec = timeUntil;
+          countdownLineIdx = i;
+        }
+      }
+      if (ln.dispStart > now + 4.0) {
         break;
       }
     }
 
-    let topIdx = -1;
-    let bottomIdx = -1;
-    let countdownSec = -1;
-
-    if (activeIdx !== -1) {
-      // Classic HK KTV alternating slots: only pre-load next line when NOT entering an interlude,
-      // AND hold the just-finished previous row at 100% full color for 0.22s on tight back-to-back transitions
-      // (when activeIdx + 1 has >= 0.55s read-ahead margin) so the final syllable visibly completes 100%!
-      const cur = lines[activeIdx];
-      const prevLine = activeIdx > 0 ? lines[activeIdx - 1] : null;
-      const holdJustFinishedPrev =
-        !!prevLine &&
-        !cur.isSectionStart &&
-        !prevLine.isSectionEnd &&
-        !cur.duetTrack &&
-        !prevLine.duetTrack &&
-        prevLine.ktvSlot === 1 - cur.ktvSlot &&
-        now >= prevLine.end &&
-        now - prevLine.end < 0.22 &&
-        (activeIdx + 1 >= lines.length || lines[activeIdx + 1].start - now >= 0.55);
-      const hasImmediateNext = activeIdx + 1 < lines.length && !cur.isSectionEnd;
-      const otherIdx = holdJustFinishedPrev ? activeIdx - 1 : hasImmediateNext ? activeIdx + 1 : -1;
-      if (cur.ktvSlot === 0) {
-        topIdx = activeIdx;
-        bottomIdx = otherIdx;
-      } else {
-        bottomIdx = activeIdx;
-        topIdx = otherIdx;
-      }
-    } else if (nextUpcomingIdx !== -1) {
-      const nextLine = lines[nextUpcomingIdx];
-      const timeUntil = nextLine.start - now;
-      const isAfterBreak = nextUpcomingIdx === 0 || !!nextLine.isSectionStart;
-      // After an interlude, stay cleanly hidden until 3.5s before singing resumes (always on TOP row)
-      // Mid-verse pauses (<4.5s) keep the upcoming line ready seamlessly with no flicker
-      const previewLead = isAfterBreak ? 3.5 : 4.5;
-
-      if (timeUntil <= previewLead) {
-        const hasImmediateFollowing = nextUpcomingIdx + 1 < lines.length && !nextLine.isSectionEnd;
-        if (nextLine.ktvSlot === 0) {
-          topIdx = nextUpcomingIdx;
-          if (hasImmediateFollowing) bottomIdx = nextUpcomingIdx + 1;
-        } else {
-          bottomIdx = nextUpcomingIdx;
-          if (hasImmediateFollowing) topIdx = nextUpcomingIdx + 1;
-        }
-        // Classic 3-2-1 KTV countdown dots before intro (>=3s) or after an instrumental break
-        const allowCountdown =
-          (nextUpcomingIdx === 0 && nextLine.start >= 3.0) ||
-          (nextUpcomingIdx > 0 && !!nextLine.isSectionStart);
-        if (allowCountdown && timeUntil <= 3.0) {
-          countdownSec = timeUntil;
-        }
-      } else {
-        // Long instrumental interlude — hide overlay cleanly so MV shines
-        setSlotContent(ov.topSlot, "", 0);
-        setSlotContent(ov.bottomSlot, "", 0);
-        ov.root.classList.remove("visible");
-        ov.countdownEl.classList.remove("active");
-        return;
-      }
-    } else {
-      // Past final line
+    if (topIdx === -1 && bottomIdx === -1) {
+      // Instrumental interlude or past final line — hide overlay cleanly so MV shines
       setSlotContent(ov.topSlot, "", 0);
       setSlotContent(ov.bottomSlot, "", 0);
       ov.root.classList.remove("visible");
@@ -1690,7 +1726,7 @@
 
     // Update 3-2-1 KTV intro countdown dots (matches upcoming singer color in HK KTV duets!)
     if (countdownSec > 0) {
-      const cdSpk = nextUpcomingIdx >= 0 && lines[nextUpcomingIdx] ? String(lines[nextUpcomingIdx].speaker || "") : "";
+      const cdSpk = countdownLineIdx >= 0 && lines[countdownLineIdx] ? String(lines[countdownLineIdx].speaker || "") : "";
       if (cdSpk) ov.countdownEl.dataset.speaker = cdSpk;
       else delete ov.countdownEl.dataset.speaker;
       ov.countdownEl.classList.add("active");

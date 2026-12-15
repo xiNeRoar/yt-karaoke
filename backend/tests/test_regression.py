@@ -1208,8 +1208,9 @@ def test_question_mark_sanitization_ui_and_security_invariants() -> None:
     assert styles_src.count("-webkit-text-stroke: 1.5px rgba(0, 0, 0, 0.75);") == 2, (
         "Both .ktv-layer-base and .ktv-layer-fill must share identical 1.5px rgba(0, 0, 0, 0.75) stroke!"
     )
-    assert "slot.baseEl.style.clipPath = `inset(-40px -40px -40px ${leftPct}%)`" in content_src
-    assert "slot.fillEl.style.clipPath = `inset(-40px ${rightPct}% -40px -40px)`" in content_src
+    assert "`inset(-40px -40px -40px ${leftPct}%)`" in content_src and "slot.baseEl.style.clipPath =" in content_src
+    assert "`inset(-40px ${rightPct}% -40px -40px)`" in content_src and "slot.fillEl.style.clipPath =" in content_src
+    assert '.clipPath = "none"' not in content_src, "Must never toggle clipPath to 'none' (triggers compositor flicker)!"
     assert "slot.wrap.dataset.speaker" in content_src and "ov.countdownEl.dataset.speaker" in content_src
     assert "Math.max(maxCjkUnits, 15.0)" in content_src
     print("[PASS] Question-mark sanitization (backend + frontend), HK KTV duet styling, visual DB indicators & security hardening")
@@ -2450,43 +2451,123 @@ def test_full_catalog_audit_structural_invariants() -> None:
     assert mgr_m.clear_lyrics_mem_cache("vid1") == 1 and "vid1" not in mgr_m._lyrics_mem_cache and "vid2" in mgr_m._lyrics_mem_cache
     assert mgr_m.clear_lyrics_mem_cache() == 1 and len(mgr_m._lyrics_mem_cache) == 0 and len(mgr_m._lyrics_gdrive_missing) == 0
 
-    # 8) Frontend 60fps KTV final-word 100% completion & HTML/bracket sanitizer (Node VM)
+    # 8) Frontend 60fps KTV Monotonic Slot Partition, Zero-Flicker, Simultaneous Duet & Punctuation Sanitizer (Node VM)
     node_js = r"""
     const fs = require("fs"), vm = require("vm");
     const src = fs.readFileSync(process.argv[1], "utf8");
     const i0 = src.indexOf("const _wordSegmenters =");
     const i1 = src.indexOf("let lyricsReqSeq = 0;");
-    const makeSlot = () => ({ lastSpeaker: "", lastText: "", wrap: { dataset: {} }, baseEl: { textContent: "", style: {} }, fillEl: { textContent: "", style: {} } });
+    const makeSlot = () => ({ lastSpeaker: "", lastText: "", lastBaseClip: "", lastFillClip: "", wrap: { dataset: {} }, baseEl: { textContent: "", style: {} }, fillEl: { textContent: "", style: {} } });
     const makeDot = () => ({ classList: { toggle() {} } });
     const st = { lyricsEnabled: true, lyricsLoading: false, lyricsLines: [], lyricsOffsetSec: 0, active: false };
     const vid = { currentTime: 0 };
-    const ov = { root: { classList: { add(){}, remove(){} } }, topSlot: makeSlot(), bottomSlot: makeSlot(), countdownEl: { textContent: "", dataset: {}, classList: { add(){}, remove(){} } }, cdDots: [makeDot(), makeDot(), makeDot()], statusEl: { textContent: "" } };
-    const code = `let state = __st; const engine = { isPlaying: false, getCurrentPosition: () => 0 }; function ensureLyricsOverlay(){return __ov;} function isAdPlaying(){return false;} function getVideoElement(){return __vid;}\n` + src.slice(i0, i1) + `\nconst _os = setSlotContent; setSlotContent = function(sl, t, p, sp){ sl.t = t; sl.p = p; return _os(sl, t, p, sp); }; module.exports = { normalizeKtvLines, renderLyricsFrame };`;
+    let countdownShown = false;
+    const ov = {
+      root: { classList: { add(){}, remove(){} } },
+      topSlot: makeSlot(),
+      bottomSlot: makeSlot(),
+      countdownEl: { textContent: "", dataset: {}, classList: { add(c){ if (c === "active") countdownShown = true; }, remove(){} } },
+      cdDots: [makeDot(), makeDot(), makeDot()],
+      statusEl: { textContent: "" },
+    };
+    const code = `let state = __st; const engine = { isPlaying: false, getCurrentPosition: () => 0 }; function ensureLyricsOverlay(){return __ov;} function isAdPlaying(){return false;} function getVideoElement(){return __vid;}\n` + src.slice(i0, i1) + `\nconst _os = setSlotContent; setSlotContent = function(sl, t, p, sp){ sl.t = t || ""; sl.p = t ? Math.max(0, Math.min(1, Number(p) || 0)) : 0; return _os(sl, t, p, sp); }; module.exports = { normalizeKtvLines, renderLyricsFrame };`;
     const m = { exports: {} };
     vm.runInNewContext(code, { Intl, Math, Number, String, Array, Set, Object, RegExp, __st: st, __ov: ov, __vid: vid, module: m });
     const lines = m.exports.normalizeKtvLines([
       { start: 10.0, end: 12.0, text: "<b>[MALE VOICE] 【第一句測試</b>", words: [{ start: 10.0, end: 11.98, word: "<b>第一句測" }, { start: 11.98, end: 12.0, word: "試</b>" }] },
       { start: 12.0, end: 14.5, text: "現有選擇題:『願意被愛念』", words: [{ start: 12.0, end: 14.5, word: "現有選擇題:『願意被愛念』" }] },
-      { start: 14.6, end: 17.0, text: "「第三句預載測試！」", words: [{ start: 14.6, end: 17.0, word: "「第三句預載測試！」" }] },
+      // 0.08s breath-gap transitions (the exact reproducer that caused i -> i+2 -> i -> i+2 double-flash before Monotonic Slot Partition!)
+      { start: 14.58, end: 17.0, text: "「第三句預載測試！」", words: [{ start: 14.58, end: 17.0, word: "「第三句預載測試！」" }] },
+      { start: 17.08, end: 19.5, text: "第四句連續呼吸位", words: [{ start: 17.08, end: 19.5, word: "第四句連續呼吸位" }] },
+      { start: 19.58, end: 22.0, text: "第五句無閃爍測試", words: [{ start: 19.58, end: 22.0, word: "第五句無閃爍測試" }] },
+      // Simultaneous duet pair (lead + counter)
+      { start: 22.2, end: 26.0, text: "男主聲道同時唱", speaker: "male", duet_track: "lead", words: [{ start: 22.2, end: 26.0, word: "男主聲道同時唱" }] },
+      { start: 22.8, end: 25.8, text: "女副聲道疊唱緊", speaker: "female", duet_track: "counter", words: [{ start: 22.8, end: 25.8, word: "女副聲道疊唱緊" }] },
+      // 6.5s interlude -> 3-2-1 countdown -> new section
+      { start: 32.5, end: 35.0, text: "間奏後全新一段", words: [{ start: 32.5, end: 35.0, word: "間奏後全新一段" }] },
+      { start: 35.08, end: 37.5, text: "最後一句完成測試", words: [{ start: 35.08, end: 37.5, word: "最後一句完成測試" }] },
     ]);
     if (lines[0].text !== "第一句測試") throw new Error("Dirty text 0: " + lines[0].text);
     if (lines[1].text !== "現有選擇題 願意被愛念") throw new Error("Dirty text 1: " + lines[1].text);
     if (lines[2].text !== "第三句預載測試") throw new Error("Dirty text 2: " + lines[2].text);
-    st.lyricsLines = lines;
-    let maxP0 = 0;
-    for (let ms = 9800; ms <= 15000; ms += 16) {
-      vid.currentTime = ms / 1000;
-      m.exports.renderLyricsFrame();
-      if (ov.topSlot.t === "第一句測試" && ov.topSlot.p > maxP0) maxP0 = ov.topSlot.p;
+
+    // Assert mathematical partition invariant per slot
+    const prevEnd = [-Infinity, -Infinity];
+    for (let i = 0; i < lines.length; i++) {
+      const s = lines[i].ktvSlot;
+      if (!(lines[i].dispEnd > lines[i].dispStart)) throw new Error("Degenerate disp interval at " + i);
+      if (lines[i].dispStart + 1e-6 < prevEnd[s]) throw new Error("Overlapping slot interval at " + i);
+      prevEnd[s] = lines[i].dispEnd;
     }
-    if (maxP0 < 0.99) throw new Error("Line 0 stuck at " + maxP0);
+
+    st.lyricsLines = lines;
+    const maxP = new Array(lines.length).fill(0);
+    const slotSeen = new Array(lines.length).fill(-1);
+    const lastIdx = [-1, -1], curIdx = [-1, -1], curStartMs = [0, 0];
+    let backJumps = 0, briefFlashes = 0, slotFlips = 0, clipNone = 0, simulFrames = 0;
+    const closeRun = (slotId, endMs) => {
+      const idx = curIdx[slotId];
+      if (idx >= 0) {
+        if (endMs - curStartMs[slotId] < 150) briefFlashes++;
+        curIdx[slotId] = -1;
+      }
+    };
+    for (let ms = 6000; ms <= 40000; ms += 16) {
+      const now = ms / 1000;
+      vid.currentTime = now;
+      m.exports.renderLyricsFrame();
+      for (const sl of [ov.topSlot, ov.bottomSlot]) {
+        if (sl.baseEl.style.clipPath === "none" || sl.fillEl.style.clipPath === "none") clipNone++;
+      }
+      for (const [slotId, sl] of [[0, ov.topSlot], [1, ov.bottomSlot]]) {
+        let matched = -1;
+        if (sl.t) {
+          for (let i = 0; i < lines.length; i++) {
+            if (lines[i].ktvSlot === slotId && lines[i].text === sl.t && now >= lines[i].dispStart - 1e-6 && now < lines[i].dispEnd + 1e-6) {
+              matched = i; break;
+            }
+          }
+        }
+        if (matched !== curIdx[slotId]) {
+          closeRun(slotId, ms);
+          if (matched >= 0) {
+            if (lastIdx[slotId] !== -1 && matched < lastIdx[slotId]) backJumps++;
+            lastIdx[slotId] = matched;
+            curIdx[slotId] = matched;
+            curStartMs[slotId] = ms;
+          }
+        }
+        if (matched >= 0) {
+          if (slotSeen[matched] !== -1 && slotSeen[matched] !== slotId) slotFlips++;
+          slotSeen[matched] = slotId;
+          if (sl.p > maxP[matched]) maxP[matched] = sl.p;
+        }
+      }
+      const bothDuet =
+        (ov.topSlot.t === "男主聲道同時唱" && ov.bottomSlot.t === "女副聲道疊唱緊") ||
+        (ov.topSlot.t === "女副聲道疊唱緊" && ov.bottomSlot.t === "男主聲道同時唱");
+      if (bothDuet && ov.topSlot.p > 0.05 && ov.topSlot.p < 0.99 && ov.bottomSlot.p > 0.05 && ov.bottomSlot.p < 0.99) {
+        simulFrames++;
+      }
+    }
+    closeRun(0, 40016);
+    closeRun(1, 40016);
+    for (let i = 0; i < lines.length; i++) {
+      if (maxP[i] < 0.99) throw new Error(`Line ${i} (${lines[i].text}) stuck at ${maxP[i]}`);
+    }
+    if (backJumps !== 0) throw new Error("Backward slot jump flicker detected: " + backJumps);
+    if (briefFlashes !== 0) throw new Error("Brief <150ms slot flash detected: " + briefFlashes);
+    if (slotFlips !== 0) throw new Error("Slot flip detected: " + slotFlips);
+    if (clipNone !== 0) throw new Error("clipPath='none' compositor toggle detected: " + clipNone);
+    if (simulFrames < 50) throw new Error("Simultaneous duet sweeping broken: simulFrames=" + simulFrames);
+    if (!countdownShown) throw new Error("Interlude 3-2-1 countdown did not activate");
     """
     r_node = subprocess.run(
         ["node", "-e", node_js, str(BACKEND.parent / "extension" / "content.js")],
         capture_output=True, text=True, encoding="utf-8",
     )
     assert r_node.returncode == 0, f"Frontend 60fps invariant test failed: {r_node.stderr}"
-    print("[PASS] Full 89-song audit structural invariants (HTML/CC/brackets, bilingual credits, 2-spk duets, solo split, 60fps 100% hold)")
+    print("[PASS] Full 90-song audit structural invariants (HTML/CC/brackets, bilingual credits, 2-spk duets, solo split, monotonic 60fps zero-flicker)")
 
 
 def main() -> int:
