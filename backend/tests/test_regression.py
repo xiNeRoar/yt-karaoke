@@ -2570,6 +2570,137 @@ def test_full_catalog_audit_structural_invariants() -> None:
     print("[PASS] Full 90-song audit structural invariants (HTML/CC/brackets, bilingual credits, 2-spk duets, solo split, monotonic 60fps zero-flicker)")
 
 
+def test_zero_uncovered_singing_structural_invariants() -> None:
+    """Lock in all 3 zero-tradeoff uncovered-singing invariants:
+    1) Precision-weighted & Trad/Simp-deduplicated phrase-rescue pool selection (blocks mega-medleys & broken covers).
+    2) Stage-2 CTC Vocal-Mass Conservation Gate (_find_ctc_evacuated_subruns) catching evacuated single lines &
+       domino-crushed sub-runs while strictly leaving legitimate LRC/Stage-1 shifts untouched (zero tradeoff!).
+    3) Edge-preserving macro-slice vocal-tail walk + ASR-verified anchor-absorbed edge recovery in live alignment.
+    """
+    import numpy as np
+    import lyrics_worker as lw
+
+    # 1) Vocal-Mass Conservation Gate (_find_ctc_evacuated_subruns):
+    #    Active singing across 0..40s (-20 dB), global_thr = -40 dB
+    db20 = np.full(2000, -20.0, dtype=np.float32)
+    thr = -40.0
+
+    # Case A: Single line dragged -2s early off its active scaffold (like -n790YakYKc line 38!)
+    lines_a = [
+        {"start": 10.0, "end": 15.0, "text": "大丈夫 僕が横にいるよ"},
+        {"start": 15.0, "end": 21.0, "text": "見えない線を繋ごう"},
+        {"start": 21.0, "end": 25.0, "text": "僕ら見つけあって 手繰りあって"},
+    ]
+    by_a = {
+        0: [{"start": 10.0, "end": 13.1, "word": "大丈夫"}],
+        1: [{"start": 13.1, "end": 15.7, "word": "見えない線を繋ごう"}],
+        2: [{"start": 21.0, "end": 25.0, "word": "僕ら見つけあって"}],
+    }
+    ev_a = lw._find_ctc_evacuated_subruns([0, 1, 2], lines_a, by_a, db20, thr)
+    assert len(ev_a) == 1 and ev_a[0][0] == 1 and ev_a[0][1] == 1 and ev_a[0][2] >= 4.5, ev_a
+
+    # Case B: Domino crushed sub-run including short (<1.0s) displaced line (like 4RCCySrFj1U lines 61..66!)
+    lines_b = [
+        {"start": 5.0, "end": 7.0, "text": "抵你死 快啲去死"},
+        {"start": 7.0, "end": 9.5, "text": "你今次終於都收皮"},
+        {"start": 9.5, "end": 11.5, "text": "想你死 快啲去死"},
+        {"start": 11.5, "end": 13.5, "text": "見到你經已想死"},
+        {"start": 13.5, "end": 14.1, "text": "一張相"},
+        {"start": 14.1, "end": 15.9, "text": "不需解釋 不必掩飾"},
+        {"start": 15.9, "end": 17.7, "text": "必須吊起 立即處死"},
+        {"start": 17.7, "end": 19.3, "text": "高舉著正義旗"},
+    ]
+    by_b = {
+        0: [{"start": 5.0, "end": 7.5, "word": "a"}],
+        1: [{"start": 13.6, "end": 14.5, "word": "b"}],
+        2: [{"start": 14.6, "end": 15.3, "word": "c"}],
+        3: [{"start": 15.3, "end": 16.1, "word": "d"}],
+        4: [{"start": 16.2, "end": 16.5, "word": "e"}],
+        5: [{"start": 16.6, "end": 17.3, "word": "f"}],
+        6: [{"start": 17.4, "end": 18.2, "word": "g"}],
+        7: [{"start": 18.2, "end": 19.2, "word": "h"}],
+    }
+    ev_b = lw._find_ctc_evacuated_subruns(list(range(8)), lines_b, by_b, db20, thr)
+    assert len(ev_b) == 1 and ev_b[0][0] == 1 and ev_b[0][1] == 6 and ev_b[0][2] >= 5.0, ev_b
+
+    # Case C (ZERO-TRADEOFF NEGATIVE TEST): Legitimately shifted LRC lines whose old scaffold was SILENT
+    # OR is now covered by an adjacent line MUST NEVER trigger evacuation rescue!
+    db20_sil = np.full(2000, -20.0, dtype=np.float32)
+    db20_sil[750:1050] = -70.0  # 15.0..21.0 is pure silence (old LRC was sitting in silence!)
+    assert lw._find_ctc_evacuated_subruns([0, 1, 2], lines_a, by_a, db20_sil, thr) == []
+    # And if line 2 covers 15.0..21.0 (legitimate boundary slide where vocals ARE covered by line 2):
+    by_covered = {
+        0: [{"start": 10.0, "end": 13.1, "word": "a"}],
+        1: [{"start": 13.1, "end": 15.2, "word": "b"}],
+        2: [{"start": 15.2, "end": 25.0, "word": "c"}],
+    }
+    assert lw._find_ctc_evacuated_subruns([0, 1, 2], lines_a, by_covered, db20, thr) == []
+
+    # 2) Phrase-rescue pool deduplication & precision ranking (mock NetEase client):
+    #    Bloated 110-line mega-medley (low precision) + Trad broken cover inserted FIRST vs Simp complete original SECOND
+    asr_probe = [
+        {"start": 10.0, "end": 14.0, "text": "才女收鮮花一般較多"},
+        {"start": 14.0, "end": 18.0, "text": "失蹤光陰一段較多"},
+        {"start": 18.0, "end": 22.0, "text": "這個白痴 為了陪你活一次"},
+        {"start": 22.0, "end": 26.0, "text": "沒智商 得個痴 時常被騙極容易"},
+        {"start": 26.0, "end": 30.0, "text": "其實詐蠢 全為你"},
+        {"start": 30.0, "end": 34.0, "text": "付出的機智"},
+    ]
+    core_lrc = "\n".join([
+        "[00:10.00]才女收鲜花一般较多",
+        "[00:14.00]失踪光阴一段较多",
+        "[00:18.00]这个白痴 为了陪你活一次",
+        "[00:22.00]没智商 得个痴 时常被骗极容易",
+        "[00:26.00]其实诈蠢 全为你",
+    ])
+    cover_lrc = core_lrc + "\n[00:30.00]全为你付出的心意\n[00:34.00]其他多出来的一句歌词"
+    orig_lrc = core_lrc + "\n[00:30.00]付出的机智\n[00:34.00]其他多出来的一句歌词"
+    medley_lrc = core_lrc + "\n" + "\n".join(f"[01:{k:02d}.00]无关串烧歌词第{k}句内容" for k in range(1, 105))
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._p = payload
+        def json(self):
+            return self._p
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def post(self, url, **kw):
+            return _FakeResp({"result": {"songs": [
+                {"id": 101, "name": "狂串乐基儿", "ar": [{"name": "某串烧"}]},
+                {"id": 102, "name": "天才与白癡（翻唱）", "ar": [{"name": "嘉颖呀"}]},
+                {"id": 103, "name": "天才与白痴", "ar": [{"name": "古巨基"}]},
+            ]}})
+        def get(self, url, params=None, **kw):
+            sid = (params or {}).get("id")
+            lrc_map = {101: medley_lrc, 102: cover_lrc, 103: orig_lrc}
+            return _FakeResp({"lrc": {"lyric": lrc_map.get(sid, "")}})
+
+    orig_httpx_client = lw.httpx.Client
+    try:
+        lw.httpx.Client = _FakeClient
+        pools = lw.search_official_lyrics_pools_by_sung_phrases(asr_probe, artist_hint="MC 張天賦")
+    finally:
+        lw.httpx.Client = orig_httpx_client
+    assert len(pools) == 1, f"Expected 1 canonical deduplicated pool, got {len(pools)}"
+    assert any("付出的機智" in ln for ln in pools[0]), f"Complete original lost to broken cover/medley: {pools[0]}"
+    assert not any("无关串烧" in ln or "無關串燒" in ln for ln in pools[0]), "Mega-medley leaked into rescued pool!"
+
+    # 3) Verify M2i Vocal-Mass Conservation runs AFTER M2h chorus rescue, and macro-slice edge tail walk exists
+    lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert lw_src.index("_rescue_drifted_repeated_choruses(") < lw_src.index("_find_ctc_evacuated_subruns("), (
+        "M2i Vocal-Mass Conservation MUST run AFTER M2h chorus rescue & exploded-line guard!"
+    )
+    assert "Case 3B (ASR-Verified Anchor-Absorbed Trailing Line)" in lw_src
+    assert "Case 1B (ASR-Verified Anchor-Absorbed Leading Line)" in lw_src
+    print("[PASS] Zero-uncovered-singing structural invariants (precision/Trad-Simp rescue dedup, M2i Vocal-Mass Conservation, edge tail walk)")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -2597,6 +2728,7 @@ def main() -> int:
     test_lock_heartbeat_during_queue_wait()
     test_worker_error_classification_and_stderr_summary()
     test_full_catalog_audit_structural_invariants()
+    test_zero_uncovered_singing_structural_invariants()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

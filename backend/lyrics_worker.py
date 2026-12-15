@@ -2705,7 +2705,8 @@ def search_official_lyrics_pools_by_sung_phrases(asr_segs: list[dict], artist_hi
             for s in songs:
                 sid = s.get("id")
                 tr_name = s.get("name") or ""
-                base_t = _norm_lyrics_cmp(re.sub(r"[\(\[（【［].*?[\)\]）】］]", "", tr_name)) or str(sid)
+                base_t_raw = re.sub(r"[\(\[（【［].*?[\)\]）】］]", "", tr_name)
+                base_t = _norm_lyrics_cmp(to_simplified(base_t_raw)) or str(sid)
                 if not sid or sid in seen_song_ids:
                     continue
                 seen_song_ids.add(sid)
@@ -2724,6 +2725,7 @@ def search_official_lyrics_pools_by_sung_phrases(asr_segs: list[dict], artist_hi
                         continue
                     # Script-aware verification (strips unsung speaker tags like '（男）'/'男：' before matching!)
                     hit_lines = 0
+                    sim_mass = 0.0
                     cjk_pool_lines = 0
                     cjk_hit_lines = 0
                     valid_pool_lines = 0
@@ -2739,10 +2741,13 @@ def search_official_lyrics_pools_by_sung_phrases(asr_segs: list[dict], artist_hi
                         is_cjk_ln = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff]", sung_ln)) >= 4
                         if is_cjk_ln:
                             cjk_pool_lines += 1
-                        if (is_cjk_ln and nln[:4] in asr_blob) or any(
-                            _lyric_similarity(seg["text"], sung_ln) >= (0.45 if is_cjk_ln else 0.52) for seg in asr_segs
-                        ):
+                        best_seg_sim = max((_lyric_similarity(seg["text"], sung_ln) for seg in asr_segs), default=0.0)
+                        prefix_hit = bool(is_cjk_ln and nln[:4] in asr_blob)
+                        if prefix_hit or best_seg_sim >= (0.45 if is_cjk_ln else 0.52):
                             hit_lines += 1
+                            # Continuous similarity mass distinguishes exact originals ('付出的機智'=1.0)
+                            # from partial/typo covers ('全為你付出的心意'=0.5) even when both pass prefix_hit!
+                            sim_mass += max(best_seg_sim, 0.40 if (prefix_hit and nln in asr_blob) else 0.20)
                             if is_cjk_ln:
                                 cjk_hit_lines += 1
                     artists = "/".join((a.get("name") or "") for a in (s.get("ar") or s.get("artists") or []))
@@ -2751,10 +2756,17 @@ def search_official_lyrics_pools_by_sung_phrases(asr_segs: list[dict], artist_hi
                     # a Mandarin song from 3 English words in an English interview!), and artist-unmatched rescues
                     # require >=4 matched lines and >=18% unique-line coverage!
                     cjk_script_ok = (cjk_pool_lines < max(4, int(0.40 * max(1, valid_pool_lines)))) or (cjk_hit_lines >= 3)
+                    precision = float(hit_lines) / max(1.0, float(valid_pool_lines))
+                    # Reject bloated mega-medley tracks (>=90 unique lines with <14% precision, e.g. 14-song compilations)
+                    # so foreign songs from a mega-medley can NEVER pollute a single song!
+                    if valid_pool_lines >= 90 and precision < 0.14:
+                        continue
                     min_req_hits = 3 if ar_bonus > 0.0 else max(4, int(0.18 * max(1, valid_pool_lines)))
                     if cjk_script_ok and hit_lines >= min_req_hits:
                         duet_bonus = 2.0 if spk_tagged_cnt >= 2 else 0.0
-                        rank_sc = float(hit_lines) + ar_bonus + duet_bonus
+                        cover_pen = -0.35 if re.search(r"(翻唱|cover|dj版|remix|伴奏|原唱)", tr_name, re.IGNORECASE) else 0.0
+                        # Precision & similarity-mass weighted score: prefers exact complete originals over covers/medleys
+                        rank_sc = (0.65 * float(hit_lines) + 0.35 * sim_mass) * (0.55 + 0.45 * precision) + ar_bonus + duet_bonus + cover_pen
                         prev_best = best_by_title.get(base_t)
                         if prev_best is None:
                             title_order.append(base_t)
@@ -2764,14 +2776,28 @@ def search_official_lyrics_pools_by_sung_phrases(asr_segs: list[dict], artist_hi
                 except Exception:
                     continue
 
+    # Emit rescued pools strictly sorted by quality (rank_sc descending) AND deduplicated by lyric content
+    # so a lower-scoring broken user cover (e.g. Trad/Simp variant) can NEVER beat or block the complete original!
+    ranked_entries = sorted(best_by_title.values(), key=lambda x: (-x[0], -x[1]))
     rescued_pools: list[list[str]] = []
-    for bt in title_order:
-        _, hit_lines, artists, tr_name, lines = best_by_title[bt]
+    rescued_sets: list[set[str]] = []
+    for _, hit_lines, artists, tr_name, lines in ranked_entries:
+        c_set = {
+            _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))
+            for x in lines
+            if len(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))) >= 4
+        }
+        if c_set and any(
+            (len(c_set & es) / max(1, min(len(c_set), len(es)))) >= 0.45 for es in rescued_sets
+        ):
+            continue
         print(
             f"[Lyrics] Phrase-search rescued song: {artists} - {tr_name} (matched {hit_lines} lines)",
             flush=True,
         )
         rescued_pools.append(lines)
+        if c_set:
+            rescued_sets.append(c_set)
     return rescued_pools
 
 
@@ -4708,13 +4734,17 @@ def _live_section_anchored_align(
                     # Isolated 1-line foreign intrusion -> re-match strictly inside surrounding song pool p_prev!
                     alt = _best_single(cur.get("_asr_text", ""), m_out[i - 1]["text"], cur_pool=p_prev, restrict_pool=p_prev)
                     if alt and alt[2] >= 0.26:
-                        cleaned_m.append({"start": cur["start"], "end": cur["end"], "text": alt[1], "sim": alt[2]})
+                        cleaned_m.append({
+                            "start": cur["start"],
+                            "end": cur["end"],
+                            "text": alt[1],
+                            "sim": alt[2],
+                            "_asr_text": cur.get("_asr_text", ""),
+                        })
                     # Otherwise drop the foreign intrusion cleanly so internal gap recovery restores the real line!
                 else:
-                    cleaned_m.append({k: v for k, v in cur.items() if k != "_asr_text"})
+                    cleaned_m.append(dict(cur))
             m_out = cleaned_m
-        else:
-            m_out = [{k: v for k, v in cur.items() if k != "_asr_text"} for cur in m_out]
 
         return m_out, u_gaps
 
@@ -5119,7 +5149,20 @@ def _live_section_anchored_align(
         rem_last = max(0, len(pl_last) - 1 - int(last_r[-1].get("_idx", len(pl_last) - 1)))
         tight_el = min(total_sec_est, float(last_r[-1]["end"]) + 3.0)
         if rem_last == 0:
-            end_last = tight_el
+            # Walk forward across contiguous singing decay (<=2.0s silence gap, up to +10s) so slow expressive
+            # final words are NEVER clipped by an early Whisper segment end, while still rejecting MC banter!
+            tail_probe_e = min(total_sec_est, float(last_r[-1]["end"]) + 10.0)
+            _, _, v_end_tail = _contiguous_vocal_span(
+                db_profile, step_sec, gap_thr, float(last_r[-1]["end"]), tail_probe_e, direction="forward", max_silent_gap=2.0
+            )
+            cand_el = min(total_sec_est, max(tight_el, v_end_tail + 1.5))
+            if cand_el > tight_el + 1.0 and _is_unaccompanied_spoken_banter_cluster(
+                [{"start": float(last_r[-1]["end"]) + 1.0, "end": cand_el}],
+                ref_sing_items, db_profile, db_inst_prof, step_sec,
+            ):
+                end_last = tight_el
+            else:
+                end_last = cand_el
         else:
             end_last = min(total_sec_est, float(last_r[-1]["end"]) + max(10.0, rem_last * 4.5 + 4.0))
             _, _, v_trail_e = _contiguous_vocal_span(
@@ -5147,7 +5190,18 @@ def _live_section_anchored_align(
                 lead_cur = max(0, int(r_cur[0].get("_idx", 0)))
                 tight_s = max(sl_s, float(r_cur[0]["start"]) - 3.0)
                 if lead_cur == 0:
-                    sl_s = tight_s
+                    lead_probe_s = max(sl_s, float(r_cur[0]["start"]) - 6.0)
+                    _, v_head_c, _ = _contiguous_vocal_span(
+                        db_profile, step_sec, gap_thr, lead_probe_s, float(r_cur[0]["start"]), direction="backward", max_silent_gap=2.0
+                    )
+                    cand_s0 = max(sl_s, min(tight_s, v_head_c - 1.5))
+                    if cand_s0 < tight_s - 1.0 and _is_unaccompanied_spoken_banter_cluster(
+                        [{"start": cand_s0, "end": float(r_cur[0]["start"]) - 1.0}],
+                        ref_sing_items, db_profile, db_inst_prof, step_sec,
+                    ):
+                        sl_s = tight_s
+                    else:
+                        sl_s = cand_s0
                 else:
                     cand_s = max(sl_s, float(r_cur[0]["start"]) - max(10.0, lead_cur * 4.5 + 4.0))
                     _, v_lead_c, _ = _contiguous_vocal_span(
@@ -5165,7 +5219,18 @@ def _live_section_anchored_align(
                 rem_cur = max(0, len(pl_cur) - 1 - int(r_cur[-1].get("_idx", len(pl_cur) - 1)))
                 tight_e = min(sl_e, float(r_cur[-1]["end"]) + 3.0)
                 if rem_cur == 0:
-                    sl_e = tight_e
+                    tail_probe_c = min(sl_e, float(r_cur[-1]["end"]) + 10.0)
+                    _, _, v_tail_c0 = _contiguous_vocal_span(
+                        db_profile, step_sec, gap_thr, float(r_cur[-1]["end"]), tail_probe_c, direction="forward", max_silent_gap=2.0
+                    )
+                    cand_e0 = min(sl_e, max(tight_e, v_tail_c0 + 1.5))
+                    if cand_e0 > tight_e + 1.0 and _is_unaccompanied_spoken_banter_cluster(
+                        [{"start": float(r_cur[-1]["end"]) + 1.0, "end": cand_e0}],
+                        ref_sing_items, db_profile, db_inst_prof, step_sec,
+                    ):
+                        sl_e = tight_e
+                    else:
+                        sl_e = cand_e0
                 else:
                     cand_e = min(sl_e, float(r_cur[-1]["end"]) + max(10.0, rem_cur * 4.5 + 4.0))
                     _, _, v_trail_c = _contiguous_vocal_span(
@@ -5270,9 +5335,11 @@ def _live_section_anchored_align(
         next_bound = (song_runs[r_i + 1][0]["start"] - 0.5) if (r_i + 1 < len(song_runs)) else total_sec_est
 
         # 1) Leading lines recovery (0 .. first_idx - 1) walking BACKWARD across contiguous singing
-        first_item = run[0]
+        run_work = [dict(it) for it in run]
+        first_item = run_work[0]
         first_idx = first_item["_idx"]
-        if first_idx > 0 and first_item["start"] - prev_bound >= 1.2 and (first_idx <= 2 or len(run) >= 3):
+        lead_recovered = False
+        if first_idx > 0 and first_item["start"] - prev_bound >= 1.2 and (first_idx <= 2 or len(run_work) >= 3):
             lead_n = first_idx
             lead_weights = [max(1.0, estimate_syllable_units(pl[m_i])) for m_i in range(lead_n)]
             lead_syl = sum(lead_weights)
@@ -5298,9 +5365,48 @@ def _live_section_anchored_align(
                             "text": pl[m_i],
                             "sim": 0.0,
                         })
+                    lead_recovered = True
+
+        # Case 1B (ASR-Verified Anchor-Absorbed Leading Line): if Whisper merged pl[0..first_idx] into first_item!
+        if (not lead_recovered) and 1 <= first_idx <= 2:
+            asr_first = _norm_lyrics_cmp(first_item.get("_asr_text", ""))
+            anch_first = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", first_item["text"]))
+            miss_lead_txts = [pl[m_i] for m_i in range(first_idx)]
+            miss_lead_norm = "".join(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", t)) for t in miss_lead_txts)
+            extra_head_len = len(asr_first) - len(anch_first)
+            asr_has_lead = bool(
+                miss_lead_norm
+                and extra_head_len >= max(3, int(0.55 * len(miss_lead_norm)))
+                and (
+                    _lyric_similarity(asr_first[: max(len(miss_lead_norm) + 2, extra_head_len + 2)], miss_lead_norm) >= 0.35
+                    or extra_head_len >= int(0.80 * len(miss_lead_norm))
+                )
+            )
+            if asr_has_lead:
+                all_lead_lines = miss_lead_txts + [first_item["text"]]
+                all_w = [max(1.0, estimate_syllable_units(t)) for t in all_lead_lines]
+                tot_syl = sum(all_w)
+                span_s_all = float(first_item["start"])
+                span_e_all = float(first_item["end"])
+                if (span_e_all - span_s_all) >= max(1.2, 0.12 * tot_syl):
+                    act_all, _, _ = _active_vocal_span(span_s_all, span_e_all)
+                    if act_all >= max(0.8, 0.10 * tot_syl):
+                        acc = 0.0
+                        for m_i, wt in enumerate(all_w[:-1]):
+                            s_m = span_s_all + (span_e_all - span_s_all) * (acc / tot_syl)
+                            acc += wt
+                            e_m = span_s_all + (span_e_all - span_s_all) * (acc / tot_syl)
+                            filled.append({
+                                "start": round(s_m, 2),
+                                "end": round(max(s_m + 0.25, e_m), 2),
+                                "text": all_lead_lines[m_i],
+                                "sim": 0.0,
+                            })
+                        first_item["start"] = round(span_s_all + (span_e_all - span_s_all) * (acc / tot_syl), 2)
+                        first_item["end"] = round(max(first_item["start"] + 0.25, span_e_all), 2)
+                        first_item["sim"] = 0.0
 
         # 2) Anchors + syllable-rate-aware internal gap recovery (handles both clean gaps AND touching Whisper edges!)
-        run_work = [dict(it) for it in run]
         for k, cur in enumerate(run_work):
             cur_entry = {k2: v2 for k2, v2 in cur.items() if not k2.startswith("_")}
             filled.append(cur_entry)
@@ -5324,6 +5430,7 @@ def _live_section_anchored_align(
         last_item = run_work[-1]
         last_idx = last_item["_idx"]
         trail_n_chk = (len(pl) - 1 - last_idx) if 0 <= last_idx < len(pl) - 1 else 0
+        trail_recovered = False
         if trail_n_chk > 0 and next_bound - last_item["end"] >= 1.2 and (trail_n_chk <= 2 or len(run_work) >= 3):
             trail_n = trail_n_chk
             trail_weights = [max(1.0, estimate_syllable_units(pl[last_idx + 1 + m_i])) for m_i in range(trail_n)]
@@ -5350,6 +5457,45 @@ def _live_section_anchored_align(
                             "text": pl[last_idx + 1 + m_i],
                             "sim": 0.0,
                         })
+                    trail_recovered = True
+
+        # Case 3B (ASR-Verified Anchor-Absorbed Trailing Line): if Whisper merged pl[last_idx..end] into last_item!
+        if (not trail_recovered) and 1 <= trail_n_chk <= 2 and filled:
+            asr_last = _norm_lyrics_cmp(last_item.get("_asr_text", ""))
+            anch_last = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", last_item["text"]))
+            miss_trail_txts = [pl[last_idx + 1 + m_i] for m_i in range(trail_n_chk)]
+            miss_trail_norm = "".join(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", t)) for t in miss_trail_txts)
+            extra_tail_len = len(asr_last) - len(anch_last)
+            asr_has_trail = bool(
+                miss_trail_norm
+                and extra_tail_len >= max(3, int(0.55 * len(miss_trail_norm)))
+                and (
+                    _lyric_similarity(asr_last[-max(len(miss_trail_norm) + 2, extra_tail_len + 2) :], miss_trail_norm) >= 0.35
+                    or extra_tail_len >= int(0.80 * len(miss_trail_norm))
+                )
+            )
+            if asr_has_trail:
+                all_trail_lines = [last_item["text"]] + miss_trail_txts
+                all_w = [max(1.0, estimate_syllable_units(t)) for t in all_trail_lines]
+                tot_syl = sum(all_w)
+                span_s_all = float(filled[-1]["start"])
+                span_e_all = float(filled[-1]["end"])
+                if (span_e_all - span_s_all) >= max(1.2, 0.12 * tot_syl):
+                    act_all, _, _ = _active_vocal_span(span_s_all, span_e_all)
+                    if act_all >= max(0.8, 0.10 * tot_syl):
+                        acc = all_w[0]
+                        filled[-1]["end"] = round(max(span_s_all + 0.25, span_s_all + (span_e_all - span_s_all) * (acc / tot_syl)), 2)
+                        filled[-1]["sim"] = 0.0
+                        for m_i, wt in enumerate(all_w[1:]):
+                            s_m = span_s_all + (span_e_all - span_s_all) * (acc / tot_syl)
+                            acc += wt
+                            e_m = span_s_all + (span_e_all - span_s_all) * (acc / tot_syl)
+                            filled.append({
+                                "start": round(s_m, 2),
+                                "end": round(max(s_m + 0.25, e_m), 2),
+                                "text": miss_trail_txts[m_i],
+                                "sim": 0.0,
+                            })
 
     matched = filled
 
@@ -7614,6 +7760,90 @@ def _infer_untagged_duet_speakers_from_audio(
     return out
 
 
+def _find_ctc_evacuated_subruns(
+    blk: list[int],
+    lines: list[dict],
+    by_line: dict[int, list[dict]],
+    db20: np.ndarray,
+    global_thr: float,
+) -> list[tuple[int, int, float]]:
+    """First-principles Vocal-Mass Conservation detector for Stage-2 Block CTC:
+    Finds contiguous sub-runs `(pos_a, pos_b, uncovered_active_sec)` inside `blk` where block CTC
+    either displaced line(s) off their active-singing scaffold `[orig_s, orig_e]` (`overlap < 25%`)
+    OR crushed them (`ctc_dur < 0.55 * orig_dur` and `< 0.13s/syl`) WHILE leaving `>= 1.1s` of active
+    singing inside `[orig_s, orig_e]` completely uncovered by ANY line in the block!
+    Zero-tradeoff property: legitimately shifted lines (whose old scaffold was silent OR is now covered
+    by an adjacent line in the block) NEVER trigger this detector.
+    """
+    if not blk or len(db20) < 20:
+        return []
+    n_db = len(db20)
+    block_cov = np.zeros(n_db, dtype=bool)
+    for li in blk:
+        ws = by_line.get(li) or []
+        if not ws:
+            continue
+        f0 = max(0, int((float(ws[0]["start"]) - 0.15) / 0.02))
+        f1 = min(n_db, int((float(ws[-1]["end"]) + 0.15) / 0.02) + 1)
+        block_cov[f0:f1] = True
+
+    def _uncov_active_sec(t0: float, t1: float, cov_arr: np.ndarray) -> tuple[float, float]:
+        f0 = max(0, int(t0 / 0.02))
+        f1 = min(n_db, int(t1 / 0.02))
+        if f1 <= f0 + 10:
+            return 0.0, 0.0
+        act = db20[f0:f1] > global_thr
+        act_frac = float(np.mean(act))
+        uncov = float(np.sum(act & (~cov_arr[f0:f1]))) * 0.02
+        return uncov, act_frac
+
+    n_blk = len(blk)
+    evacuated = [False] * n_blk
+    crushed_flag = [False] * n_blk
+    for pos, li in enumerate(blk):
+        ws = by_line.get(li) or []
+        if not ws:
+            continue
+        orig_s = float(lines[li]["start"])
+        orig_e = float(lines[li]["end"])
+        orig_dur = orig_e - orig_s
+        if orig_dur < 0.45:
+            continue
+        ctc_s = float(ws[0]["start"])
+        ctc_e = float(ws[-1]["end"])
+        ctc_dur = max(0.05, ctc_e - ctc_s)
+        n_syl = max(1.0, estimate_syllable_units(lines[li].get("text", "")))
+        ov_sec = max(0.0, min(orig_e, ctc_e) - max(orig_s, ctc_s))
+        is_displaced = (ov_sec / orig_dur) < 0.25
+        is_crushed = (orig_dur >= 1.0) and (ctc_dur < 0.55 * orig_dur) and ((ctc_dur / n_syl) < 0.145)
+        crushed_flag[pos] = is_displaced or is_crushed
+        if orig_dur < 1.0 or not (is_displaced or is_crushed):
+            continue
+        uncov_s, act_f = _uncov_active_sec(orig_s, orig_e, block_cov)
+        if act_f >= 0.50 and uncov_s >= 1.1:
+            evacuated[pos] = True
+
+    runs: list[tuple[int, int, float]] = []
+    pos = 0
+    while pos < n_blk:
+        if evacuated[pos]:
+            a = pos
+            b = pos
+            while a > 0 and crushed_flag[a - 1]:
+                a -= 1
+            while b + 1 < n_blk and (evacuated[b + 1] or crushed_flag[b + 1]):
+                b += 1
+            span_s = float(lines[blk[a]]["start"])
+            span_e = float(lines[blk[b]]["end"])
+            uncov_tot, _ = _uncov_active_sec(span_s, span_e, block_cov)
+            if uncov_tot >= 1.1:
+                runs.append((a, b, uncov_tot))
+            pos = b + 1
+        else:
+            pos += 1
+    return runs
+
+
 def refine_lines_with_ctc(
     lines: list[dict],
     audio_16k: np.ndarray,
@@ -7922,6 +8152,105 @@ def refine_lines_with_ctc(
         out_lines, rescued_choruses = _rescue_drifted_repeated_choruses(
             out_lines, line_ctc_scores, audio_dur, db20, global_thr, _align_single_local
         )
+
+        # M2i: Post-Exploded / Post-Chorus Vocal-Mass Conservation Gate (zero-tradeoff rescue):
+        # When an exploded neighbor line (or chorus-rescued line) gets shrunk back to its true span, any victim
+        # line(s) that block CTC shoved/crushed out of their active-singing scaffold leave an exposed blackout hole!
+        # Re-align each violated sub-run locally inside its scaffold bounds and accept ONLY if it strictly reduces
+        # uncovered active vocal time by >= 0.50s (Pareto-gated, zero tradeoff!).
+        evac_rescued = 0
+        for bi_e, (blk_e, is_b_e) in enumerate(blocks):
+            if is_b_e or len(blk_e) < 2:
+                continue
+            cur_by = {
+                li_e: (
+                    out_lines[li_e].get("words")
+                    or [{"start": float(out_lines[li_e]["start"]), "end": float(out_lines[li_e]["end"])}]
+                )
+                for li_e in blk_e
+            }
+            evac_runs = _find_ctc_evacuated_subruns(blk_e, lines, cur_by, db20, global_thr)
+            if not evac_runs:
+                continue
+            prev_blk_e = float(out_lines[blocks[bi_e - 1][0][-1]]["end"]) if bi_e > 0 else 0.0
+            nxt_blk_s = float(out_lines[blocks[bi_e + 1][0][0]]["start"]) if (bi_e + 1 < len(blocks)) else audio_dur
+            for pos_a, pos_b, old_uncov in evac_runs:
+                sub_blk = blk_e[pos_a : pos_b + 1]
+                left_lim = float(out_lines[blk_e[pos_a - 1]]["end"]) if pos_a > 0 else prev_blk_e
+                right_lim = float(out_lines[blk_e[pos_b + 1]]["start"]) if (pos_b + 1 < len(blk_e)) else nxt_blk_s
+                sub_s = max(prev_blk_e, min(left_lim, float(lines[sub_blk[0]]["start"]) - 0.40), float(lines[sub_blk[0]]["start"]) - 0.65)
+                sub_e = min(audio_dur, nxt_blk_s, max(right_lim, float(lines[sub_blk[-1]]["end"]) + 0.40), float(lines[sub_blk[-1]]["end"]) + 0.65)
+                if sub_e <= sub_s + 0.45:
+                    continue
+                def _measure_sub_uncov(cand_map: dict[int, list[dict]]) -> float:
+                    cand_cov = np.zeros(len(db20), dtype=bool)
+                    for li_c in blk_e:
+                        ws_c = cand_map.get(li_c) if li_c in cand_map else cur_by.get(li_c)
+                        if not ws_c:
+                            continue
+                        fc0 = max(0, int((float(ws_c[0]["start"]) - 0.15) / 0.02))
+                        fc1 = min(len(db20), int((float(ws_c[-1]["end"]) + 0.15) / 0.02) + 1)
+                        cand_cov[fc0:fc1] = True
+                    fs0 = max(0, int(float(lines[sub_blk[0]]["start"]) / 0.02))
+                    fs1 = min(len(db20), int(float(lines[sub_blk[-1]]["end"]) / 0.02))
+                    if fs1 <= fs0:
+                        return old_uncov
+                    return float(np.sum((db20[fs0:fs1] > global_thr) & (~cand_cov[fs0:fs1]))) * 0.02
+
+                best_by: Optional[dict[int, list[dict]]] = None
+                best_sc: dict[int, float] = {}
+                best_uncov = old_uncov
+
+                sub_seg = audio_16k[int(sub_s * 16000) : int(sub_e * 16000)]
+                sub_res = _align_segment_ctc(sub_seg, sub_s, sub_blk, sub_e)
+                if sub_res and all(sub_res[0].get(li_s) for li_s in sub_blk):
+                    u_multi = _measure_sub_uncov(sub_res[0])
+                    if u_multi <= best_uncov - 0.50:
+                        best_by, best_sc, best_uncov = sub_res[0], sub_res[1], u_multi
+
+                # If multi-line local CTC STILL evacuated >= 1.5s of active vocals (e.g. rapid rock/rap scream
+                # collapsing 6 lines into 5s), run per-line bounded local CTC inside each line's own scaffold!
+                if len(sub_blk) >= 2 and best_uncov >= 1.50:
+                    pl_by: dict[int, list[dict]] = {}
+                    pl_sc: dict[int, float] = {}
+                    pl_ok = True
+                    run_prev_e = left_lim
+                    for k_sub, li_s in enumerate(sub_blk):
+                        os_i = float(lines[li_s]["start"])
+                        oe_i = float(lines[li_s]["end"])
+                        nxt_os = float(lines[sub_blk[k_sub + 1]]["start"]) if (k_sub + 1 < len(sub_blk)) else right_lim
+                        ls_i = max(prev_blk_e, run_prev_e - 0.10, os_i - 0.45)
+                        le_i = min(audio_dur, nxt_blk_s, max(oe_i + 0.45, nxt_os + 0.15), oe_i + 0.55)
+                        if le_i <= ls_i + 0.30:
+                            pl_ok = False
+                            break
+                        seg_i = audio_16k[int(ls_i * 16000) : int(le_i * 16000)]
+                        res_i = _align_segment_ctc(seg_i, ls_i, [li_s], le_i)
+                        ws_i = (res_i[0].get(li_s) if res_i else None) or []
+                        if not ws_i:
+                            pl_ok = False
+                            break
+                        pl_by[li_s] = ws_i
+                        if res_i and li_s in res_i[1]:
+                            pl_sc[li_s] = res_i[1][li_s]
+                        run_prev_e = max(run_prev_e, float(ws_i[-1]["end"]))
+                    if pl_ok:
+                        u_perline = _measure_sub_uncov(pl_by)
+                        if u_perline <= best_uncov - 0.50:
+                            best_by, best_sc, best_uncov = pl_by, pl_sc, u_perline
+
+                if best_by is not None:
+                    for li_s in sub_blk:
+                        ws_new = best_by[li_s]
+                        out_lines[li_s]["start"] = round(ws_new[0]["start"], 2)
+                        out_lines[li_s]["end"] = round(max(ws_new[0]["start"] + 0.15, ws_new[-1]["end"]), 2)
+                        out_lines[li_s]["words"] = ws_new
+                        cur_by[li_s] = ws_new
+                        if li_s in best_sc:
+                            line_ctc_scores[li_s] = best_sc[li_s]
+                        evac_rescued += 1
+        if evac_rescued > 0:
+            out_lines = _enforce_strict_monotonic_bounds(out_lines, first_onset, audio_dur)
         # M4: Speaker-tag visual anchors + Dual-Track Simultaneous Counterpoint Duet Alignment (runs BEFORE M3 smoothing!)
         def _align_text_local(text_str: str, win_s: float, win_e: float, next_bound_s: float) -> Optional[tuple[list[dict], float, float]]:
             ws_cl = max(0.0, float(win_s))
