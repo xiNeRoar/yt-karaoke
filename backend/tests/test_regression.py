@@ -2267,7 +2267,7 @@ def test_full_catalog_audit_structural_invariants() -> None:
     # Balanced inline duet parens MUST remain 100% intact
     assert lw._clean_inline_lyric_markup("合：冰島（福島）某地方") == "合：冰島（福島）某地方"
 
-    # 2) Compound bilingual & parenthesized production credits (CREDIT_LINE_RE + output gate)
+    # 2) Compound bilingual, parenthesized & parenthesized-qualifier production credits (CREDIT_LINE_RE + output gate)
     for cred in (
         "( Vocal )：Gary Tong",
         "( Electric Guitar )：MJ Tam",
@@ -2275,6 +2275,8 @@ def test_full_catalog_audit_structural_invariants() -> None:
         "編曲 Arranger : Palmtrees / Tat Tong 唐達",
         "製作人Producer : Tat Tong 唐達",
         "母帶後期工程師 Mastering Engineer : Randy Merrill",
+        "錄音工程師 (Drums)：Lawrence Tsui",
+        "Producer (Vocal)：Jane Doe",
     ):
         assert lw.CREDIT_LINE_RE.match(cred), f"CREDIT_LINE_RE missed credit line: {cred!r}"
     for real_lyric in (
@@ -2285,14 +2287,23 @@ def test_full_catalog_audit_structural_invariants() -> None:
     ):
         assert not lw.CREDIT_LINE_RE.match(real_lyric), f"CREDIT_LINE_RE false-matched real lyric: {real_lyric!r}"
 
+    # 2B) Universal KTV display punctuation normalizer (strips ':', '「」', '『』', '《》', '！', '，', '。', '＂', '＇' AFTER duet tags)
+    assert lw._normalize_ktv_display_punctuation("現有選擇題:願意被愛念") == "現有選擇題 願意被愛念"
+    assert lw._normalize_ktv_display_punctuation("「繼續去吧」") == "繼續去吧"
+    assert lw._normalize_ktv_display_punctuation("突然湧出千個「或者」") == "突然湧出千個或者"
+    assert lw._normalize_ktv_display_punctuation("『孤獨』與《大悲咒》") == "孤獨與大悲咒"
+    assert lw._normalize_ktv_display_punctuation("For us, it＇s not enough!") == "For us, it's not enough"
+    assert lw._normalize_ktv_display_punctuation("WHEN I WAS 16 MY FATHER SAID:") == "WHEN I WAS 16 MY FATHER SAID"
+
     san_out = lw._sanitize_lyric_lines_output([
         {"start": 10.0, "end": 13.0, "text": "<b>第一句歌詞?</b>", "words": [{"start": 10.0, "end": 13.0, "word": "<b>第一句歌詞?</b>"}]},
-        {"start": 14.0, "end": 17.0, "text": "第二句歌詞", "words": [{"start": 14.0, "end": 17.0, "word": "第二句歌詞"}]},
-        {"start": 18.0, "end": 21.0, "text": "第三句歌詞", "words": [{"start": 18.0, "end": 21.0, "word": "第三句歌詞"}]},
+        {"start": 14.0, "end": 17.0, "text": "現有選擇題:願意被愛念", "words": [{"start": 14.0, "end": 17.0, "word": "現有選擇題:願意被愛念"}]},
+        {"start": 18.0, "end": 21.0, "text": "「繼續去吧」", "words": [{"start": 18.0, "end": 21.0, "word": "「繼續去吧」"}]},
         {"start": 22.0, "end": 25.0, "text": "( Vocal )：Gary Tong", "words": [{"start": 22.0, "end": 25.0, "word": "Gary"}]},
-        {"start": 26.0, "end": 29.0, "text": "混音工程師 Mixing Engineer：Simon Li", "words": [{"start": 26.0, "end": 29.0, "word": "Simon"}]},
+        {"start": 26.0, "end": 29.0, "text": "錄音工程師 (Drums)：Lawrence Tsui", "words": [{"start": 26.0, "end": 29.0, "word": "Lawrence"}]},
+        {"start": 30.0, "end": 33.0, "text": "混音工程師 Mixing Engineer：Simon Li", "words": [{"start": 30.0, "end": 33.0, "word": "Simon"}]},
     ])
-    assert [x["text"] for x in san_out] == ["第一句歌詞", "第二句歌詞", "第三句歌詞"], san_out
+    assert [x["text"] for x in san_out] == ["第一句歌詞", "現有選擇題 願意被愛念", "繼續去吧"], san_out
 
     # 3) Collab artist deduplication & post-bracket clauses (_is_collab_duet_title)
     assert lw._is_collab_duet_title("Merry Go Round LUV TOWN, LUV TOWN", "LUV TOWN, LUV TOWN") is False
@@ -2407,10 +2418,12 @@ def test_full_catalog_audit_structural_invariants() -> None:
     vm.runInNewContext(code, { Intl, Math, Number, String, Array, Set, Object, RegExp, __st: st, __ov: ov, __vid: vid, module: m });
     const lines = m.exports.normalizeKtvLines([
       { start: 10.0, end: 12.0, text: "<b>[MALE VOICE] 【第一句測試</b>", words: [{ start: 10.0, end: 11.98, word: "<b>第一句測" }, { start: 11.98, end: 12.0, word: "試</b>" }] },
-      { start: 12.0, end: 14.5, text: "第二句緊接開始", words: [{ start: 12.0, end: 14.5, word: "第二句緊接開始" }] },
-      { start: 14.6, end: 17.0, text: "第三句預載測試", words: [{ start: 14.6, end: 17.0, word: "第三句預載測試" }] },
+      { start: 12.0, end: 14.5, text: "現有選擇題:『願意被愛念』", words: [{ start: 12.0, end: 14.5, word: "現有選擇題:『願意被愛念』" }] },
+      { start: 14.6, end: 17.0, text: "「第三句預載測試！」", words: [{ start: 14.6, end: 17.0, word: "「第三句預載測試！」" }] },
     ]);
-    if (lines[0].text !== "第一句測試") throw new Error("Dirty text: " + lines[0].text);
+    if (lines[0].text !== "第一句測試") throw new Error("Dirty text 0: " + lines[0].text);
+    if (lines[1].text !== "現有選擇題 願意被愛念") throw new Error("Dirty text 1: " + lines[1].text);
+    if (lines[2].text !== "第三句預載測試") throw new Error("Dirty text 2: " + lines[2].text);
     st.lyricsLines = lines;
     let maxP0 = 0;
     for (let ms = 9800; ms <= 15000; ms += 16) {

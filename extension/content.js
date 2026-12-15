@@ -1218,6 +1218,15 @@
       return outS.replace(/\s+/g, " ").trim();
     };
 
+    const normalizeKtvDisplayPunct = (s) =>
+      String(s || "")
+        .replace(/＇/g, "'")
+        .replace(/[「」『』《》〈〉“”"〝〞]+/g, "")
+        .replace(/(?<=[^\s])[:：;；?？!！，、。…~～]+(?=[^\s])/g, " ")
+        .replace(/[:：;；?？!！，、。…~～]+/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+
     const stripQuestionMarks = (s, stripUnmatched = true) => {
       let clean = String(s || "")
         .replace(/&amp;/gi, "&")
@@ -1282,6 +1291,14 @@
         } else if (legacyCurSpeaker) {
           speaker = legacyCurSpeaker;
         }
+      }
+      // Universal KTV display punctuation cleanup AFTER speaker-prefix extraction (strips ':', '「」', '『』', '《》', '！', '，', '。', etc.)
+      text = normalizeKtvDisplayPunct(text);
+      if (!text) continue;
+      for (let wi = words.length - 1; wi >= 0; wi--) {
+        const nw = normalizeKtvDisplayPunct(words[wi].word || "");
+        if (!nw) words.splice(wi, 1);
+        else words[wi] = { ...words[wi], word: nw };
       }
       const cjk = isCjkText(text);
       // Keep simultaneous duet pairs intact on a single KTV row up to 15 CJK units so top/bottom pairing never splits
