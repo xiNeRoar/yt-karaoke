@@ -1351,7 +1351,9 @@
         if (cur) subTexts.push(cur);
       }
 
-      if (subTexts.length <= 1) {
+      // Simultaneous dual-track duet pairs MUST keep 1-to-1 slot parity (lead on slot S, counter on slot 1-S):
+      // splitting one track asymmetrically would flip its second half onto its partner's active slot!
+      if (duetTrack || subTexts.length <= 1) {
         const effEnd1 = words.length > 0 ? Math.max(end, Math.round(Number(words[words.length - 1].end) * 1000) / 1000) : end;
         out.push({ start, end: effEnd1, text, words, speaker, duetTrack });
         continue;

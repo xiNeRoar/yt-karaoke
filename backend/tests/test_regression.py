@@ -2480,9 +2480,9 @@ def test_full_catalog_audit_structural_invariants() -> None:
       { start: 14.58, end: 17.0, text: "「第三句預載測試！」", words: [{ start: 14.58, end: 17.0, word: "「第三句預載測試！」" }] },
       { start: 17.08, end: 19.5, text: "第四句連續呼吸位", words: [{ start: 17.08, end: 19.5, word: "第四句連續呼吸位" }] },
       { start: 19.58, end: 22.0, text: "第五句無閃爍測試", words: [{ start: 19.58, end: 22.0, word: "第五句無閃爍測試" }] },
-      // Simultaneous duet pair (lead + counter)
-      { start: 22.2, end: 26.0, text: "男主聲道同時唱", speaker: "male", duet_track: "lead", words: [{ start: 22.2, end: 26.0, word: "男主聲道同時唱" }] },
-      { start: 22.8, end: 25.8, text: "女副聲道疊唱緊", speaker: "female", duet_track: "counter", words: [{ start: 22.8, end: 25.8, word: "女副聲道疊唱緊" }] },
+      // Simultaneous duet pair with asymmetric length (12-char lead + 16-char counter: MUST NOT split counter onto lead's slot!)
+      { start: 22.2, end: 26.0, text: "上傳十個限時動態定時直播", speaker: "female", duet_track: "lead", words: [{ start: 22.2, end: 26.0, word: "上傳十個限時動態定時直播" }] },
+      { start: 22.25, end: 26.0, text: "誰知你 上傳十個限時動態定時直播", speaker: "male", duet_track: "counter", words: [{ start: 22.25, end: 26.0, word: "誰知你 上傳十個限時動態定時直播" }] },
       // 6.5s interlude -> 3-2-1 countdown -> new section
       { start: 32.5, end: 35.0, text: "間奏後全新一段", words: [{ start: 32.5, end: 35.0, word: "間奏後全新一段" }] },
       { start: 35.08, end: 37.5, text: "最後一句完成測試", words: [{ start: 35.08, end: 37.5, word: "最後一句完成測試" }] },
@@ -2544,8 +2544,8 @@ def test_full_catalog_audit_structural_invariants() -> None:
         }
       }
       const bothDuet =
-        (ov.topSlot.t === "男主聲道同時唱" && ov.bottomSlot.t === "女副聲道疊唱緊") ||
-        (ov.topSlot.t === "女副聲道疊唱緊" && ov.bottomSlot.t === "男主聲道同時唱");
+        (ov.topSlot.t === "上傳十個限時動態定時直播" && ov.bottomSlot.t === "誰知你 上傳十個限時動態定時直播") ||
+        (ov.topSlot.t === "誰知你 上傳十個限時動態定時直播" && ov.bottomSlot.t === "上傳十個限時動態定時直播");
       if (bothDuet && ov.topSlot.p > 0.05 && ov.topSlot.p < 0.99 && ov.bottomSlot.p > 0.05 && ov.bottomSlot.p < 0.99) {
         simulFrames++;
       }
