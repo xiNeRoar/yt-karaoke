@@ -1966,7 +1966,10 @@ def test_gate5_yrc_quality_and_dual_track_duet_invariants() -> None:
     # while short 3-syllable sequential bridge ('C : 越迴避' + 'M: 更回味') MUST stay sequential!
     def _mock_align_duet(t_s: str, ws: float, we: float, nb: float):
         ew = lw._even_words_for_line(lw.INLINE_SPEAKER_TAG_RE.sub("", t_s), ws + 0.05, min(we, nb) - 0.05)
-        return ew, 0.22, 0.18
+        dur_m = max(0.2, min(we, nb) - ws)
+        # Realistic CTC physics: cramming a 10-syl simultaneous line into a half-bar (<=2.5s) collapses gmean (0.03 vs 0.18)
+        gm = 0.03 if (("承擔很多爭議性" in t_s) and dur_m <= 2.5) else 0.18
+        return ew, max(0.05, gm + 0.04), gm
 
     unparen_in = [
         {"start": 10.0, "end": 14.0, "text": "C: 甚麼叫愛情愛愛愛得亡命", "words": lw._even_words_for_line("甚麼叫愛情愛愛愛得亡命", 10.0, 14.0)},
@@ -2776,7 +2779,103 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     assert n_p_jt == 1 and len(exp_jt) == 3, (n_p_jt, exp_jt)
     assert not exp_jt[0].get("duet_track"), f"J+T chorus line wrongly paired as lead: {exp_jt}"
     assert exp_jt[1].get("duet_track") == "lead" and exp_jt[2].get("duet_track") == "counter", exp_jt
-    print("[PASS] Zero-uncovered-singing & unified speaker-tag Output Contract (precision/Trad-Simp rescue, M2i Vocal-Mass, standalone folding, J+T/T: roles)")
+
+    # 5) 1D Timeline Projection + Pattern A0 (simultaneous vs sequential db20 discrimination) + Un-parenthesized Bayes-Factor Gate!
+    raw_duet_proj = [
+        "J: 誰知我 上傳十個限時動態 (T: 誰知你 上傳十個限時動態)",
+        "J: 醉過喊過期待有他深切慰問我",
+        "(T: 醉過喊過期待你分幾秒注視我)",
+        "J: 獨唱一句 (GAME ON)",
+        "J+T: 被退出驚訝什麼",
+    ]
+    lead_1d, cnt_map = lw._project_duet_lines_to_1d(raw_duet_proj)
+    assert lead_1d == [
+        "J: 誰知我 上傳十個限時動態",
+        "J: 醉過喊過期待有他深切慰問我",
+        "J: 獨唱一句 (GAME ON)",
+        "J+T: 被退出驚訝什麼",
+    ], f"1D projection failed: {lead_1d}"
+    assert cnt_map == {0: ["T: 誰知你 上傳十個限時動態"], 1: ["T: 醉過喊過期待你分幾秒注視我"]}, cnt_map
+
+    # Exact-index attachment (standard path) & occurrence-rank attachment (live subset path)
+    al_std = [{"start": 10.0 + k * 4.0, "end": 13.2 + k * 4.0, "text": t, "words": []} for k, t in enumerate(lead_1d)]
+    al_std = lw._attach_projected_duet_counters(al_std, lead_1d, cnt_map)
+    assert al_std[0].get("_simul_counters") == ["T: 誰知你 上傳十個限時動態"]
+    assert al_std[1].get("_simul_counters") == ["T: 醉過喊過期待你分幾秒注視我"]
+    assert "_simul_counters" not in al_std[2] and "_simul_counters" not in al_std[3]
+
+    al_live_sub = [{"start": 20.0, "end": 23.2, "text": "J: 醉過喊過期待有他深切慰問我", "words": []}]
+    al_live_sub = lw._attach_projected_duet_counters(al_live_sub, lead_1d, cnt_map)
+    assert al_live_sub[0].get("_simul_counters") == ["T: 醉過喊過期待你分幾秒注視我"]
+
+    # Pattern A0 acoustic discrimination:
+    #  - Pair 0 (10..13.2s, next starts at 13.4s -> no vocal gap): MUST expand simultaneously!
+    #  - Pair 1 (13.4..16.6s, active singing continues 16.6..19.8s before next line at 20.0s): MUST expand sequentially!
+    db20_a0 = np.full(1500, -70.0, dtype=np.float32)  # 30s @ 20ms
+    db20_a0[int(10.0 / 0.02) : int(19.8 / 0.02)] = -16.0  # active singing across 10..19.8s
+    db20_a0[int(20.0 / 0.02) : int(23.0 / 0.02)] = -16.0
+    a0_in = [
+        {
+            "start": 10.0, "end": 13.2, "text": "J: 誰知我 上傳十個限時動態",
+            "words": _mock_align_jt("J: 誰知我 上傳十個限時動態", 10.0, 13.2, 13.4)[0],
+            "_simul_counters": ["T: 誰知你 上傳十個限時動態"],
+        },
+        {
+            "start": 13.4, "end": 16.6, "text": "J: 醉過喊過期待有他深切慰問我",
+            "words": _mock_align_jt("J: 醉過喊過期待有他深切慰問我", 13.4, 16.6, 20.0)[0],
+            "_simul_counters": ["T: 醉過喊過期待你分幾秒注視我"],
+        },
+        {
+            "start": 20.0, "end": 23.0, "text": "J+T: 被退出驚訝什麼",
+            "words": _mock_align_jt("J+T: 被退出驚訝什麼", 20.0, 23.0, 24.0)[0],
+        },
+    ]
+    a0_out, a0_pairs = lw._expand_and_align_duet_counterpoint(
+        a0_in, 25.0, 0.0, _mock_align_jt, db20=db20_a0, global_thr=-40.0,
+    )
+    assert a0_pairs == 1 and len(a0_out) == 5, (a0_pairs, a0_out)
+    assert a0_out[0].get("duet_track") == "lead" and a0_out[1].get("duet_track") == "counter"
+    assert not a0_out[2].get("duet_track") and not a0_out[3].get("duet_track")
+    assert a0_out[3]["start"] >= a0_out[2]["end"] - 0.05, f"Sequential A0 counter overlapped lead: {a0_out[2:4]}"
+
+    # Un-parenthesized Pattern B1 Acoustic Bayes-Factor Gate (zero false merge on fast sequential chorus,
+    # full recovery on genuine simultaneous un-parenthesized duet!):
+    def _mock_bayes_align(txt_s: str, ws: float, we: float, nb: float):
+        toks = lw._tokenize_line_for_ctc(txt_s)
+        dur = max(0.3, min(we, nb) - ws)
+        step_w = dur / max(1, len(toks))
+        words_m = [{"word": tk, "start": round(ws + k * step_w, 3), "end": round(ws + (k + 1) * step_w, 3)} for k, tk in enumerate(toks)]
+        # Fast sequential pair (30..36.8s): H_seq gmean=0.30, H_sim gmean=0.33 -> lr = 1.21 < 2.2 (MUST NOT MERGE!)
+        if "醉過喊過" in txt_s or "但你清清楚楚" in txt_s:
+            gm = 0.33 if dur > 5.0 else 0.30
+            return words_m, gm, gm
+        # True simultaneous pair (40..43.4s): H_seq gmean=0.02, H_sim gmean=0.09 -> lr = 20.25 >= 2.2 (MUST MERGE!)
+        if "共誰相戀" in txt_s or "若然相戀" in txt_s:
+            gm = 0.09 if dur > 2.5 else 0.02
+            return words_m, gm, gm
+        return words_m, 0.25, 0.25
+
+    bayes_in = [
+        # Slow verse context (~0.42s/syl) so fast chorus (0.24s/syl) trips active_pace < pace_thr!
+        {"start": 5.0, "end": 7.52, "text": "J: 想約他私訊他", "words": lw._even_words_for_line("想約他私訊他", 5.0, 7.52)},
+        {"start": 8.0, "end": 10.52, "text": "T: 關注他追看他", "words": lw._even_words_for_line("關注他追看他", 8.0, 10.52)},
+        {"start": 11.0, "end": 13.52, "text": "J: 單剔隔絕我他", "words": lw._even_words_for_line("單剔隔絕我他", 11.0, 13.52)},
+        # Fast-tempo sequential opposite-speaker chorus pair (0.24s/syl, lr=1.21 -> MUST STAY SEQUENTIAL!)
+        {"start": 30.0, "end": 33.2, "text": "J: 醉過喊過期待有他深切慰問我", "words": lw._even_words_for_line("醉過喊過期待有他深切慰問我", 30.0, 33.2)},
+        {"start": 33.3, "end": 36.8, "text": "T: 但你清清楚楚終止交往他更快樂過", "words": lw._even_words_for_line("但你清清楚楚終止交往他更快樂過", 33.3, 36.8)},
+        # Genuine simultaneous un-parenthesized duet pair (0.21s/syl, lr=20.25 -> MUST MERGE!)
+        {"start": 40.0, "end": 41.65, "text": "T: 共誰相戀誰都否定", "words": lw._even_words_for_line("共誰相戀誰都否定", 40.0, 41.65)},
+        {"start": 41.70, "end": 43.40, "text": "J: 若然相戀無需否認", "words": lw._even_words_for_line("若然相戀無需否認", 41.70, 43.40)},
+    ]
+    bayes_out, bayes_pairs = lw._expand_and_align_duet_counterpoint(bayes_in, 50.0, 0.0, _mock_bayes_align)
+    assert bayes_pairs == 1, f"Expected exactly 1 simultaneous pair (Bayes gate), got {bayes_pairs}: {bayes_out}"
+    b_seq_a = next(x for x in bayes_out if "醉過喊過" in x["text"])
+    b_seq_b = next(x for x in bayes_out if "但你清清楚楚" in x["text"])
+    assert not b_seq_a.get("duet_track") and not b_seq_b.get("duet_track"), f"Fast sequential pair wrongly merged: {b_seq_a}, {b_seq_b}"
+    b_sim_a = next(x for x in bayes_out if "共誰相戀" in x["text"])
+    b_sim_b = next(x for x in bayes_out if "若然相戀" in x["text"])
+    assert b_sim_a.get("duet_track") == "lead" and b_sim_b.get("duet_track") == "counter"
+    print("[PASS] Zero-uncovered-singing, speaker-tag Output Contract, 1D Duet Projection & Bayes-Factor Duet Gate")
 
 
 def main() -> int:

@@ -6791,6 +6791,81 @@ def _attach_ctc_speaker_anchors(
     return out
 
 
+def _project_duet_lines_to_1d(official_lines: list[str]) -> tuple[list[str], dict[int, list[str]]]:
+    """First-principles 1D Timeline Projection for simultaneous duets:
+    Detaches explicit parenthesized duet counterpoint overlays — both inline `'Lead (Speaker2: Counter)'`
+    and next-line `'(Speaker2: Counter)'` — BEFORE 1D forced alignment (Whisper / Block CTC) so doubled
+    simultaneous syllables NEVER force a 1D aligner to drift +2s..+25s late or run out of audio!
+    Returns `(lead_only_lines, counters_by_lead_idx)` for M4 sequential-vs-simultaneous re-expansion.
+    """
+    lead_lines: list[str] = []
+    counters_by_idx: dict[int, list[str]] = {}
+    for raw in (official_lines or []):
+        s = (raw or "").strip()
+        if not s:
+            continue
+        m_inl = DUET_INLINE_COUNTERPOINT_RE.match(s)
+        if m_inl:
+            l_part = m_inl.group(1).strip()
+            c_part = m_inl.group(2).strip()
+            if (
+                estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", l_part)) >= 3.0
+                and estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", c_part)) >= 2.0
+            ):
+                idx_l = len(lead_lines)
+                lead_lines.append(l_part)
+                counters_by_idx.setdefault(idx_l, []).append(c_part)
+                continue
+        m_par = DUET_PAREN_SPEAKER_LINE_RE.match(s)
+        if m_par and lead_lines:
+            c_part = m_par.group(1).strip()
+            if estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", c_part)) >= 2.0:
+                counters_by_idx.setdefault(len(lead_lines) - 1, []).append(c_part)
+                continue
+        lead_lines.append(s)
+    return lead_lines, counters_by_idx
+
+
+def _attach_projected_duet_counters(
+    aligned_lines: list[dict],
+    lead_lines: list[str],
+    counters_by_idx: dict[int, list[str]],
+) -> list[dict]:
+    """Re-attach projected `_simul_counters` onto aligned lead lines (exact 1-to-1 index match in standard
+    alignment; occurrence-rank normalized-text match in live/section-anchored alignment).
+    """
+    if not aligned_lines or not counters_by_idx:
+        return aligned_lines
+    if len(aligned_lines) == len(lead_lines):
+        for idx_l, cnts in counters_by_idx.items():
+            if 0 <= idx_l < len(aligned_lines):
+                aligned_lines[idx_l]["_simul_counters"] = list(cnts)
+        return aligned_lines
+
+    by_key_occ: dict[tuple[str, int], list[str]] = {}
+    seen_ref: dict[str, int] = {}
+    for idx_l, txt_l in enumerate(lead_lines):
+        nk = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", txt_l))
+        if not nk:
+            continue
+        occ = seen_ref.get(nk, 0)
+        seen_ref[nk] = occ + 1
+        if idx_l in counters_by_idx:
+            by_key_occ[(nk, occ)] = list(counters_by_idx[idx_l])
+
+    seen_al: dict[str, int] = {}
+    for ln in aligned_lines:
+        nk = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", str(ln.get("text") or "")))
+        if not nk:
+            continue
+        occ = seen_al.get(nk, 0)
+        seen_al[nk] = occ + 1
+        cnts = by_key_occ.get((nk, occ))
+        if cnts:
+            ln["_simul_counters"] = list(cnts)
+    return aligned_lines
+
+
 def _expand_and_align_duet_counterpoint(
     lines: list[dict],
     audio_dur: float,
@@ -6798,6 +6873,8 @@ def _expand_and_align_duet_counterpoint(
     align_text_fn,
     title_hint: str = "",
     align_multi_fn=None,
+    db20: Optional[np.ndarray] = None,
+    global_thr: float = -42.0,
 ) -> tuple[list[dict], int]:
     """Structural Dual-Track Simultaneous Counterpoint Duet Aligner:
     Splits & independently aligns overlapping dual-singer bars onto simultaneous (lead, counter)
@@ -6910,6 +6987,87 @@ def _expand_and_align_duet_counterpoint(
         if m_sp:
             cur_speaker = _norm_speaker_key(m_sp.group(1))
         prev_end = _prev_max_end()
+
+        # Pattern A0: Re-expand 1D-projected explicit duet counterpoints (`_simul_counters`) with zero-tradeoff
+        # sequential-vs-simultaneous acoustic discrimination! Because 1D Whisper & Block CTC aligned ONLY the
+        # Lead timeline (zero doubled syllables!), Lead's `[la_start, la_end]` is already exact on-beat.
+        proj_cnts = ln.get("_simul_counters") or []
+        if proj_cnts:
+            base_ws_a = _sung_words_only(ln.get("words") or [])
+            nxt_b0 = float(lines[i + 1]["start"]) if i + 1 < n else audio_dur
+            if not base_ws_a:
+                res_a0 = align_text_fn(txt, max(prev_end, float(ln["start"]) - 0.12), min(nxt_b0, float(ln["end"]) + 0.20), nxt_b0)
+                if res_a0 is not None:
+                    base_ws_a = res_a0[0]
+            if base_ws_a:
+                wa0 = _attach_ctc_speaker_anchors(txt, base_ws_a, min_start=prev_end)
+                la_s0 = round(wa0[0]["start"], 2)
+                la_e0 = round(min(nxt_b0, max(la_s0 + 0.15, wa0[-1]["end"])), 2)
+                n_a0 = len(base_ws_a)
+                norm_la0 = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", txt))
+                emitted_seq: list[dict] = []
+                emitted_sim: list[dict] = []
+                seq_cursor = la_e0
+                for cnt_raw in proj_cnts:
+                    cnt_t0 = str(cnt_raw or "").strip()
+                    if not cnt_t0:
+                        continue
+                    syl_b0 = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", cnt_t0))
+                    gap_after = nxt_b0 - seq_cursor
+                    is_seq_gap = False
+                    if gap_after >= max(1.10, 0.14 * syl_b0) and db20 is not None and len(db20) > 0:
+                        fg0 = max(0, int((seq_cursor + 0.10) / 0.02))
+                        fg1 = min(len(db20), int((nxt_b0 - 0.08) / 0.02))
+                        if fg1 > fg0 + 10:
+                            act_gap_sec = float(np.sum(db20[fg0:fg1] > global_thr)) * 0.02
+                            if act_gap_sec >= max(0.75, 0.10 * syl_b0):
+                                is_seq_gap = True
+                    if is_seq_gap:
+                        res_sq = align_text_fn(cnt_t0, seq_cursor, nxt_b0, nxt_b0)
+                        if res_sq is not None:
+                            wb_sq = _attach_ctc_speaker_anchors(cnt_t0, res_sq[0], min_start=seq_cursor)
+                            bs_sq = round(wb_sq[0]["start"], 2)
+                            be_sq = round(min(nxt_b0, max(bs_sq + 0.15, wb_sq[-1]["end"])), 2)
+                            emitted_seq.append({"start": bs_sq, "end": be_sq, "text": cnt_t0, "words": wb_sq})
+                            seq_cursor = be_sq
+                            continue
+                    # Simultaneous counterpoint aligned directly inside Lead's verified [la_s0, la_e0] bar!
+                    n_b0 = len(_tokenize_line_for_ctc(cnt_t0))
+                    norm_cb0 = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", cnt_t0))
+                    is_tail_e0 = len(norm_cb0) >= 4 and len(norm_la0) > len(norm_cb0) and norm_la0.endswith(norm_cb0)
+                    if not is_tail_e0 and (n_b0 / max(1, n_a0)) >= 0.72:
+                        bs_win = max(prev_end, la_s0 - 0.05)
+                    else:
+                        tail_i0 = max(0, n_a0 - n_b0)
+                        bs_win = max(prev_end, float(base_ws_a[tail_i0]["start"]) - 0.15)
+                        if (la_e0 + 0.15) - bs_win < 0.35:
+                            bs_win = max(prev_end, la_e0 - 0.50)
+                    be_win = min(nxt_b0, la_e0 + 0.18)
+                    res_sm = align_text_fn(cnt_t0, bs_win, be_win, be_win)
+                    if res_sm is not None:
+                        wb_sm = _attach_ctc_speaker_anchors(cnt_t0, res_sm[0], min_start=la_s0)
+                        bs_sm = round(max(la_s0, wb_sm[0]["start"]), 2)
+                        be_sm = round(min(be_win, max(bs_sm + 0.15, wb_sm[-1]["end"])), 2)
+                        emitted_sim.append({
+                            "start": bs_sm,
+                            "end": be_sm,
+                            "text": cnt_t0,
+                            "words": wb_sm,
+                            "duet_track": "counter",
+                            "_from_paren_counter": True,
+                        })
+                if emitted_sim:
+                    final_lines.append({"start": la_s0, "end": la_e0, "text": txt, "words": wa0, "duet_track": "lead"})
+                    final_lines.extend(emitted_sim[:1])
+                    final_lines.extend(emitted_seq)
+                    duet_pairs += 1
+                    i += 1
+                    continue
+                elif emitted_seq:
+                    final_lines.append({"start": la_s0, "end": la_e0, "text": txt, "words": wa0})
+                    final_lines.extend(emitted_seq)
+                    i += 1
+                    continue
 
         # Pattern A: Single-line counterpoint ('Lead（Speaker2：Counter）', 'Lead / Counter', duet 'Lead (Counter)', or mid-line 'Prefix (Counter) Suffix')
         lead_a_txt = ""
@@ -7159,6 +7317,19 @@ def _expand_and_align_duet_counterpoint(
                     and crushed_b >= 2
                 )
 
+                is_displaced_tail_echo = bool(
+                    is_tail_echo
+                    and gap_ab <= 0.65
+                    and (dur_b / max(1.0, syl_b)) < min(0.18, loc_pace_i * 0.55)
+                )
+                is_one_side_crushed_b = bool(
+                    (not is_paren_b)
+                    and is_opp_pair
+                    and gap_ab <= 0.65
+                    and min(dur_a / max(1.0, syl_a), dur_b / max(1.0, syl_b)) < min(0.18, loc_pace_i * 0.55)
+                    and max(crushed_a, crushed_b) >= 2
+                )
+
                 # Unified Local-Tempo + Acoustic Hypothesis Candidate Filter:
                 # Only evaluate Simultaneous (H_sim) vs Sequential (H_seq) when local timing or token integrity
                 # shows compression/crush stress (zero extra compute & zero false positives on clean sequential lines!).
@@ -7171,26 +7342,29 @@ def _expand_and_align_duet_counterpoint(
                     and (
                         active_pace < pace_thr
                         or (not is_paren_b and crushed_ab >= 3 and gap_ab <= 0.65 and active_pace < loc_pace_i * 0.98)
+                        or is_one_side_crushed_b
                         or (is_tail_echo and comb_dur <= syl_a * loc_pace_i * 1.40)
+                        or is_displaced_tail_echo
                         or is_displaced_crush_b
                     )
                 )
                 if is_compressed_b1:
                     nxt_b = float(lines[i + 2]["start"]) if i + 2 < n else audio_dur
+                    cap_to_lead_end = is_displaced_crush_b or is_displaced_tail_echo
                     left_lb = (
                         min(2.4, max(0.12, float(ln["start"]) - prev_end))
                         if crushed_a >= 2
-                        else (0.55 if is_displaced_crush_b else 0.12)
+                        else (0.55 if cap_to_lead_end else 0.12)
                     )
                     w_s = max(prev_end, float(ln["start"]) - left_lb)
                     # When Counter was crushed onto the following line, restrict shared bar strictly to Lead's end
                     # so the stolen audio [ln.end .. nxt.end] is freed back to the following lines!
                     w_e = (
                         min(nxt_b, float(ln["end"]) + 0.10)
-                        if is_displaced_crush_b
+                        if cap_to_lead_end
                         else min(nxt_b, float(nxt["end"]) + 0.20)
                     )
-                    res_a = align_text_fn(txt, w_s, w_e, w_e if is_displaced_crush_b else nxt_b)
+                    res_a = align_text_fn(txt, w_s, w_e, w_e if cap_to_lead_end else nxt_b)
                     if res_a is not None:
                         la_sung = res_a[0]
                         n_a = len(la_sung)
@@ -7202,7 +7376,7 @@ def _expand_and_align_duet_counterpoint(
                                 b_s = max(w_s, w_e - 0.50)
                         else:
                             b_s = max(w_s, float(la_sung[0]["start"]) - 0.05)
-                        res_b = align_text_fn(cnt_txt, b_s, w_e, w_e if is_displaced_crush_b else nxt_b)
+                        res_b = align_text_fn(cnt_txt, b_s, w_e, w_e if cap_to_lead_end else nxt_b)
                         if res_b is not None:
                             lb_sung = res_b[0]
                             new_crushed = sum(
@@ -7211,6 +7385,33 @@ def _expand_and_align_duet_counterpoint(
                             gm_a = float(res_a[2]) if len(res_a) >= 3 else 0.15
                             gm_b = float(res_b[2]) if len(res_b) >= 3 else 0.15
                             gm_ok = (gm_a >= 0.012) and (gm_b >= 0.012)
+                            # True Acoustic Bayes-Factor Gate (H_sim vs H_seq) for un-parenthesized pairs:
+                            # Giving CTC a 2x wider window [a0..b1] naturally raises gmean ~1.15-1.35x even on
+                            # 100% sequential fast-tempo solo lines (e.g. ballad verse -> fast alternating chorus),
+                            # whereas genuine simultaneous bars collapse sequential gmean by ~8x-20x!
+                            unparen_bayes_ok = True
+                            gm_a_seq_val = max(0.05, gm_a)
+                            gm_b_seq_val = max(0.05, gm_b)
+                            if (not is_paren_b) and (not is_tail_echo) and (not is_displaced_crush_b):
+                                seq_a_s = max(prev_end, float(ln["start"]) - 0.12)
+                                seq_a_e = min(float(nxt["start"]) + 0.12, float(ln["end"]) + 0.12)
+                                seq_b_s = max(float(ln["end"]) - 0.12, float(nxt["start"]) - 0.12)
+                                seq_b_e = min(nxt_b, float(nxt["end"]) + 0.12)
+                                res_a_seq = (
+                                    align_text_fn(txt, seq_a_s, seq_a_e, min(nxt_b, seq_a_e))
+                                    if (seq_a_e - seq_a_s) >= 0.25
+                                    else None
+                                )
+                                res_b_seq = (
+                                    align_text_fn(cnt_txt, seq_b_s, seq_b_e, nxt_b)
+                                    if (seq_b_e - seq_b_s) >= 0.25
+                                    else None
+                                )
+                                if res_a_seq is not None and res_b_seq is not None:
+                                    gm_a_seq_val = float(res_a_seq[2]) if len(res_a_seq) >= 3 else 0.15
+                                    gm_b_seq_val = float(res_b_seq[2]) if len(res_b_seq) >= 3 else 0.15
+                                    lr_sim_over_seq = (gm_a * gm_b) / max(1e-9, gm_a_seq_val * gm_b_seq_val)
+                                    unparen_bayes_ok = (lr_sim_over_seq >= 2.2) and (new_crushed <= crushed_ab)
                             # Unified Hypothesis Quality Verification: H_sim must strictly improve acoustic integrity
                             # (fewer crushes / higher combined local-tempo objective) over H_seq!
                             sim_obj = (
@@ -7218,10 +7419,10 @@ def _expand_and_align_duet_counterpoint(
                                 + _line_acoustic_objective(lb_sung, gm_b, syl_b, loc_pace_i)
                             )
                             seq_obj = (
-                                _line_acoustic_objective(ws_a_raw, max(0.05, gm_a), syl_a, loc_pace_i)
-                                + _line_acoustic_objective(ws_b_raw, max(0.05, gm_b), syl_b, loc_pace_i)
+                                _line_acoustic_objective(ws_a_raw, gm_a_seq_val, syl_a, loc_pace_i)
+                                + _line_acoustic_objective(ws_b_raw, gm_b_seq_val, syl_b, loc_pace_i)
                             )
-                            crush_improved = (
+                            crush_improved = unparen_bayes_ok and (
                                 (active_pace < pace_thr)
                                 or is_tail_echo
                                 or (new_crushed < crushed_ab and sim_obj >= seq_obj - 0.15)
@@ -8403,7 +8604,9 @@ def refine_lines_with_ctc(
             return out_ws_list
 
         out_lines, duet_pairs = _expand_and_align_duet_counterpoint(
-            out_lines, audio_dur, first_onset, _align_text_local, title_hint=title_hint, align_multi_fn=_align_multi_local
+            out_lines, audio_dur, first_onset, _align_text_local,
+            title_hint=title_hint, align_multi_fn=_align_multi_local,
+            db20=db20, global_thr=global_thr,
         )
         # M3: Single-line acoustic safeguards (crushed final-line trailing rescue + intra-line freeze-burst de-jitter)
         out_lines, single_fixes = _apply_single_line_acoustic_safeguards(
@@ -8708,9 +8911,15 @@ def align_official_lyrics_with_stable_ts(
 
     free_mb = query_free_vram_mb()
     use_cuda = (device_mode != "cpu") and (device_mode == "gpu" or free_mb >= WHISPER_MIN_VRAM_MB)
-    lang = detect_lyrics_language(official_lines, sub_lang=sub_lang or meta_lang)
+    # 1D Timeline Projection: detach explicit parenthesized simultaneous duet overlays BEFORE 1D Whisper & Block CTC
+    # so dense multi-line duet choruses align strictly 1-to-1 with wall-clock bars (re-expanded in M4!).
+    lead_official_lines, proj_counters_by_idx = _project_duet_lines_to_1d(official_lines)
+    proj_pools: Optional[list[list[str]]] = None
+    if initial_song_pools:
+        proj_pools = [_project_duet_lines_to_1d(pl)[0] for pl in initial_song_pools if pl]
+    lang = detect_lyrics_language(lead_official_lines, sub_lang=sub_lang or meta_lang)
     whisper_lang = _whisper_align_lang(lang)
-    text_block = "\n".join(official_lines)
+    text_block = "\n".join(lead_official_lines)
     audio_dur = (len(audio_16k) / 16000.0) if len(audio_16k) > 0 else 0.0
 
     used_dev = "cuda" if use_cuda else "cpu"
@@ -8741,11 +8950,12 @@ def align_official_lyrics_with_stable_ts(
         def _run_live_safe() -> list[dict]:
             nonlocal model, used_dev
             try:
-                return _live_section_anchored_align(
-                    model, vocals_path, audio_16k, db_profile, step_sec, official_lines, lang, first_onset,
+                res_lv = _live_section_anchored_align(
+                    model, vocals_path, audio_16k, db_profile, step_sec, lead_official_lines, lang, first_onset,
                     use_cuda=(used_dev == "cuda"), inst_path=inst_path, shazam_already_tried=shazam_already_tried,
-                    initial_song_pools=initial_song_pools, title_hint=title_hint,
+                    initial_song_pools=proj_pools, title_hint=title_hint,
                 )
+                return _attach_projected_duet_counters(res_lv, lead_official_lines, proj_counters_by_idx)
             except Exception as e:
                 if used_dev == "cuda":
                     print(f"[Lyrics] Live-align CUDA fallback to CPU: {e}", file=sys.stderr, flush=True)
@@ -8753,11 +8963,12 @@ def align_official_lyrics_with_stable_ts(
                     model = None
                     _release_torch_vram()
                     model = _load_stable_whisper_model("cpu")
-                    return _live_section_anchored_align(
-                        model, vocals_path, audio_16k, db_profile, step_sec, official_lines, lang, first_onset,
+                    res_lv = _live_section_anchored_align(
+                        model, vocals_path, audio_16k, db_profile, step_sec, lead_official_lines, lang, first_onset,
                         use_cuda=False, inst_path=inst_path, shazam_already_tried=shazam_already_tried,
-                        initial_song_pools=initial_song_pools, title_hint=title_hint,
+                        initial_song_pools=proj_pools, title_hint=title_hint,
                     )
+                    return _attach_projected_duet_counters(res_lv, lead_official_lines, proj_counters_by_idx)
                 raise
 
         # Only bypass silence-collapsed full-song align for genuine Mashups/Medleys (multiple songs!).
@@ -8834,6 +9045,7 @@ def align_official_lyrics_with_stable_ts(
             lines.append({"start": start_s, "end": end_s, "text": txt, "words": words_out})
 
         lines = refine_alignment_with_acoustics(lines, db_profile, step_sec, audio_dur, first_onset)
+        lines = _attach_projected_duet_counters(lines, lead_official_lines, proj_counters_by_idx)
         return lines, used_dev, False
     finally:
         if model is not None:
