@@ -2065,6 +2065,7 @@ def fetch_official_lyrics(
     yt_track: str = "",
     yt_artist: str = "",
     yt_channel: str = "",
+    meta_out: Optional[dict] = None,
 ) -> tuple[Optional[list[dict]], list[str], str]:
     """Search LRCLIB + NetEase Cloud Music in PARALLEL across all structural title segments.
 
@@ -2415,6 +2416,11 @@ def fetch_official_lyrics(
                     best_synced = None
                     best_synced_score = 0.0
 
+    if isinstance(meta_out, dict):
+        meta_out["artist_matched"] = bool(
+            best_artist_matched or best_source.startswith("YouTube Description")
+        )
+        meta_out["source"] = best_source
     return best_synced, best_lines, best_source
 
 
@@ -8389,6 +8395,76 @@ def align_official_lyrics_with_stable_ts(
         _release_torch_vram()
 
 
+def _probe_matches_official_lyrics(
+    probe_segs: list[dict],
+    official_lines: list[str],
+) -> tuple[bool, dict]:
+    """First-principles Semantic Identity Gate for unmatched-artist official lyrics:
+    Verifies whether the actual sung audio probe (`probe_segs`) genuinely sings `official_lines`
+    BEFORE any forced alignment (Tier 0 YRC, LRC fast-path, or Stage-1 CTC) can overwrite the audio.
+    Uses script-aware char 3-gram/2-gram overlap for CJK/JA and stopword-immune word-bigram overlap
+    for space-delimited languages (EN/KO/European). Zero hardcoded song/artist names.
+    """
+    if len(probe_segs or []) < 2 or not official_lines:
+        return True, {"reason": "insufficient_probe"}
+
+    sung_off = [INLINE_SPEAKER_TAG_RE.sub("", ln).strip() for ln in official_lines if (ln or "").strip()]
+    sung_off = [ln for ln in sung_off if ln]
+    if not sung_off:
+        return False, {"reason": "empty_official"}
+
+    is_cjk_off = detect_lyrics_language(sung_off) in ("zh", "yue", "ja")
+    probe_txts = [str(s.get("text") or "").strip() for s in probe_segs if str(s.get("text") or "").strip()]
+    if len(probe_txts) < 2:
+        return True, {"reason": "insufficient_probe"}
+
+    line_sims: list[float] = []
+    for pt in probe_txts:
+        if len(_norm_lyrics_cmp(pt)) < 3:
+            continue
+        best_s = max((_lyric_similarity(pt, ol) for ol in sung_off), default=0.0)
+        line_sims.append(best_s)
+    best_line_sim = max(line_sims, default=0.0)
+    good_lines = sum(1 for v in line_sims if v >= 0.35)
+
+    if is_cjk_off:
+        asr_blob = "".join(_norm_lyrics_cmp(pt) for pt in probe_txts)
+        off_blob = "".join(_norm_lyrics_cmp(ol) for ol in sung_off)
+        if len(asr_blob) < 8 or len(off_blob) < 8:
+            return True, {"reason": "short_cjk_probe"}
+        asr_3g = {asr_blob[k : k + 3] for k in range(len(asr_blob) - 2)}
+        off_3g = {off_blob[k : k + 3] for k in range(len(off_blob) - 2)}
+        ov3 = (len(asr_3g & off_3g) / max(1, len(asr_3g))) if asr_3g else 0.0
+        asr_2g = {asr_blob[k : k + 2] for k in range(len(asr_blob) - 1)}
+        off_2g = {off_blob[k : k + 2] for k in range(len(off_blob) - 1)}
+        ov2 = (len(asr_2g & off_2g) / max(1, len(asr_2g))) if asr_2g else 0.0
+        ok = (ov3 >= 0.08) or (best_line_sim >= 0.40) or (ov2 >= 0.16 and best_line_sim >= 0.28)
+        return ok, {"script": "cjk", "ov3": round(ov3, 3), "ov2": round(ov2, 3), "best_sim": round(best_line_sim, 3), "good_lines": good_lines}
+
+    asr_words = [w for pt in probe_txts for w in re.findall(r"[a-z0-9'\uac00-\ud7af]{2,}", pt.lower())]
+    off_words = [w for ol in sung_off for w in re.findall(r"[a-z0-9'\uac00-\ud7af]{2,}", ol.lower())]
+    asr_bg = [(asr_words[k], asr_words[k + 1]) for k in range(len(asr_words) - 1)]
+    off_bg = {(off_words[k], off_words[k + 1]) for k in range(len(off_words) - 1)}
+    if len(asr_bg) < 5:
+        return True, {"reason": "short_en_probe"}
+    bg_ov = sum(1 for bg in asr_bg if bg in off_bg) / max(1, len(asr_bg))
+    ok = (bg_ov >= 0.08) or (best_line_sim >= 0.48 and good_lines >= 2) or (good_lines >= 3)
+    return ok, {"script": "space", "bg_ov": round(bg_ov, 3), "best_sim": round(best_line_sim, 3), "good_lines": good_lines}
+
+
+def _whisper_title_prompt(title_hint: str) -> Optional[str]:
+    """Build a language-safe Whisper initial_prompt from the clean song title (never injects Chinese
+    prefix onto Japanese/Korean/English songs, while giving Whisper title-hook vocabulary across all languages!).
+    """
+    clean_t = clean_search_title(title_hint or "")
+    if not clean_t or len(clean_t) < 2 or len(clean_t) > 64:
+        return None
+    is_zh_title = bool(re.search(r"[\u4e00-\u9fff]", clean_t)) and not _is_non_chinese_cjk(clean_t)
+    if is_zh_title:
+        return f"以下係繁體中文歌詞：{clean_t}"
+    return clean_t
+
+
 def fast_probe_transcribe_for_rescue(
     audio_16k: np.ndarray,
     first_onset: float,
@@ -8411,9 +8487,7 @@ def fast_probe_transcribe_for_rescue(
 
     free_mb = query_free_vram_mb()
     use_cuda = (device_mode != "cpu") and (device_mode == "gpu" or free_mb >= WHISPER_MIN_VRAM_MB)
-    # Never inject Cantonese prompt on Japanese Kanji or Korean titles!
-    is_zh_title = bool(re.search(r"[\u4e00-\u9fff]", title_hint or "")) and not _is_non_chinese_cjk(title_hint or "")
-    prompt = f"以下係繁體中文歌詞：{clean_search_title(title_hint)}" if is_zh_title else None
+    prompt = _whisper_title_prompt(title_hint)
 
     def _run(dev: str):
         m = _load_faster_whisper_model(dev)
@@ -8461,9 +8535,7 @@ def fallback_free_transcribe(
 
     free_mb = query_free_vram_mb()
     use_cuda = (device_mode != "cpu") and (device_mode == "gpu" or free_mb >= WHISPER_MIN_VRAM_MB)
-    # Never inject Cantonese prompt on Japanese Kanji or Korean titles!
-    is_zh_title = bool(re.search(r"[\u4e00-\u9fff]", title_hint or "")) and not _is_non_chinese_cjk(title_hint or "")
-    prompt = f"以下係繁體中文歌詞：{clean_search_title(title_hint)}" if is_zh_title else None
+    prompt = _whisper_title_prompt(title_hint)
 
     comp_time_map: list[tuple[float, float, float, float]] = []
     if audio_16k is not None and len(audio_16k) > 0 and len(db_profile) > 0:
@@ -8719,6 +8791,7 @@ def main() -> int:
         # AND NEVER let untagged YouTube CC bypass richer speaker-tagged official duet lyrics!
         yt_human_official_lines: list[str] = []
         prefetched_official: Optional[tuple[Optional[list[dict]], list[str], str]] = None
+        prefetched_official_meta: dict = {}
         cached_vocal_profile = None
         if yt_lines and not force_ai:
             if not vocals_path.exists():
@@ -8755,6 +8828,7 @@ def main() -> int:
                     prefetched_official = fetch_official_lyrics(
                         title, duration, yt_desc,
                         yt_track=yt_track, yt_artist=yt_artist, yt_channel=yt_channel,
+                        meta_out=prefetched_official_meta,
                     )
                 return prefetched_official
 
@@ -8888,16 +8962,20 @@ def main() -> int:
             (duration == 0.0 or duration >= 330.0) and bool(re.search(r"》\s*《|」\s*「|』\s*『", title or ""))
         )
         multi_song_pools: list[list[str]] = []
+        official_meta: dict = {}
         if yt_human_official_lines:
             lrc_synced, official_lines, lrc_src = None, yt_human_official_lines, "YouTube Human Subtitles"
+            official_meta["artist_matched"] = True
         elif prefetched_official is not None:
             lrc_synced, official_lines, lrc_src = prefetched_official
+            official_meta.update(prefetched_official_meta)
         else:
             multi_song_pools = fetch_multi_song_lyrics_from_title(title, duration, yt_artist=yt_artist)
             if multi_song_pools:
                 lrc_synced = None
                 official_lines = [ln for pool in multi_song_pools for ln in pool]
                 lrc_src = f"Multi-Song Official ({len(multi_song_pools)} songs)"
+                official_meta["artist_matched"] = True
             else:
                 # Only skip single-song lookup when explicit mashup/medley keywords exist (not mere 3-bracket show titles!)
                 lrc_synced, official_lines, lrc_src = (
@@ -8906,6 +8984,7 @@ def main() -> int:
                     else fetch_official_lyrics(
                         title, duration, yt_desc,
                         yt_track=yt_track, yt_artist=yt_artist, yt_channel=yt_channel,
+                        meta_out=official_meta,
                     )
                 )
 
@@ -8920,6 +8999,26 @@ def main() -> int:
         audio_16k, db_profile, step_sec, first_onset = (
             cached_vocal_profile if cached_vocal_profile is not None else detect_vocal_energy_profile(vocals_path)
         )
+
+        # First-Principles Semantic Identity Gate: when official DB lyrics matched ONLY by title (artist_matched=False)
+        # on ANY path (YRC / LRC / standard CTC), physically verify against a fast sung audio probe before aligning!
+        # Prevents ANY homonym wrong-song hijack regardless of Topic vs non-Topic or MV vs Cover, and reuses the probe in Layer 3B!
+        cached_semantic_probe: Optional[list[dict]] = None
+        if official_lines and (not official_meta.get("artist_matched")) and len(audio_16k) >= 16000 * 10:
+            cached_semantic_probe = fast_probe_transcribe_for_rescue(
+                audio_16k, first_onset, args.device_mode, title_hint=title
+            )
+            sem_ok, sem_stats = _probe_matches_official_lyrics(cached_semantic_probe, official_lines)
+            if not sem_ok:
+                print(
+                    f"[Lyrics] Semantic Identity Gate rejected unmatched-artist lyrics ({lrc_src}, stats={sem_stats}); "
+                    "routing to Shazam / Phrase Rescue / real-voice alignment.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                lrc_synced = None
+                official_lines = []
+                lrc_src = ""
 
         # Tier 0 (Studio Commercial Word-Level NetEase YRC): instant millisecond KTV timing when verified
         # against THIS video's actual vocals by all 4 strict acoustic version gates (blocks Story MVs & live edits!).
@@ -9047,7 +9146,11 @@ def main() -> int:
         else:
             # Layer 3B: Fast 48s vocal probe -> Phrase Rescue BEFORE ever paying for full-song CPU free transcription!
             update("running", 45, "辨識歌曲中...")
-            probe_segs = fast_probe_transcribe_for_rescue(audio_16k, first_onset, args.device_mode, title_hint=title)
+            probe_segs = (
+                cached_semantic_probe
+                if cached_semantic_probe is not None
+                else fast_probe_transcribe_for_rescue(audio_16k, first_onset, args.device_mode, title_hint=title)
+            )
             rescued_pools = (
                 search_official_lyrics_pools_by_sung_phrases(probe_segs, artist_hint=f"{title} {yt_artist}".strip())
                 if len(probe_segs) >= 2

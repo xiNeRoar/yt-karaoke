@@ -2320,6 +2320,54 @@ def test_full_catalog_audit_structural_invariants() -> None:
     assert lw._track_matches_title("秘密", "某歌手", "素人翻唱《秘密》Live") > 1.0
     assert lw._track_matches_title("十年", "陳奕迅", "陳奕迅 - 十年 Official MV") > 1.5
 
+    # 4B) First-Principles Semantic Identity Gate (_probe_matches_official_lyrics) & multilingual Whisper title prompt
+    # Unrelated homonym English song (LUV TOWN audio vs MAN WITH A MISSION lyrics) MUST be rejected despite shared stopwords!
+    ok_wrong_en, st_wrong_en = lw._probe_matches_official_lyrics(
+        [
+            {"text": "Merry go round spinning through the night"},
+            {"text": "We go high and low but we feel alright"},
+            {"text": "Caught in the motion we can't slow down"},
+            {"text": "This is the place where our worries will drown"},
+        ],
+        [
+            "Whoa whoa it's all right",
+            "Everything will be all right",
+            "This is where we can begin again",
+            "Face the world to grieve no more",
+            "The carousel goes up and goes down",
+            "The carousel runs around so fast",
+        ],
+    )
+    assert ok_wrong_en is False, st_wrong_en
+    # Matching English song MUST pass cleanly
+    ok_right_en, st_right_en = lw._probe_matches_official_lyrics(
+        [
+            {"text": "Merry go round spinning through the night"},
+            {"text": "We go high and low but we feel alright"},
+            {"text": "Caught in the motion we can't slow down"},
+        ],
+        [
+            "Merry go round spinning through the night",
+            "We go high and low but we feel alright",
+            "Caught in the motion we can't slow down",
+            "This is the place where our worries will drown",
+        ],
+    )
+    assert ok_right_en is True, st_right_en
+    # Unrelated CJK song MUST be rejected while matching Cantonese/Mandarin song passes cleanly
+    ok_wrong_zh, st_wrong_zh = lw._probe_matches_official_lyrics(
+        [{"text": "放下我吧 想起幾個過山車停電案例"}, {"text": "逃離現場第一位 話我縮頭沒關係"}],
+        ["忘記了世界這分鐘", "跌進了這愛的裂縫", "誰在心中 怎猜得準", "能跌進這晚愛火中"],
+    )
+    assert ok_wrong_zh is False, st_wrong_zh
+    ok_right_zh, st_right_zh = lw._probe_matches_official_lyrics(
+        [{"text": "放下我吧 想起幾個過山車停電案例"}, {"text": "逃離現場第一位 話我縮頭沒關係"}],
+        ["放下我吧", "想起幾個 過山車 停電案例", "逃離現場 第一位", "話我縮頭 沒關係"],
+    )
+    assert ok_right_zh is True, st_right_zh
+    assert lw._whisper_title_prompt("Merry Go Round") == "Merry Go Round"
+    assert lw._whisper_title_prompt("陳奕迅 - 十年 (Official MV)") == "以下係繁體中文歌詞：陳奕迅 十年"
+
     # 5) Single-line un-parenthesized 2-speaker duet ('男：Lead 女：Counter') & 5-char mid-line paren ('合：冰島（福島）某地方')
     def _mock_align(txt_s: str, ws: float, we: float, nb: float):
         toks = lw._tokenize_line_for_ctc(txt_s)
