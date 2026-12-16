@@ -268,6 +268,33 @@ def _cluster_speaker_embeddings_core_trimmed(
     return labels, c0_core, c1_core, core0, core1, core_cos, float(np.mean(sils))
 
 
+def _campplus_passes_two_singer_gate(
+    core_cos: float,
+    core_sil: float,
+    within_cos: float,
+    between_cos: float,
+    core_med_margin: float,
+    min_share: float,
+    rms_corr: float,
+) -> bool:
+    """First-principles Two-Singer Verification Gate for CAM++ 192-dim vocal-tract embeddings:
+    1) Balance & floor: both singers must hold >=20% of phrases with core_sil >= 0.18 and core_cos <= 0.71.
+    2) Loudness-confounding rejection (`|rms_corr| <= 0.52`): blocks quiet-verse / loud-belt soloists whose
+       vocal dynamics create two artificial clusters even under a false collab title!
+    3) Shared-room / same-sex regime (`0.64 < core_cos <= 0.71`): shared room acoustics + same-sex timbre raise
+       baseline inter-centroid cosine, so require strong relative compactness (`core_sil >= 0.25`,
+       `within_cos - between_cos >= 0.16`, `core_med_margin >= 0.235`).
+    """
+    if min_share < 0.20 or core_sil < 0.18 or core_cos > 0.71:
+        return False
+    if abs(rms_corr) > 0.52:
+        return False
+    if core_cos > 0.64:
+        if core_sil < 0.25 or (within_cos - between_cos) < 0.16 or core_med_margin < 0.235:
+            return False
+    return True
+
+
 def _infer_untagged_duet_speakers_with_campplus(
     lines: list[dict],
     audio_16k: np.ndarray,
@@ -276,13 +303,13 @@ def _infer_untagged_duet_speakers_with_campplus(
     Separates singers strictly by vocal-tract identity (F0-invariant -> 98-100% accurate even on same-octave
     male-tenor + female-alto duets AND same-sex duets!), detects unison/harmony ('all') midpoint lines, resolves
     male vs female via 3-tier core-cluster acoustics (medF0 -> p25F0 -> chest energy), and smooths with gap-aware
-    Viterbi HMM. Returns None if audio looks like 1 singer (core_cos > 0.68) or model unavailable.
+    Viterbi HMM. Returns None if audio looks like 1 singer or model unavailable.
     """
     sess_tuple = _get_campplus_speaker_session()
     if sess_tuple is None:
         return None
 
-    items: list[tuple[int, np.ndarray, Optional[float], Optional[float]]] = []
+    items: list[tuple[int, np.ndarray, Optional[float], Optional[float], float]] = []
     for idx, ln in enumerate(lines):
         if ln.get("duet_track") == "counter":
             continue
@@ -292,7 +319,9 @@ def _infer_untagged_duet_speakers_with_campplus(
             continue
         f0 = _estimate_segment_pitch_hz(audio_16k, s_t, e_t)
         ch = _estimate_segment_chest_ratio(audio_16k, s_t, e_t)
-        items.append((idx, emb, f0, ch))
+        seg = audio_16k[max(0, int(round(s_t * 16000))) : min(len(audio_16k), int(round(e_t * 16000)))]
+        rms_db = float(20.0 * np.log10(np.sqrt(np.mean(seg * seg) + 1e-12) + 1e-9)) if len(seg) > 0 else -60.0
+        items.append((idx, emb, f0, ch, rms_db))
 
     if len(items) < 8:
         return None
@@ -303,10 +332,25 @@ def _infer_untagged_duet_speakers_with_campplus(
         return None
     labels, c0, c1, core0, core1, core_cos, core_sil = cl
 
-    # Strict Two-Singer Verification Gate (empirically calibrated across real duets vs extreme falsetto/belt soloists:
-    # real duets core_cos 0.25..0.63 & core_sil 0.23..0.59; extreme soloists core_cos 0.72..0.85!)
+    # Compute spherical cluster compactness & loudness-confounding correlation for the Two-Singer Gate
     min_share = min(int((labels == 0).sum()), int((labels == 1).sum())) / max(1, len(labels))
-    if core_cos > 0.66 or core_sil < 0.18 or min_share < 0.20:
+    e0_core, e1_core = embs[core0], embs[core1]
+    w0 = float(((e0_core @ e0_core.T).sum() - len(e0_core)) / max(1, len(e0_core) * (len(e0_core) - 1)))
+    w1 = float(((e1_core @ e1_core.T).sum() - len(e1_core)) / max(1, len(e1_core) * (len(e1_core) - 1)))
+    within_cos = 0.5 * (w0 + w1)
+    between_cos = float((e0_core @ e1_core.T).mean())
+    raw_margin = (embs @ c1) - (embs @ c0)
+    core_idx = np.concatenate([core0, core1])
+    raw_core_med_margin = float(np.median(np.abs(raw_margin[core_idx])))
+    rms_arr = np.array([x[4] for x in items], dtype=np.float64)
+    rms_corr = (
+        float(np.corrcoef(raw_margin, rms_arr)[0, 1])
+        if (float(np.std(raw_margin)) > 1e-6 and float(np.std(rms_arr)) > 1e-6)
+        else 0.0
+    )
+    if not _campplus_passes_two_singer_gate(
+        core_cos, core_sil, within_cos, between_cos, raw_core_med_margin, min_share, rms_corr
+    ):
         return None
 
     # 3-Tier Core-Cluster Gender Assignment: medF0 (>=2st) -> p25(F0) (>=1.10x) -> chest energy (>=1.50x) -> lower medF0
@@ -334,13 +378,12 @@ def _infer_untagged_duet_speakers_with_campplus(
     s_male = embs @ c_male
     s_female = embs @ c_female
     signed_m = s_female - s_male  # >0 favors female, <0 favors male
-    core_idx = np.concatenate([core0, core1])
-    core_med_margin = max(0.10, float(np.median(np.abs(signed_m[core_idx]))))
+    core_med_margin = max(0.10, raw_core_med_margin)
 
     # High-precision unison / harmony ('all') midpoint detection (both voices simultaneously close to line embedding)
     unison_idxs: set[int] = set()
     sim_floor = max(0.38, core_cos * 0.85)
-    for k, (line_idx, _, _, _) in enumerate(items):
+    for k, (line_idx, _, _, _, _) in enumerate(items):
         if lines[line_idx].get("duet_track"):
             continue
         if abs(float(signed_m[k])) < 0.25 * core_med_margin and min(float(s_male[k]), float(s_female[k])) >= sim_floor:

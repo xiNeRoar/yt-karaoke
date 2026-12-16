@@ -3064,7 +3064,39 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     gh_lines.append({"start": 27.5, "end": 29.5, "text": "某某未見過嘅水印文字", "words": []})  # Pure silence + 5.8s gap!
     gh_out = lw._sanitize_lyric_lines_output(gh_lines, audio_16k=y_gh)
     assert len(gh_out) == 8 and all("水印" not in x["text"] for x in gh_out), f"Silent outro ghost line survived: {gh_out[-2:]}"
-    print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, CAM++ Diarization, Edge Credits & Silent-Ghost Guard")
+
+    # M2i Acoustic-Phonetic Pareto Gate: blocks forcing confident CTC lines onto wordless humming (`嗯~~~`),
+    # while allowing genuine crushed rock-belt & single-line evacuation rescues!
+    # 1) Humming false-evacuation (v-skVFqpJHw profile: old=0.399/0.324/0.283 -> humming=0.050/0.011/0.268) -> REJECT!
+    assert not lw._m2i_candidate_preserves_phonemes(
+        [0, 1, 2], [0.399, 0.324, 0.283], [0.397, 0.288, 0.270],
+        {0: 0.050, 1: 0.011, 2: 0.268}, {0: 0.043, 1: 0.009, 2: 0.174},
+    ), "M2i MUST reject collapsing confident CTC lines onto wordless humming!"
+    # 2) Crushed rock-belt true evacuation (4RCCySrFj1U profile: old=0.035 -> rescue=0.064) -> ACCEPT!
+    assert lw._m2i_candidate_preserves_phonemes(
+        [0, 1, 2, 3], [0.007, 0.045, 0.034, 0.022], [0.006, 0.011, 0.021, 0.009],
+        {0: 0.240, 1: 0.059, 2: 0.024, 3: 0.030}, {0: 0.227, 1: 0.051, 2: 0.021, 3: 0.025},
+    ), "M2i MUST accept rescuing genuinely crushed low-confidence lines!"
+    # 3) Single-line true evacuation (-n790YakYKc profile: old=0.267/0.107 -> rescue=0.238/0.118) -> ACCEPT!
+    assert lw._m2i_candidate_preserves_phonemes(
+        [0], [0.267], [0.107], {0: 0.238}, {0: 0.118},
+    ), "M2i MUST accept single-line evacuation rescue that preserves phoneme likelihood!"
+    # 4) Single confident line collapsed onto noise -> REJECT!
+    assert not lw._m2i_candidate_preserves_phonemes(
+        [0, 1], [0.35, 0.20], [0.30, 0.18], {0: 0.04, 1: 0.35}, {0: 0.03, 1: 0.32},
+    ), "M2i MUST reject collapsing any individual confident line into phonetic noise!"
+
+    # CAM++ Two-Singer Verification Gate: unlocks same-sex / shared-room duets (F+F / M+M) while
+    # rejecting BOTH loudness-confounded dynamic soloists AND weak single-singer drift!
+    assert ld._campplus_passes_two_singer_gate(0.692, 0.305, 0.614, 0.444, 0.247, 0.47, 0.302), "Same-sex live duet (F+F) MUST pass!"
+    assert ld._campplus_passes_two_singer_gate(0.629, 0.229, 0.465, 0.306, 0.266, 0.49, 0.265), "Same-octave M+F duet MUST pass!"
+    assert ld._campplus_passes_two_singer_gate(0.349, 0.587, 0.696, 0.254, 0.565, 0.41, 0.265), "Same-sex M+M duet MUST pass!"
+    assert not ld._campplus_passes_two_singer_gate(0.491, 0.400, 0.551, 0.286, 0.381, 0.34, 0.582), "Loudness-confounded soloist MUST be rejected!"
+    assert not ld._campplus_passes_two_singer_gate(0.498, 0.447, 0.647, 0.336, 0.408, 0.25, 0.832), "Dynamic verse/chorus soloist MUST be rejected!"
+    assert not ld._campplus_passes_two_singer_gate(0.725, 0.275, 0.508, 0.372, 0.198, 0.36, 0.004), "Medley soloist drift MUST be rejected!"
+    assert not ld._campplus_passes_two_singer_gate(0.717, 0.288, 0.628, 0.473, 0.231, 0.42, 0.430), "Live concert soloist drift MUST be rejected!"
+    assert not ld._campplus_passes_two_singer_gate(0.695, 0.220, 0.550, 0.410, 0.210, 0.45, 0.200), "Weak shared-room split MUST be rejected!"
+    print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, CAM++ Diarization, M2i Phoneme Gate, Edge Credits & Silent-Ghost Guard")
 
 
 def main() -> int:

@@ -6019,6 +6019,43 @@ def _find_ctc_evacuated_subruns(
     return runs
 
 
+def _m2i_candidate_preserves_phonemes(
+    sub_blk: list[int],
+    old_means: list[float],
+    old_geoms: list[float],
+    new_means: dict[int, float],
+    new_geoms: dict[int, float],
+) -> bool:
+    """First-principles Acoustic-Phonetic Pareto Gate for M2i Evacuation Rescue:
+    Vocal energy (`db20 > thr`) is only a proxy for sung lyrics — wordless humming (`嗯~~~`),
+    vocalizing (`ooh-aah`), and crowd noise also produce high vocal energy with ZERO lyric phonemes!
+    Reject any M2i candidate that trades confident Block-CTC phoneme matches for non-lyric audio.
+    """
+    if not sub_blk:
+        return False
+    old_m = [float(old_means[li]) if li < len(old_means) else 0.0 for li in sub_blk]
+    old_g = [float(old_geoms[li]) if li < len(old_geoms) else 0.0 for li in sub_blk]
+    new_m = [float(new_means.get(li, 0.0)) for li in sub_blk]
+    new_g = [float(new_geoms.get(li, 0.0)) for li in sub_blk]
+
+    old_avg_m = float(np.mean(old_m))
+    old_avg_g = float(np.mean(old_g))
+    # When Block CTC itself had no confident phoneme lock (<0.08, e.g. crushed rock scream), allow rescue!
+    if old_avg_m < 0.08:
+        return True
+
+    new_avg_m = float(np.mean(new_m))
+    new_avg_g = float(np.mean(new_g))
+    if new_avg_m < old_avg_m * 0.60 or (old_avg_g >= 0.05 and new_avg_g < old_avg_g * 0.55):
+        return False
+
+    # Never collapse any line that Block CTC ALREADY matched cleanly onto phonetic noise/humming!
+    for om, og, nm, ng in zip(old_m, old_g, new_m, new_g):
+        if om >= 0.18 and og >= 0.14 and (nm < 0.08 or ng < 0.06):
+            return False
+    return True
+
+
 def refine_lines_with_ctc(
     lines: list[dict],
     audio_16k: np.ndarray,
@@ -6195,6 +6232,7 @@ def refine_lines_with_ctc(
 
         out_lines = [dict(ln) for ln in lines]
         line_ctc_scores = [0.0 for _ in out_lines]
+        line_ctc_geoms = [0.0 for _ in out_lines]
         refined_blocks = 0
         refined_line_count = 0
 
@@ -6245,7 +6283,7 @@ def refine_lines_with_ctc(
             seg_res = _align_segment_ctc(seg, b_s, blk, next_bound)
             if not seg_res:
                 continue
-            by_line, seg_scores, _ = seg_res
+            by_line, seg_scores, seg_geoms = seg_res
 
             block_ok = False
             for li in blk:
@@ -6253,6 +6291,7 @@ def refine_lines_with_ctc(
                 if not ws:
                     continue
                 sc_li = seg_scores.get(li, 0.0)
+                gm_li = seg_geoms.get(li, 0.0)
 
                 if not is_isolated_backing:
                     orig_s = float(lines[li]["start"])
@@ -6277,6 +6316,7 @@ def refine_lines_with_ctc(
                         if loc_ws and (float(loc_ws[-1]["end"]) - float(loc_ws[0]["start"])) <= max(9.5, orig_dur * 2.1):
                             ws = loc_ws
                             sc_li = loc_res[1].get(li, sc_li) if loc_res else sc_li
+                            gm_li = loc_res[2].get(li, gm_li) if loc_res else gm_li
                         else:
                             if not lines[li].get("words"):
                                 out_lines[li]["words"] = _even_words_for_line(lines[li].get("text", ""), orig_s, orig_e)
@@ -6286,6 +6326,7 @@ def refine_lines_with_ctc(
                 out_lines[li]["end"] = round(max(ws[0]["start"] + 0.15, ws[-1]["end"]), 2)
                 out_lines[li]["words"] = ws
                 line_ctc_scores[li] = sc_li
+                line_ctc_geoms[li] = gm_li
                 refined_line_count += 1
                 block_ok = True
 
@@ -6374,20 +6415,26 @@ def refine_lines_with_ctc(
 
                 best_by: Optional[dict[int, list[dict]]] = None
                 best_sc: dict[int, float] = {}
+                best_gm: dict[int, float] = {}
                 best_uncov = old_uncov
 
                 sub_seg = audio_16k[int(sub_s * 16000) : int(sub_e * 16000)]
                 sub_res = _align_segment_ctc(sub_seg, sub_s, sub_blk, sub_e)
-                if sub_res and all(sub_res[0].get(li_s) for li_s in sub_blk):
+                if (
+                    sub_res
+                    and all(sub_res[0].get(li_s) for li_s in sub_blk)
+                    and _m2i_candidate_preserves_phonemes(sub_blk, line_ctc_scores, line_ctc_geoms, sub_res[1], sub_res[2])
+                ):
                     u_multi = _measure_sub_uncov(sub_res[0])
                     if u_multi <= best_uncov - 0.50:
-                        best_by, best_sc, best_uncov = sub_res[0], sub_res[1], u_multi
+                        best_by, best_sc, best_gm, best_uncov = sub_res[0], sub_res[1], sub_res[2], u_multi
 
                 # If multi-line local CTC STILL evacuated >= 1.5s of active vocals (e.g. rapid rock/rap scream
                 # collapsing 6 lines into 5s), run per-line bounded local CTC inside each line's own scaffold!
                 if len(sub_blk) >= 2 and best_uncov >= 1.50:
                     pl_by: dict[int, list[dict]] = {}
                     pl_sc: dict[int, float] = {}
+                    pl_gm: dict[int, float] = {}
                     pl_ok = True
                     run_prev_e = left_lim
                     for k_sub, li_s in enumerate(sub_blk):
@@ -6408,11 +6455,13 @@ def refine_lines_with_ctc(
                         pl_by[li_s] = ws_i
                         if res_i and li_s in res_i[1]:
                             pl_sc[li_s] = res_i[1][li_s]
+                        if res_i and li_s in res_i[2]:
+                            pl_gm[li_s] = res_i[2][li_s]
                         run_prev_e = max(run_prev_e, float(ws_i[-1]["end"]))
-                    if pl_ok:
+                    if pl_ok and _m2i_candidate_preserves_phonemes(sub_blk, line_ctc_scores, line_ctc_geoms, pl_sc, pl_gm):
                         u_perline = _measure_sub_uncov(pl_by)
                         if u_perline <= best_uncov - 0.50:
-                            best_by, best_sc, best_uncov = pl_by, pl_sc, u_perline
+                            best_by, best_sc, best_gm, best_uncov = pl_by, pl_sc, pl_gm, u_perline
 
                 if best_by is not None:
                     for li_s in sub_blk:
@@ -6423,6 +6472,8 @@ def refine_lines_with_ctc(
                         cur_by[li_s] = ws_new
                         if li_s in best_sc:
                             line_ctc_scores[li_s] = best_sc[li_s]
+                        if li_s in best_gm:
+                            line_ctc_geoms[li_s] = best_gm[li_s]
                         evac_rescued += 1
         if evac_rescued > 0:
             out_lines = _enforce_strict_monotonic_bounds(out_lines, first_onset, audio_dur)
