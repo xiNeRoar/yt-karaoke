@@ -396,6 +396,13 @@ _KV_EDGE_CREDIT_RE = re.compile(
     r"|(?:[\u4e00-\u9fff]{2,10}\s*[A-Za-z][A-Za-z0-9&/.\- ]{1,18}|[A-Za-z][A-Za-z0-9&/.\- ]{1,18}\s*[\u4e00-\u9fff]{2,10})"
     r")(?:\s*[\(\[（【][^()\[\]（）【】]{1,24}[\)\]）】])?\s*[:：]\s*\S.+$"
 )
+# Colon-less whitespace-delimited edge credit grammar (strictly applied ONLY at head/tail edge blocks, e.g. '製作人 舒文', '編曲 Pandora')
+_SPACE_EDGE_CREDIT_RE = re.compile(
+    r"^\s*(?:作[詞词]|作曲|[編编]曲|[編编]程|[監监][製制]|[製制]作人|混音[師师]?|[縮缩]混|[錄录]音[師师室棚]?|"
+    r"母[帶带](?:工程[師师])?|和[音聲声](?:[編编][寫写])?|吉他|結他|[貝贝]斯|[鍵键][盤盘]|合成器|弦[樂乐]|"
+    r"出品|[發发]行|企[劃划]|策[劃划]|[統统][籌筹]|OP|SP)\s+\S.{0,36}$",
+    re.IGNORECASE,
+)
 
 
 def _drop_edge_credit_blocks(items: list, text_fn) -> list:
@@ -432,7 +439,7 @@ def _drop_edge_credit_blocks(items: list, text_fn) -> list:
         # Returns (is_confirmed_credit, is_generic_kv, is_ignorable_edge)
         if not t or _is_instrumental_placeholder(t):
             return (False, False, True)
-        if CREDIT_LINE_RE.match(t):
+        if CREDIT_LINE_RE.match(t) or _SPACE_EDGE_CREDIT_RE.match(t):
             return (True, False, False)
         m_kv = _KV_EDGE_CREDIT_RE.match(t)
         if m_kv:

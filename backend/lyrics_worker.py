@@ -291,6 +291,35 @@ def _sanitize_lyric_lines_output(
         elif dt == "counter":
             if not (k_o > 0 and out[k_o - 1].get("duet_track") == "lead"):
                 out[k_o].pop("duet_track", None)
+
+    # First-Principles Acoustic Silent-Edge Ghost Guard:
+    # Eliminates ANY unsung head/tail watermark/credit line sitting on pure non-vocal silence (>=3.5s from real singing,
+    # active_frac < 0.10 & peak < thr - 3dB) — even with ZERO keywords and ZERO colons!
+    if audio_16k is not None and len(audio_16k) >= 16000 * 20 and len(out) >= 8:
+        db20_g = _compute_db_profile_20ms(audio_16k, 0.02)
+        if len(db20_g) >= 100:
+            thr_g = _adaptive_vocal_threshold_db(db20_g)
+
+            def _is_silent_ghost(ln_g: dict) -> bool:
+                f0 = max(0, int(float(ln_g["start"]) / 0.02))
+                f1 = min(len(db20_g), int(float(ln_g["end"]) / 0.02) + 1)
+                if f1 <= f0 + 5:
+                    return False
+                seg_db = db20_g[f0:f1]
+                act_frac = float(np.mean(seg_db > thr_g))
+                peak_db = float(np.max(seg_db))
+                return act_frac < 0.10 and peak_db < (thr_g - 3.0)
+
+            while len(out) >= 8 and not out[0].get("duet_track"):
+                if (float(out[1]["start"]) - float(out[0]["end"])) >= 3.5 and _is_silent_ghost(out[0]):
+                    out.pop(0)
+                else:
+                    break
+            while len(out) >= 8 and not out[-1].get("duet_track"):
+                if (float(out[-1]["start"]) - float(out[-2]["end"])) >= 3.5 and _is_silent_ghost(out[-1]):
+                    out.pop()
+                else:
+                    break
     return out
 
 

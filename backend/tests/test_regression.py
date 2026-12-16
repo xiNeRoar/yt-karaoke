@@ -3039,7 +3039,32 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     assert "duet_track" not in bad_out[0] and "duet_track" not in bad_out[2], f"Orphan duet_track leaked: {bad_out}"
     assert bad_out[3].get("duet_track") == "lead" and bad_out[4].get("duet_track") == "counter"
     assert bad_out[0]["words"][0]["start"] >= 10.0 and bad_out[0]["words"][-1]["end"] <= 12.0, bad_out[0]
-    print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, CAM++ Diarization & Edge Credit-Block Closure")
+
+    # Colon-less space-delimited edge credit ('製作人 舒文', '編曲 Pandora') & Acoustic Silent-Edge Ghost Guard!
+    sp_credit_lrc = (
+        "[00:01.00]編曲 Pandora\n"
+        "[00:10.00]好 多麼好的人\n"
+        "[00:14.00]何以見得分開會震\n"
+        "[00:18.00]不需要再吵再爭\n"
+        "[00:22.00]風景多麼怡人\n"
+        "[00:26.00]抬頭應該即刻去慶賀\n"
+        "[03:19.00]製作人 舒文\n"
+    )
+    assert [x["text"] for x in lw.parse_lrc(sp_credit_lrc)] == [
+        "好 多麼好的人", "何以見得分開會震", "不需要再吵再爭", "風景多麼怡人", "抬頭應該即刻去慶賀",
+    ]
+    # Acoustic silent-edge ghost guard: unsung tail line with ZERO credit keywords sitting on pure silence >=3.5s after singing MUST be dropped!
+    t_gh = np.arange(sr * 32, dtype=np.float32) / sr
+    y_gh = np.zeros_like(t_gh)
+    gh_lines = []
+    for k_g in range(8):
+        s_g, e_g = 2.0 + k_g * 2.5, 4.2 + k_g * 2.5
+        y_gh[int(s_g * sr) : int(e_g * sr)] = 0.25 * np.sin(2.0 * np.pi * 260.0 * t_gh[int(s_g * sr) : int(e_g * sr)])
+        gh_lines.append({"start": s_g, "end": e_g, "text": f"真實唱緊第{k_g}句", "words": []})
+    gh_lines.append({"start": 27.5, "end": 29.5, "text": "某某未見過嘅水印文字", "words": []})  # Pure silence + 5.8s gap!
+    gh_out = lw._sanitize_lyric_lines_output(gh_lines, audio_16k=y_gh)
+    assert len(gh_out) == 8 and all("水印" not in x["text"] for x in gh_out), f"Silent outro ghost line survived: {gh_out[-2:]}"
+    print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, CAM++ Diarization, Edge Credits & Silent-Ghost Guard")
 
 
 def main() -> int:
