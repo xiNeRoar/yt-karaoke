@@ -2980,7 +2980,41 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
         "張天賦：風景多麼怡人",
         "合：抬頭應該即刻去慶賀",
     ], f"Edge credit-block closure failed on clean_lyric_lines: {cleaned_cr}"
-    print("[PASS] Zero-uncovered-singing, speaker-tag Output Contract, 1D Duet Projection, CAM++ Diarization & Edge Credit-Block Closure")
+
+    # 9) Modular Architecture DAG (zero circular imports), Tier 1 Synced 1D Projection & Canonical Output Invariants
+    import lyrics_text as lt
+    import lyrics_diarizer as ld
+    import lyrics_duet as ldu
+    assert lt.parse_lrc is lw.parse_lrc and ld._infer_untagged_duet_speakers_from_audio is lw._infer_untagged_duet_speakers_from_audio
+    assert ldu._project_synced_duet_lines_to_1d is lw._project_synced_duet_lines_to_1d
+
+    # Tier 1 synced LRC 1D projection: detaches inline & compressed next-line counterpoints, preserves sequential echo!
+    synced_duet_scaf = [
+        {"start": 10.0, "end": 13.4, "text": "祖：遊魂時同樣忠心 (威：未算野心)", "words": []},
+        {"start": 20.0, "end": 22.0, "text": "J: 誰管我 獨來獨往大時大節未提及我", "words": []},
+        {"start": 22.1, "end": 23.0, "text": "(T: 誰想你 獨來獨往大時大節未提及我)", "words": []},
+        {"start": 30.0, "end": 31.8, "text": "威：全身都認真", "words": []},
+        {"start": 32.0, "end": 35.6, "text": "(祖：全身都認真)", "words": []},
+    ]
+    proj_s1 = lw._project_synced_duet_lines_to_1d(synced_duet_scaf)
+    assert len(proj_s1) == 4, f"Expected 4 lines (inline + compressed projected, sequential echo preserved): {proj_s1}"
+    assert proj_s1[0]["text"] == "祖：遊魂時同樣忠心" and proj_s1[0]["_simul_counters"] == ["威：未算野心"]
+    assert proj_s1[1]["_simul_counters"] == ["T: 誰想你 獨來獨往大時大節未提及我"] and proj_s1[1]["end"] == 23.0
+    assert proj_s1[2]["text"] == "威：全身都認真" and proj_s1[3]["text"] == "(祖：全身都認真)"
+    assert lw._project_synced_duet_lines_to_1d(proj_s1) == proj_s1, "Tier 1 1D projection must be idempotent!"
+
+    # Output Contract Invariants: orphan duet_track stripped + word bounds strictly clamped inside [start, end]!
+    bad_out = lw._sanitize_lyric_lines_output([
+        {"start": 10.0, "end": 12.0, "text": "孤兒主軌測試", "duet_track": "lead", "words": [{"word": "孤", "start": 9.5, "end": 10.8}, {"word": "兒", "start": 10.8, "end": 12.8}]},
+        {"start": 13.0, "end": 15.0, "text": "正常獨唱一句", "words": []},
+        {"start": 16.0, "end": 18.0, "text": "孤兒副軌測試", "duet_track": "counter", "words": []},
+        {"start": 19.0, "end": 21.0, "text": "正常主軌", "duet_track": "lead", "words": []},
+        {"start": 19.2, "end": 21.0, "text": "正常副軌", "duet_track": "counter", "words": []},
+    ])
+    assert "duet_track" not in bad_out[0] and "duet_track" not in bad_out[2], f"Orphan duet_track leaked: {bad_out}"
+    assert bad_out[3].get("duet_track") == "lead" and bad_out[4].get("duet_track") == "counter"
+    assert bad_out[0]["words"][0]["start"] >= 10.0 and bad_out[0]["words"][-1]["end"] <= 12.0, bad_out[0]
+    print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, CAM++ Diarization & Edge Credit-Block Closure")
 
 
 def main() -> int:
