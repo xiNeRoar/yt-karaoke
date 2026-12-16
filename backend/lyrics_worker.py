@@ -2454,6 +2454,101 @@ def fetch_official_lyrics(
                 except Exception:
                     continue
 
+            # 2B) Targeted Duet-Tag Upgrade Pass (first-principles fix for duet songs & live covers where the
+            #     most popular LRCLIB/NetEase release is untagged while a speaker-tagged duet LRC sits at rank 6..18
+            #     or under '<track> 合唱' / '<track> duet'!):
+            if (
+                best_lines
+                and _pool_duet_tag_count(best_lines) < 2
+                and _is_collab_duet_title(match_context, yt_artist)
+            ):
+                m_bt = re.search(r"\(([^()]{1,60})\)\s*$", best_source or "")
+                base_tr = (m_bt.group(1).strip() if m_bt else (queries[0] if queries else "")).strip()
+                base_tr_s = to_simplified(base_tr)
+                duet_qs: list[str] = []
+                if base_tr_s:
+                    has_cjk_tr = bool(re.search(r"[\u4e00-\u9fff]", base_tr_s))
+                    duet_qs.append(f"{base_tr_s} 合唱" if has_cjk_tr else f"{base_tr_s} duet")
+                    duet_qs.append(base_tr_s)
+                if duet_qs:
+                    extra_songs: list[dict] = []
+                    for dq in duet_qs:
+                        try:
+                            r_dq = client.post(
+                                "https://music.163.com/api/cloudsearch/pc",
+                                data={"s": dq, "type": 1, "limit": 15},
+                                headers=ne_headers,
+                            )
+                            extra_songs.extend(((r_dq.json().get("result") or {}).get("songs") or [])[:15])
+                        except Exception:
+                            pass
+                    checked_ids = {s.get("id") for _, s in ne_candidates[:5] if s.get("id")}
+                    seen_extra: set = set()
+                    duet_cands: list[tuple[int, float, dict]] = []
+                    for es in extra_songs:
+                        esid = es.get("id")
+                        if not esid or esid in checked_ids or esid in seen_extra:
+                            continue
+                        seen_extra.add(esid)
+                        etr = es.get("name") or ""
+                        ear_list = es.get("ar") or es.get("artists") or []
+                        ear = " / ".join((a.get("name") or "") for a in ear_list if a.get("name"))
+                        edur = float(es.get("dt") or es.get("duration") or 0.0) / 1000.0
+                        if _is_homonym_artist_mismatch(ear, edur):
+                            continue
+                        esc = _track_matches_title(etr, ear, match_context, cand_dur=edur, yt_dur=duration)
+                        if esc >= max(0.8, best_score - 0.35):
+                            is_multi_ar = 1 if len(ear_list) >= 2 else 0
+                            duet_cands.append((is_multi_ar, round(esc, 4), es))
+                    duet_cands.sort(key=lambda x: (x[0], x[1], -int(x[2].get("id") or 0)), reverse=True)
+                    best_duet_pick = None
+                    best_duet_rank = (-1, -1, -1.0)
+                    for _, esc, es in duet_cands[:10]:
+                        try:
+                            lr_d = client.get(
+                                "https://music.163.com/api/song/lyric",
+                                params={"id": es["id"], "lv": -1, "yv": -1, "tv": -1},
+                                headers=ne_headers,
+                            ).json()
+                            lrc_d = (lr_d.get("lrc") or {}).get("lyric", "")
+                            parsed_d = parse_lrc(lrc_d) if lrc_d else []
+                            if len(parsed_d) < 6:
+                                continue
+                            clean_d = clean_lyric_lines([x["text"] for x in parsed_d])
+                            tag_cnt_d = _pool_duet_tag_count(clean_d)
+                            if tag_cnt_d < 2:
+                                continue
+                            if not (
+                                _pools_are_same_song(best_lines, clean_d)
+                                or _lyric_similarity(" ".join(best_lines[:14]), " ".join(clean_d[:14])) >= 0.45
+                            ):
+                                continue
+                            # Rank by structural duet richness: explicit counterpoints + speaker tags + line completeness
+                            cp_cnt_d = sum(
+                                1 for x in clean_d
+                                if DUET_INLINE_COUNTERPOINT_RE.match(x) or DUET_PAREN_SPEAKER_LINE_RE.match(x)
+                            )
+                            rank_d = (tag_cnt_d + 4 * cp_cnt_d, len(clean_d), round(esc, 4))
+                            if rank_d > best_duet_rank:
+                                best_duet_rank = rank_d
+                                best_duet_pick = (es, esc, parsed_d, clean_d)
+                        except Exception:
+                            continue
+                    if best_duet_pick is not None:
+                        es, esc, parsed_d, clean_d = best_duet_pick
+                        edur = float(es.get("dt") or es.get("duration") or 0.0) / 1000.0
+                        dur_ok_d = (duration > 0.0 and edur > 0.0 and abs(edur - duration) <= 25.0)
+                        best_lines = clean_d
+                        best_source = f"NetEase Duet ({es.get('name') or ''})"
+                        if not is_live_or_alt and dur_ok_d:
+                            best_synced = parsed_d
+                            best_synced_score = max(best_synced_score, esc)
+                            best_synced_is_yrc = False
+                        elif best_synced is not None and _pool_duet_tag_count([x.get("text", "") for x in best_synced]) < 2:
+                            best_synced = None
+                            best_synced_score = 0.0
+                            best_synced_is_yrc = False
+
     # 3) Unified YouTube Description fusion:
     #    Catches 改詞版 / parodies / brand-new tracks AND official duet MVs whose description carries artist-published
     #    speaker labels (e.g. 'C:'/'M:'/'D:', 'J:'/'T:'/'J+T:', or '男：'/'女：') that crowd-sourced LRCLIB/NetEase
@@ -7392,7 +7487,7 @@ def _expand_and_align_duet_counterpoint(
                             unparen_bayes_ok = True
                             gm_a_seq_val = max(0.05, gm_a)
                             gm_b_seq_val = max(0.05, gm_b)
-                            if (not is_paren_b) and (not is_tail_echo) and (not is_displaced_crush_b):
+                            if (not is_paren_b) and (not is_tail_echo):
                                 seq_a_s = max(prev_end, float(ln["start"]) - 0.12)
                                 seq_a_e = min(float(nxt["start"]) + 0.12, float(ln["end"]) + 0.12)
                                 seq_b_s = max(float(ln["end"]) - 0.12, float(nxt["start"]) - 0.12)
@@ -7494,7 +7589,7 @@ def _expand_and_align_duet_counterpoint(
                 # (where LRC/YRC didn't compress the bar): ONLY triggers when own-window joint phoneme
                 # likelihood (`gmean`) is low (<0.055) AND overlapping `Lead` yields >=2.0x higher joint
                 # phoneme likelihood (`>=0.065`) and >=1.8x arithmetic score (`>=0.085`)!
-                if is_opp_pair and syl_a >= 3.0 and syl_b >= 2.0 and len(ws_a_raw) >= 3:
+                if is_paren_b and is_opp_pair and syl_a >= 3.0 and syl_b >= 2.0 and len(ws_a_raw) >= 3:
                     nxt_b = float(lines[i + 2]["start"]) if i + 2 < n else audio_dur
                     lead_e = float(ln["end"])
                     own_s = max(lead_e, float(nxt["start"]) - 0.10)
@@ -7715,6 +7810,7 @@ def _normalize_duet_speakers_and_clean_text(
         f0_assigned = False
         if len(unknown_keys) == 2 and audio_16k is not None and len(audio_16k) >= 16000 * 5:
             pitches: dict[str, list[float]] = {uk: [] for uk in unknown_keys}
+            chest_ratios: dict[str, list[float]] = {uk: [] for uk in unknown_keys}
             cur_u = ""
             for ln in lines:
                 txt = (ln.get("text") or "").strip()
@@ -7726,18 +7822,48 @@ def _normalize_duet_speakers_and_clean_text(
                 else:
                     ku = cur_u
                 if ku in pitches and not ln.get("duet_track"):
-                    f0 = _estimate_segment_pitch_hz(audio_16k, float(ln["start"]), float(ln["end"]))
+                    s_u, e_u = float(ln["start"]), float(ln["end"])
+                    f0 = _estimate_segment_pitch_hz(audio_16k, s_u, e_u)
                     if f0 is not None:
                         pitches[ku].append(f0)
+                    seg_u = audio_16k[max(0, int(s_u * 16000)) : min(len(audio_16k), int(e_u * 16000))]
+                    if len(seg_u) >= 2048:
+                        w_sz = 2048
+                        n_st = max(1, (len(seg_u) - w_sz) // 512 + 1)
+                        sp_sum = np.zeros(w_sz // 2 + 1, dtype=np.float64)
+                        hann_w = np.hanning(w_sz)
+                        for p_i in range(0, len(seg_u) - w_sz + 1, 512):
+                            fr = seg_u[p_i : p_i + w_sz].astype(np.float64) * hann_w
+                            if float(np.sqrt(np.mean(fr * fr))) >= 0.012:
+                                sp_sum += np.abs(np.fft.rfft(fr)) ** 2
+                        tot_e = float(np.sum(sp_sum[10:513]))
+                        if tot_e > 1e-9:
+                            # Chest fundamental band (80..235 Hz = bins 10..30 @ 16kHz/2048)
+                            chest_ratios[ku].append(float(np.sum(sp_sum[10:31]) / tot_e))
             k0, k1 = unknown_keys[0], unknown_keys[1]
             if pitches[k0] and pitches[k1]:
                 m0, m1 = float(np.median(pitches[k0])), float(np.median(pitches[k1]))
                 lo_f, hi_f = min(m0, m1), max(m0, m1)
-                # >= 2.0 semitones register separation (2^(2/12) = 1.122) — zero hardcoded Hz ceiling!
+                # 1) Primary: >= 2.0 semitones median register separation (2^(2/12) = 1.122)
                 if lo_f > 0 and (hi_f / lo_f) >= 1.12:
                     role_map[k0] = "male" if m0 < m1 else "female"
                     role_map[k1] = "female" if m0 < m1 else "male"
                     f0_assigned = True
+                else:
+                    # 2) Same-octave tenor/alto tiebreaker: lower-register floor p25(F0) or chest-band energy (80-235 Hz)
+                    p25_0 = float(np.percentile(pitches[k0], 25))
+                    p25_1 = float(np.percentile(pitches[k1], 25))
+                    lo_p25, hi_p25 = min(p25_0, p25_1), max(p25_0, p25_1)
+                    if lo_p25 > 0 and (hi_p25 / lo_p25) >= 1.10:
+                        role_map[k0] = "male" if p25_0 < p25_1 else "female"
+                        role_map[k1] = "female" if p25_0 < p25_1 else "male"
+                        f0_assigned = True
+                    elif chest_ratios[k0] and chest_ratios[k1]:
+                        c0, c1 = float(np.median(chest_ratios[k0])), float(np.median(chest_ratios[k1]))
+                        if max(c0, c1) >= max(0.04, min(c0, c1) * 1.50):
+                            role_map[k0] = "male" if c0 > c1 else "female"
+                            role_map[k1] = "female" if c0 > c1 else "male"
+                            f0_assigned = True
         if not f0_assigned:
             if len(unknown_keys) == 2 and ("m" in unknown_keys or "f" in unknown_keys):
                 for uk in unknown_keys:
@@ -8062,8 +8188,11 @@ def _infer_untagged_duet_speakers_from_audio(
         best_states[t_i] = int(back[t_i + 1, best_states[t_i + 1]])
 
     role_by_idx = {seq_idxs[t_i]: ("female" if best_states[t_i] == 1 else "male") for t_i in range(m_len)}
-    # Require both roles to still be meaningfully present after HMM smoothing (never paint an entire song 1 color!)
-    if len(set(role_by_idx.values())) < 2:
+    # Require both roles to remain meaningfully balanced AFTER Viterbi decoding (>=20% each — prevents
+    # same-octave tenors/altos from emitting degenerate 85%/15% scattered low-note dip hallucinations!)
+    n_male_v = sum(1 for r in role_by_idx.values() if r == "male")
+    n_female_v = sum(1 for r in role_by_idx.values() if r == "female")
+    if min(n_male_v, n_female_v) < max(3, int(len(role_by_idx) * 0.20)):
         return lines
 
     out = [dict(ln) for ln in lines]

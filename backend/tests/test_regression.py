@@ -2875,7 +2875,46 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     b_sim_a = next(x for x in bayes_out if "共誰相戀" in x["text"])
     b_sim_b = next(x for x in bayes_out if "若然相戀" in x["text"])
     assert b_sim_a.get("duet_track") == "lead" and b_sim_b.get("duet_track") == "counter"
-    print("[PASS] Zero-uncovered-singing, speaker-tag Output Contract, 1D Duet Projection & Bayes-Factor Duet Gate")
+
+    # 6) Same-octave duet acoustic role tiebreaker (chest-band energy when median F0 overlaps, even if female sings first!)
+    #    + Post-Viterbi minority-share guard + Pattern B2 is_paren_b guard (no false hole on un-parenthesized lines!)
+    t_so = np.arange(sr * 12, dtype=np.float32) / sr
+    y_so = np.zeros_like(t_so)
+    # Singer A ('祖:' = FEMALE, sings first at 1..5s): pure 310Hz (zero chest energy in 80-235Hz)
+    y_so[sr * 1 : sr * 5] = 0.25 * np.sin(2.0 * np.pi * 310.0 * t_so[sr * 1 : sr * 5])
+    # Singer B ('威:' = MALE tenor at SAME 315Hz, sings second at 6..10s, WITH 160Hz chest sub-component!)
+    y_so[sr * 6 : sr * 10] = (
+        0.22 * np.sin(2.0 * np.pi * 315.0 * t_so[sr * 6 : sr * 10])
+        + 0.14 * np.sin(2.0 * np.pi * 160.0 * t_so[sr * 6 : sr * 10])
+    )
+    so_lines = [
+        {"start": 1.0, "end": 5.0, "text": "祖：人們為何叫花心", "words": lw._even_words_for_line("人們為何叫花心", 1.0, 5.0)},
+        {"start": 6.0, "end": 10.0, "text": "威：聽新聞聽出義憤", "words": lw._even_words_for_line("聽新聞聽出義憤", 6.0, 10.0)},
+    ]
+    so_norm = lw._normalize_duet_speakers_and_clean_text(so_lines, audio_16k=y_so)
+    assert [x.get("speaker") for x in so_norm] == ["female", "male"], f"Same-octave chest tiebreaker failed: {so_norm}"
+
+    # Pattern B2 MUST NEVER pull an un-parenthesized sequential line backward onto the previous line even if own_gmean=0.03!
+    def _mock_b2_unparen(txt_s: str, ws: float, we: float, nb: float):
+        toks = lw._tokenize_line_for_ctc(txt_s)
+        dur = max(0.3, min(we, nb) - ws)
+        step_w = dur / max(1, len(toks))
+        words_m = [{"word": tk, "start": round(ws + k * step_w, 3), "end": round(ws + (k + 1) * step_w, 3)} for k, tk in enumerate(toks)]
+        if "人們為何叫花心" in txt_s:
+            # Simulate breathy Cantonese low own_gmean=0.03 on own window (12..14s) vs accidental higher score on prev window (10..11.8s)
+            gm = 0.03 if ws >= 11.9 else 0.12
+            return words_m, gm + 0.02, gm
+        return words_m, 0.25, 0.25
+
+    b2_unparen_in = [
+        {"start": 10.0, "end": 11.8, "text": "男：虔誠地多心", "words": lw._even_words_for_line("虔誠地多心", 10.0, 11.8)},
+        {"start": 11.9, "end": 13.8, "text": "女：人們為何叫花心", "words": lw._even_words_for_line("人們為何叫花心", 11.9, 13.8)},
+        {"start": 14.0, "end": 16.2, "text": "男：聽新聞聽出義憤", "words": lw._even_words_for_line("聽新聞聽出義憤", 14.0, 16.2)},
+    ]
+    b2_unparen_out, b2_unparen_pairs = lw._expand_and_align_duet_counterpoint(b2_unparen_in, 20.0, 0.0, _mock_b2_unparen)
+    assert b2_unparen_pairs == 0 and all(not x.get("duet_track") for x in b2_unparen_out), f"Un-parenthesized line falsely pulled by B2: {b2_unparen_out}"
+    assert "2B) Targeted Duet-Tag Upgrade Pass" in lw_src and "best_duet_rank" in lw_src
+    print("[PASS] Zero-uncovered-singing, speaker-tag Output Contract, 1D Duet Projection, Bayes-Factor & Same-Octave Duet Gates")
 
 
 def main() -> int:
