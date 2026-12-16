@@ -2181,8 +2181,33 @@ def test_worker_error_classification_and_stderr_summary() -> None:
 
     # 6) separator.py uses summarize_worker_stderr (zero raw stderr[-1500:] tail slicing) & logs expected rejections as WARNING
     sep_src = (BACKEND / "separator.py").read_text(encoding="utf-8")
+    wk_src = (BACKEND / "worker.py").read_text(encoding="utf-8")
     assert "[-1500:]" not in sep_src and "[-400:]" not in sep_src, "separator.py still has raw tail-only stderr slicing!"
     assert "summarize_worker_stderr" in sep_src and "classify_worker_error" in sep_src
+    # 7) Zero [1800, 2200) VRAM dead-zone & mid-song RoFormer->CPU Fast AI fallback + duration-scaled watchdog
+    assert "resolve_cuda_enter_vram_mb" in wk_src and "_RoformerCpuFallbackInterrupt" in wk_src
+    assert "initial_free_vram < cuda_enter_vram_mb" in wk_src and "fmb >= cuda_enter_vram_mb" in wk_src
+    assert "_wait_worker_with_watchdog" in sep_src and "_compute_worker_timeouts" in sep_src
+    old_min_vram = os.environ.get("KARAOKE_MIN_FREE_VRAM_MB")
+    try:
+        os.environ["KARAOKE_MIN_FREE_VRAM_MB"] = "1800"
+        assert wk.resolve_cuda_enter_vram_mb() >= 2200, "Legacy 1800 env var reopened RoFormer CPU deadlock zone!"
+        os.environ["KARAOKE_MIN_FREE_VRAM_MB"] = "2800"
+        assert wk.resolve_cuda_enter_vram_mb() == 2800
+    finally:
+        if old_min_vram is None:
+            os.environ.pop("KARAOKE_MIN_FREE_VRAM_MB", None)
+        else:
+            os.environ["KARAOKE_MIN_FREE_VRAM_MB"] = old_min_vram
+
+    h_cpu_14m, s_cpu_14m = sep.KaraokeSeparatorManager._compute_worker_timeouts(
+        {"duration": 840.0, "device_used": "CPU Fast AI (MDX-Net HQ3 · 0 MB VRAM)"}, "auto"
+    )
+    assert h_cpu_14m >= 1800.0 and s_cpu_14m == 300.0, f"14-min CPU song timeout too short: {(h_cpu_14m, s_cpu_14m)}"
+    h_gpu_4m, _ = sep.KaraokeSeparatorManager._compute_worker_timeouts(
+        {"duration": 240.0, "device_used": "Dynamic GPU (RTX 5060 Ti)"}, "auto"
+    )
+    assert h_gpu_4m >= 600.0
 
     # End-to-end _run_worker_subprocess classification test (geo-block -> warning, bot-check -> error)
     with tempfile.TemporaryDirectory() as td:

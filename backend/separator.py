@@ -109,7 +109,7 @@ class KaraokeSeparatorManager:
         if env_mode not in ("auto", "gpu", "cpu"):
             env_mode = "auto"
         self.device_mode = env_mode if self.cuda_available else "cpu"
-        self.min_free_vram_mb = int(os.environ.get("KARAOKE_MIN_FREE_VRAM_MB", "1800"))
+        self.min_free_vram_mb = max(2200, int(os.environ.get("KARAOKE_MIN_FREE_VRAM_MB", "2200")))
         self.ffmpeg_dir = find_ffmpeg_dir()
 
         # Storage & Overload Protection defaults (persisted in config.json)
@@ -718,6 +718,112 @@ class KaraokeSeparatorManager:
         t.start()
         return self.get_status(video_id, mode)
 
+    @staticmethod
+    def _compute_worker_timeouts(cur_status: dict, effective_mode: str) -> tuple[float, float]:
+        """Compute (hard_timeout_sec, stall_timeout_sec) scaled by song duration and CPU-vs-GPU execution."""
+        dur = float(cur_status.get("duration") or 0.0)
+        dev_used = str(cur_status.get("device_used") or "")
+        is_cpu = (effective_mode == "cpu") or ("CPU Fast AI" in dev_used) or ("Dynamic CPU" in dev_used)
+        if dur > 0:
+            if is_cpu:
+                hard_timeout = max(900.0, min(2100.0, dur * 2.2 + 240.0))
+            else:
+                hard_timeout = max(600.0, min(1500.0, dur * 2.0 + 180.0))
+        else:
+            hard_timeout = 600.0
+        return (hard_timeout, 300.0)
+
+    def _wait_worker_with_watchdog(
+        self,
+        proc: subprocess.Popen,
+        video_id: str,
+        mode: str,
+        effective_mode: str,
+    ) -> str:
+        """Wait for separation worker while draining stderr and enforcing progress-aware stall + duration limits."""
+        if not hasattr(proc, "wait") or getattr(proc, "stderr", None) is None:
+            try:
+                _, stderr_text = proc.communicate(timeout=600)
+                return stderr_text or ""
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                _, stderr_text = proc.communicate()
+                self.log.error(
+                    "Separate",
+                    f"Worker timeout ({video_id}, {mode}) after 600s | stderr: {summarize_worker_stderr(stderr_text or '', max_chars=1200)}",
+                )
+                raise RuntimeError("處理逾時（超過 10 分鐘），已自動中止保護系統資源。")
+
+        stderr_chunks: list[str] = []
+
+        def _drain_stderr() -> None:
+            try:
+                for line in proc.stderr:
+                    stderr_chunks.append(line)
+            except Exception:
+                pass
+
+        t_err = threading.Thread(target=_drain_stderr, daemon=True, name=f"worker-err-{video_id}")
+        t_err.start()
+
+        start_mono = time.monotonic()
+        last_activity_mono = start_mono
+        last_sig = None
+
+        while True:
+            try:
+                proc.wait(timeout=5.0)
+                t_err.join(timeout=5.0)
+                return "".join(stderr_chunks)
+            except subprocess.TimeoutExpired:
+                pass
+
+            cur = self._read_job_status(video_id, mode) or {}
+            now_mono = time.monotonic()
+            sig = (
+                cur.get("status"),
+                cur.get("progress"),
+                cur.get("stage_text"),
+                cur.get("device_used"),
+                cur.get("updated_at"),
+            )
+            if sig != last_sig:
+                last_sig = sig
+                last_activity_mono = now_mono
+
+            hard_timeout, stall_timeout = self._compute_worker_timeouts(cur, effective_mode)
+            stalled_for = now_mono - last_activity_mono
+            elapsed_total = now_mono - start_mono
+
+            if stalled_for > stall_timeout:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    pass
+                t_err.join(timeout=5.0)
+                stderr_text = "".join(stderr_chunks)
+                self.log.error(
+                    "Separate",
+                    f"Worker stalled ({video_id}, {mode}) no progress for {int(stalled_for)}s | stderr: {summarize_worker_stderr(stderr_text, max_chars=1200)}",
+                )
+                raise RuntimeError("處理程序長時間無回應，已自動中止保護系統資源。")
+
+            if elapsed_total > hard_timeout:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    pass
+                t_err.join(timeout=5.0)
+                stderr_text = "".join(stderr_chunks)
+                self.log.error(
+                    "Separate",
+                    f"Worker timeout ({video_id}, {mode}) after {int(elapsed_total)}s | stderr: {summarize_worker_stderr(stderr_text, max_chars=1200)}",
+                )
+                mins = max(1, int(round(hard_timeout / 60.0)))
+                raise RuntimeError(f"處理逾時（超過 {mins} 分鐘），已自動中止保護系統資源。")
+
     def _run_worker_subprocess(self, video_id: str, mode: str, target_url: str, status_file: Path) -> None:
         key = self._job_key(video_id, mode)
         try:
@@ -763,15 +869,7 @@ class KaraokeSeparatorManager:
                     self._active_procs[key] = proc
 
                 try:
-                    _, stderr_text = proc.communicate(timeout=600)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    _, stderr_text = proc.communicate()
-                    self.log.error(
-                        "Separate",
-                        f"Worker timeout ({video_id}, {mode}) after 600s | stderr: {summarize_worker_stderr(stderr_text or '', max_chars=1200)}",
-                    )
-                    raise RuntimeError("處理逾時（超過 10 分鐘），已自動中止保護系統資源。")
+                    stderr_text = self._wait_worker_with_watchdog(proc, video_id, mode, effective_mode)
                 finally:
                     with self._lock:
                         self._active_procs.pop(key, None)

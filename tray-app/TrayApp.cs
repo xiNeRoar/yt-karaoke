@@ -751,7 +751,7 @@ namespace YtKaraokeTray
                 };
                 psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
                 psi.EnvironmentVariables["KARAOKE_DEVICE"] = _deviceMode;
-                psi.EnvironmentVariables["KARAOKE_MIN_FREE_VRAM_MB"] = "1800";
+                psi.EnvironmentVariables["KARAOKE_MIN_FREE_VRAM_MB"] = "2200";
 
                 var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
                 proc.OutputDataReceived += (s, e) => AppendLog(e.Data);

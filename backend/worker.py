@@ -44,6 +44,22 @@ class _HQYieldInterrupt(RuntimeError):
     """Raised when idle --force-hq background upgrade detects GPU contention and yields cleanly (rc=2)."""
 
 
+class _RoformerCpuFallbackInterrupt(RuntimeError):
+    """Raised when RoFormer hits sustained low VRAM mid-song so worker switches cleanly to CPU Fast AI."""
+
+
+CUDA_STAY_VRAM_MB = 900
+DEFAULT_CUDA_ENTER_VRAM_MB = 2200
+
+
+def resolve_cuda_enter_vram_mb() -> int:
+    """Single unified VRAM threshold (MB) for both RoFormer selection and CPU->GPU entry (zero dead-zone)."""
+    raw = (os.environ.get("KARAOKE_MIN_FREE_VRAM_MB") or "").strip()
+    if raw.isdigit():
+        return max(DEFAULT_CUDA_ENTER_VRAM_MB, int(raw))
+    return DEFAULT_CUDA_ENTER_VRAM_MB
+
+
 
 def get_yt_js_runtimes() -> dict:
     """Detect local JS runtime (node/deno/bun) so yt-dlp 2026+ solves YouTube player formats cleanly."""
@@ -479,6 +495,8 @@ def main() -> int:
         mdxc_mod.should_accumulate_on_device = lambda *a, **kw: False
 
         # Real-time chunk progress reporter (never disables update() and never floods stdout pipes)
+        active_tqdm = {"n": 0, "total": 0}
+
         class StatusTqdm:
             def __init__(self, iterable=None, total=None, *a, **kw):
                 self.iterable = iterable
@@ -490,6 +508,8 @@ def main() -> int:
                     self.total = 0
                 self.n = 0
                 self._last_report = 0.0
+                active_tqdm["n"] = 0
+                active_tqdm["total"] = self.total
 
             def __iter__(self):
                 if self.iterable is None:
@@ -500,6 +520,7 @@ def main() -> int:
 
             def update(self, n=1):
                 self.n += n
+                active_tqdm["n"] = self.n
                 now = time.time()
                 if self.total > 0 and (now - self._last_report >= 0.35 or self.n >= self.total):
                     self._last_report = now
@@ -542,6 +563,7 @@ def main() -> int:
                 pass
             return 0.0
 
+        cuda_enter_vram_mb = resolve_cuda_enter_vram_mb()
         initial_free_vram = query_nvidia_free_vram_mb() if cuda_ok else 0.0
         if args.force_hq:
             if (not cuda_ok) or (initial_free_vram < 3000):
@@ -553,10 +575,14 @@ def main() -> int:
                 return 2
             use_cpu_fast_model = False
         else:
-            use_cpu_fast_model = (not cuda_ok) or (device_mode == "cpu") or (device_mode == "auto" and initial_free_vram < 1800)
+            use_cpu_fast_model = (
+                (not cuda_ok)
+                or (device_mode == "cpu")
+                or (device_mode == "auto" and initial_free_vram < cuda_enter_vram_mb)
+            )
         model_filename = CPU_FAST_MODEL if use_cpu_fast_model else MODELS[args.mode]["filename"]
         print(
-            f"[Worker] Selected model={model_filename} mode={device_mode} initial_free_vram={initial_free_vram:.0f}MB",
+            f"[Worker] Selected model={model_filename} mode={device_mode} initial_free_vram={initial_free_vram:.0f}MB cuda_enter={cuda_enter_vram_mb}MB",
             file=sys.stderr,
             flush=True,
         )
@@ -567,138 +593,193 @@ def main() -> int:
         except Exception:
             _has_soundfile = False
 
-        separator = Separator(
-            model_file_dir=str(MODEL_DIR),
-            output_dir=str(out_dir),
-            output_format="WAV",
-            normalization_threshold=0.9,
-            use_autocast=(cuda_ok and not use_cpu_fast_model),
-            use_soundfile=_has_soundfile,
-            mdx_params={
-                "hop_length": 1024,
-                "segment_size": 256,
-                "overlap": 0.25,
-                "batch_size": 1,
-                "enable_denoise": False,
-            },
-            mdxc_params={
-                "segment_size": 256,
-                "override_model_segment_size": False,
-                "batch_size": 1,
-                "overlap": 2,  # MelBand Inst FVX: 2x faster on GPU (~12-18s) with fuller untouched instrumental
-                "pitch_shift": 0,
-            },
-        )
-        # In "auto" (dynamic) or CPU-fast mode, load onto CPU RAM first (0.0 MB VRAM!) so low VRAM NEVER OOMs!
-        if use_cpu_fast_model or (device_mode == "auto"):
-            separator.torch_device = torch.device("cpu")
-            separator.onnx_execution_provider = ["CPUExecutionProvider"]
+        output_files = []
+        for _sep_attempt in range(2):
+            separator = Separator(
+                model_file_dir=str(MODEL_DIR),
+                output_dir=str(out_dir),
+                output_format="WAV",
+                normalization_threshold=0.9,
+                use_autocast=(cuda_ok and not use_cpu_fast_model),
+                use_soundfile=_has_soundfile,
+                mdx_params={
+                    "hop_length": 1024,
+                    "segment_size": 256,
+                    "overlap": 0.25,
+                    "batch_size": 1,
+                    "enable_denoise": False,
+                },
+                mdxc_params={
+                    "segment_size": 256,
+                    "override_model_segment_size": False,
+                    "batch_size": 1,
+                    "overlap": 2,  # MelBand Inst FVX: 2x faster on GPU (~12-18s) with fuller untouched instrumental
+                    "pitch_shift": 0,
+                },
+            )
+            # In "auto" (dynamic) or CPU-fast mode, load onto CPU RAM first (0.0 MB VRAM!) so low VRAM NEVER OOMs!
+            if use_cpu_fast_model or (device_mode == "auto"):
+                separator.torch_device = torch.device("cpu")
+                separator.onnx_execution_provider = ["CPUExecutionProvider"]
 
-        update(progress=34, stage_text="準備去人聲中...")
-        separator.load_model(model_filename=model_filename)
-        if use_cpu_fast_model:
-            state["device_used"] = "CPU Fast AI (MDX-Net HQ3 · 0 MB VRAM)"
+            update(progress=34, stage_text="準備去人聲中...")
+            separator.load_model(model_filename=model_filename)
+            if use_cpu_fast_model:
+                state["device_used"] = "CPU Fast AI (MDX-Net HQ3 · 0 MB VRAM)"
 
-        # Install Real-Time Dynamic GPU <-> CPU Scheduler onto the loaded RoFormer instance!
-        mi = separator.model_instance
-        if (not use_cpu_fast_model) and cuda_ok and hasattr(mi, "model_run") and hasattr(mi, "_run_roformer_model"):
-            if device_mode == "gpu":
-                mi.model_run.to("cpu")
-                torch.cuda.empty_cache()
-
-            dyn_state = {
-                "dev": "cpu",
-                "gpu_chunks": 0,
-                "cpu_chunks": 0,
-                "switches": 0,
-                "last_smi_check": 0.0,
-                "last_smi_free_mb": 0.0,
-            }
-            cuda_dev = torch.device("cuda")
-            cpu_dev = torch.device("cpu")
-
-            def free_vram_mb() -> float:
-                # While on CPU, query nvidia-smi (throttled to 1/s) so we touch 0.0 MB VRAM until >=2200 MB is free!
-                if dyn_state["dev"] == "cpu":
-                    now_t = time.time()
-                    if now_t - dyn_state["last_smi_check"] >= 1.0:
-                        dyn_state["last_smi_free_mb"] = query_nvidia_free_vram_mb()
-                        dyn_state["last_smi_check"] = now_t
-                    return dyn_state["last_smi_free_mb"]
-                try:
-                    free_b, _ = torch.cuda.mem_get_info(0)
-                    return free_b / (1024 * 1024)
-                except Exception:
-                    return 0.0
-
-            def move_model(target: str):
-                if dyn_state["dev"] == target:
-                    return
-                if target == "cuda":
-                    mi.model_run.to(cuda_dev)
-                    dyn_state["dev"] = "cuda"
-                    dyn_state["switches"] += 1
-                    state["device_used"] = f"Dynamic GPU ({gpu_name})"
-                else:
-                    mi.model_run.to(cpu_dev)
-                    gc.collect()
-                    torch.cuda.empty_cache()
-                    dyn_state["dev"] = "cpu"
-                    dyn_state["switches"] += 1
-                    state["device_used"] = "Dynamic CPU (讓出 VRAM)"
-
-            def dynamic_run_roformer_model(part):
-                # Decide optimal device BEFORE EVERY CHUNK (~0.05ms check)
+            # Install Real-Time Dynamic GPU <-> CPU Scheduler onto the loaded RoFormer instance!
+            mi = separator.model_instance
+            if (not use_cpu_fast_model) and cuda_ok and hasattr(mi, "model_run") and hasattr(mi, "_run_roformer_model"):
                 if device_mode == "gpu":
-                    want = "cuda"
-                elif args.force_hq:
-                    # Idle background HQ upgrade MUST NEVER grind the huge RoFormer transformer on CPU!
-                    # If another GPU workload starts mid-song, release 100% VRAM and yield cleanly (rc=2).
-                    fmb = free_vram_mb()
-                    min_needed = 1200 if dyn_state["dev"] == "cuda" else 3000
-                    if fmb < min_needed:
-                        move_model("cpu")
-                        raise _HQYieldInterrupt(
-                            f"Idle HQ upgrade yielded mid-song (free_vram={fmb:.0f}MB < {min_needed}MB)"
-                        )
-                    want = "cuda"
-                else:
-                    # Hysteresis: stay on GPU while >= 900 MB free; hop back onto GPU once >= 2200 MB free
-                    fmb = free_vram_mb()
-                    if dyn_state["dev"] == "cuda":
-                        want = "cpu" if fmb < 900 else "cuda"
-                    else:
-                        want = "cuda" if fmb >= 2200 else "cpu"
+                    mi.model_run.to("cpu")
+                    torch.cuda.empty_cache()
 
-                if want == "cuda":
+                dyn_state = {
+                    "dev": "cpu",
+                    "gpu_chunks": 0,
+                    "cpu_chunks": 0,
+                    "consec_cpu_chunks": 0,
+                    "cpu_elapsed_sec": 0.0,
+                    "switches": 0,
+                    "last_smi_check": 0.0,
+                    "last_smi_free_mb": 0.0,
+                }
+                cuda_dev = torch.device("cuda")
+                cpu_dev = torch.device("cpu")
+
+                def free_vram_mb() -> float:
+                    # While on CPU, query nvidia-smi (throttled to 1/s) so we touch 0.0 MB VRAM until cuda_enter_vram_mb is free!
+                    if dyn_state["dev"] == "cpu":
+                        now_t = time.time()
+                        if now_t - dyn_state["last_smi_check"] >= 1.0:
+                            dyn_state["last_smi_free_mb"] = query_nvidia_free_vram_mb()
+                            dyn_state["last_smi_check"] = now_t
+                        return dyn_state["last_smi_free_mb"]
                     try:
-                        move_model("cuda")
-                        inp = part.to(cuda_dev, non_blocking=True).unsqueeze(0)
-                        with torch.amp.autocast("cuda"):
-                            out = mi.model_run(inp)[0]
-                        dyn_state["gpu_chunks"] += 1
-                        return out.detach().cpu()
-                    except RuntimeError as e:
-                        if "out of memory" in str(e).lower() or "cuda" in str(e).lower():
-                            # Instant OOM recovery: yield 100% VRAM!
+                        free_b, _ = torch.cuda.mem_get_info(0)
+                        return free_b / (1024 * 1024)
+                    except Exception:
+                        return 0.0
+
+                def move_model(target: str):
+                    if dyn_state["dev"] == target:
+                        return
+                    if target == "cuda":
+                        mi.model_run.to(cuda_dev)
+                        dyn_state["dev"] = "cuda"
+                        dyn_state["switches"] += 1
+                        state["device_used"] = f"Dynamic GPU ({gpu_name})"
+                    else:
+                        mi.model_run.to(cpu_dev)
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                        dyn_state["dev"] = "cpu"
+                        dyn_state["switches"] += 1
+                        state["device_used"] = "Dynamic CPU (讓出 VRAM)"
+
+                def dynamic_run_roformer_model(part):
+                    # Decide optimal device BEFORE EVERY CHUNK (~0.05ms check)
+                    if device_mode == "gpu":
+                        want = "cuda"
+                    elif args.force_hq:
+                        # Idle background HQ upgrade MUST NEVER grind the huge RoFormer transformer on CPU!
+                        # If another GPU workload starts mid-song, release 100% VRAM and yield cleanly (rc=2).
+                        fmb = free_vram_mb()
+                        min_needed = 1200 if dyn_state["dev"] == "cuda" else 3000
+                        if fmb < min_needed:
                             move_model("cpu")
-                            if args.force_hq:
-                                raise _HQYieldInterrupt(f"Idle HQ upgrade yielded on CUDA OOM: {e}")
+                            raise _HQYieldInterrupt(
+                                f"Idle HQ upgrade yielded mid-song (free_vram={fmb:.0f}MB < {min_needed}MB)"
+                            )
+                        want = "cuda"
+                    else:
+                        # Hysteresis: stay on GPU while >= CUDA_STAY_VRAM_MB free; enter/re-enter GPU once >= cuda_enter_vram_mb free
+                        fmb = free_vram_mb()
+                        if dyn_state["dev"] == "cuda":
+                            want = "cpu" if fmb < CUDA_STAY_VRAM_MB else "cuda"
                         else:
-                            raise
+                            want = "cuda" if fmb >= cuda_enter_vram_mb else "cpu"
 
-                # CPU execution path (0 MB VRAM!)
-                move_model("cpu")
-                inp = part.to(cpu_dev).unsqueeze(0)
-                out = mi.model_run(inp)[0]
-                dyn_state["cpu_chunks"] += 1
-                return out.detach()
+                    if want == "cuda":
+                        try:
+                            move_model("cuda")
+                            inp = part.to(cuda_dev, non_blocking=True).unsqueeze(0)
+                            with torch.amp.autocast("cuda"):
+                                out = mi.model_run(inp)[0]
+                            dyn_state["gpu_chunks"] += 1
+                            dyn_state["consec_cpu_chunks"] = 0
+                            dyn_state["cpu_elapsed_sec"] = 0.0
+                            return out.detach().cpu()
+                        except RuntimeError as e:
+                            if "out of memory" in str(e).lower() or "cuda" in str(e).lower():
+                                # Instant OOM recovery: yield 100% VRAM!
+                                move_model("cpu")
+                                if args.force_hq:
+                                    raise _HQYieldInterrupt(f"Idle HQ upgrade yielded on CUDA OOM: {e}")
+                            else:
+                                raise
 
-            mi._run_roformer_model = dynamic_run_roformer_model
-            state["device_used"] = f"Dynamic ({gpu_name} / CPU)"
+                    # CPU execution path: never trap RoFormer grinding for 20-60 min on CPU!
+                    total_chunks = active_tqdm["total"]
+                    done_chunks = active_tqdm["n"]
+                    remaining_chunks = (total_chunks - done_chunks) if total_chunks > 0 else 999
+                    if (not args.force_hq) and remaining_chunks > 2:
+                        if dyn_state["gpu_chunks"] == 0 or (
+                            dyn_state["consec_cpu_chunks"] >= 1
+                            and (dyn_state["cpu_elapsed_sec"] >= 20.0 or dyn_state["consec_cpu_chunks"] >= 2)
+                        ):
+                            raise _RoformerCpuFallbackInterrupt(
+                                f"Sustained low VRAM on RoFormer CPU path "
+                                f"(gpu_chunks={dyn_state['gpu_chunks']}, consec_cpu={dyn_state['consec_cpu_chunks']}, "
+                                f"cpu_sec={dyn_state['cpu_elapsed_sec']:.1f}s, remaining={remaining_chunks})"
+                            )
 
-        update(progress=42, stage_text="去人聲中... 0%")
-        output_files = separator.separate(str(wav_path))
+                    t_cpu0 = time.monotonic()
+                    move_model("cpu")
+                    inp = part.to(cpu_dev).unsqueeze(0)
+                    out = mi.model_run(inp)[0]
+                    dyn_state["cpu_chunks"] += 1
+                    dyn_state["consec_cpu_chunks"] += 1
+                    dyn_state["cpu_elapsed_sec"] += time.monotonic() - t_cpu0
+                    return out.detach()
+
+                mi._run_roformer_model = dynamic_run_roformer_model
+                state["device_used"] = f"Dynamic ({gpu_name} / CPU)"
+
+            try:
+                update(progress=42, stage_text="去人聲中... 0%")
+                output_files = separator.separate(str(wav_path))
+                break
+            except _RoformerCpuFallbackInterrupt as fb_exc:
+                if _sep_attempt > 0 or use_cpu_fast_model:
+                    raise
+                print(f"[Worker] {fb_exc} -> switching to {CPU_FAST_MODEL}", file=sys.stderr, flush=True)
+                try:
+                    if mi is not None and hasattr(mi, "model_run"):
+                        mi.model_run.to("cpu")
+                except Exception:
+                    pass
+                mi = None
+                separator = None
+                gc.collect()
+                if cuda_ok:
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                for _partial in out_dir.iterdir():
+                    try:
+                        if _partial.is_file():
+                            _partial.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                use_cpu_fast_model = True
+                model_filename = CPU_FAST_MODEL
+                update(
+                    progress=34,
+                    device_used="CPU Fast AI (MDX-Net HQ3 · 0 MB VRAM)",
+                    stage_text="VRAM 緊張，切換極速 CPU 模式...",
+                )
 
         update(status="finalizing", progress=93, stage_text="最後整理中...")
 
