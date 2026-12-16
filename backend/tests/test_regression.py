@@ -2914,7 +2914,41 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     b2_unparen_out, b2_unparen_pairs = lw._expand_and_align_duet_counterpoint(b2_unparen_in, 20.0, 0.0, _mock_b2_unparen)
     assert b2_unparen_pairs == 0 and all(not x.get("duet_track") for x in b2_unparen_out), f"Un-parenthesized line falsely pulled by B2: {b2_unparen_out}"
     assert "2B) Targeted Duet-Tag Upgrade Pass" in lw_src and "best_duet_rank" in lw_src
-    print("[PASS] Zero-uncovered-singing, speaker-tag Output Contract, 1D Duet Projection, Bayes-Factor & Same-Octave Duet Gates")
+
+    # 7) Neural Speaker Embedding (CAM++) Core-Trimmed Spherical 2-Means + Gender-Swapped Live-Cover Guard
+    rng_sv = np.random.default_rng(42)
+    u_a = np.zeros(192, dtype=np.float32); u_a[0] = 1.0
+    u_b = np.zeros(192, dtype=np.float32); u_b[1] = 1.0
+    u_mid = (u_a + u_b) / np.linalg.norm(u_a + u_b)
+    # 12 Singer-A + 12 Singer-B + 6 Unison midpoint lines -> core-trimmed centroids MUST recover core_cos < 0.35!
+    e_a = u_a + 0.05 * rng_sv.standard_normal((12, 192)).astype(np.float32)
+    e_b = u_b + 0.05 * rng_sv.standard_normal((12, 192)).astype(np.float32)
+    e_m = u_mid + 0.04 * rng_sv.standard_normal((6, 192)).astype(np.float32)
+    e_duet = np.vstack([e_a, e_b, e_m])
+    e_duet /= (np.linalg.norm(e_duet, axis=1, keepdims=True) + 1e-12)
+    cl_d = lw._cluster_speaker_embeddings_core_trimmed(e_duet)
+    assert cl_d is not None and cl_d[5] < 0.35 and cl_d[6] > 0.50, f"Core-trimmed 2-means failed on 2-singer+unison: {cl_d[5:] if cl_d else None}"
+    # Single-speaker cluster (all around u_a) MUST stay high core_cos (> 0.72) -> rejected by two-singer gate!
+    e_solo = u_a + 0.06 * rng_sv.standard_normal((24, 192)).astype(np.float32)
+    e_solo /= (np.linalg.norm(e_solo, axis=1, keepdims=True) + 1e-12)
+    cl_s = lw._cluster_speaker_embeddings_core_trimmed(e_solo)
+    assert cl_s is None or cl_s[5] > 0.72, f"Single-speaker cluster had low core_cos: {cl_s[5]}"
+
+    # Gender-swapped live cover guard: explicit '男：' sung at 340Hz + '女：' sung at 155Hz MUST auto-swap!
+    t_sw = np.arange(sr * 24, dtype=np.float32) / sr
+    y_sw = np.zeros_like(t_sw)
+    sw_lines = []
+    for k_sw in range(6):
+        s_sw, e_sw = 1.0 + k_sw * 3.5, 3.8 + k_sw * 3.5
+        is_m_tag = (k_sw % 2 == 0)
+        freq_sw = 340.0 if is_m_tag else 155.0  # Inverted cover!
+        y_sw[int(s_sw * sr) : int(e_sw * sr)] = 0.25 * np.sin(2.0 * np.pi * freq_sw * t_sw[int(s_sw * sr) : int(e_sw * sr)])
+        pfx_sw = "男：" if is_m_tag else "女："
+        sw_lines.append({"start": s_sw, "end": e_sw, "text": f"{pfx_sw}測試翻唱第{k_sw}句", "words": lw._even_words_for_line(f"測試翻唱第{k_sw}句", s_sw, e_sw)})
+    sw_norm = lw._normalize_duet_speakers_and_clean_text(sw_lines, audio_16k=y_sw)
+    assert [x.get("speaker") for x in sw_norm] == ["female", "male"] * 3, f"Gender-swapped live cover not inverted: {sw_norm}"
+    assert "_infer_untagged_duet_speakers_with_campplus" in lw_src
+    print("[PASS] Zero-uncovered-singing, speaker-tag Output Contract, 1D Duet Projection, Bayes-Factor & CAM++ Neural Speaker Diarization")
 
 
 def main() -> int:
