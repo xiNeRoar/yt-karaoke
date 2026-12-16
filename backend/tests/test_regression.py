@@ -2948,7 +2948,39 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     sw_norm = lw._normalize_duet_speakers_and_clean_text(sw_lines, audio_16k=y_sw)
     assert [x.get("speaker") for x in sw_norm] == ["female", "male"] * 3, f"Gender-swapped live cover not inverted: {sw_norm}"
     assert "_infer_untagged_duet_speakers_with_campplus" in lw_src
-    print("[PASS] Zero-uncovered-singing, speaker-tag Output Contract, 1D Duet Projection, Bayes-Factor & CAM++ Neural Speaker Diarization")
+
+    # 8) First-principles Contiguous Edge Credit-Block Closure (eliminates ANY unseen head/tail credit role like
+    #    '編程 : Pandora', '特別顧問 : XXX', 'Dolby Atmos : YYY' while strictly protecting duet speaker lines!)
+    raw_credit_lrc = (
+        "[00:00.00]作词 : 钟说\n"
+        "[00:01.00]特別顧問 : 未見過嘅職位\n"
+        "[00:12.00]陳蕾：好 多麼好的人\n"
+        "[00:16.00]張天賦：何以見得分開會震\n"
+        "[00:20.00]陳蕾：不需要再吵再爭\n"
+        "[00:24.00]張天賦：風景多麼怡人\n"
+        "[00:28.00]合：抬頭應該即刻去慶賀\n"
+        "[03:19.60]编程 : Pandora\n"
+        "[03:20.20]神秘未見職位 : Foo Bar\n"
+        "[03:20.80]Dolby Atmos : Randy\n"
+        "[03:21.40]混音师 : Brian\n"
+    )
+    parsed_cr = lw.parse_lrc(raw_credit_lrc)
+    assert [x["text"] for x in parsed_cr] == [
+        "陳蕾：好 多麼好的人",
+        "張天賦：何以見得分開會震",
+        "陳蕾：不需要再吵再爭",
+        "張天賦：風景多麼怡人",
+        "合：抬頭應該即刻去慶賀",
+    ], f"Edge credit-block closure failed on parse_lrc: {parsed_cr}"
+    cleaned_cr = lw.clean_lyric_lines([ln.split("]", 1)[1] for ln in raw_credit_lrc.splitlines()])
+    assert [x.replace("： ", "：") for x in cleaned_cr] == [
+        "陳蕾：好 多麼好的人",
+        "張天賦：何以見得分開會震",
+        "陳蕾：不需要再吵再爭",
+        "張天賦：風景多麼怡人",
+        "合：抬頭應該即刻去慶賀",
+    ], f"Edge credit-block closure failed on clean_lyric_lines: {cleaned_cr}"
+    print("[PASS] Zero-uncovered-singing, speaker-tag Output Contract, 1D Duet Projection, CAM++ Diarization & Edge Credit-Block Closure")
 
 
 def main() -> int:

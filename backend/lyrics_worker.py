@@ -56,19 +56,21 @@ HALLUCINATION_RE = re.compile(
 )
 GARBAGE_CHARS_RE = re.compile(r"[\ufffd\u0400-\u04FF]")  # Replacement char or Cyrillic hallucinations
 _ZH_CREDIT_ROLE_PAT = (
-    r"(?:作[詞词](?:\s*/\s*作曲)?|作曲|[編编]曲|[監监][製制]|[製制]作人|混音|[縮缩]混|[錄录]音|和[音聲声]|母[帶带]|"
-    r"出品|[發发]行|原唱|翻唱|演唱|主唱|[詞词]曲|吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|弦[樂乐]|企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|"
+    r"(?:作[詞词](?:\s*/\s*作曲)?|作曲|[編编]曲|[編编]程|[監监][製制]|[製制]作人|混音|[縮缩]混|[錄录]音|和[音聲声]|母[帶带]|"
+    r"出品|[發发]行|原唱|翻唱|演唱|主唱|[詞词]曲|吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|合成器|弦[樂乐]|打[擊击][樂乐]|"
+    r"[大小中]?提琴|[薩萨]克斯|小[號号]|[長长][號号笛]|口琴|古[箏筝]|二胡|琵琶|音[效頻频]|"
+    r"企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|[視视][覺觉]|封面|美[編编]|文案|宣[傳传]|推[廣广]|[鳴鸣][謝谢]|[監监]棚|"
     r"[詞词]|曲|[編编]|[監监]|OP|SP|ISRC"
-    r"|[\u4e00-\u9fff]{0,4}(?:吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|[鋼钢]琴|提琴|弦[樂乐]|管[樂乐]|和[音聲声]|合音|人[聲声]|"
-    r"[錄录]音|混音|[縮缩]混|母[帶带]|[製制]作|配唱|[編编]曲|[監监][製制]|企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|版[權权]|"
-    r"[發发]行|出品)(?:[室棚師师組组團团手長长人理監监員员]|工程[師师]|指導|指导|[總总][監监]|[編编][寫写]|助理|[團团][隊队]|[設设][計计]|[處处]理)?)"
+    r"|[\u4e00-\u9fff]{0,4}(?:吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|[鋼钢]琴|提琴|弦[樂乐]|管[樂乐]|打[擊击][樂乐]|合成器|和[音聲声]|合音|人[聲声]|"
+    r"[錄录]音|混音|[縮缩]混|母[帶带]|[製制]作|配唱|[編编]曲|[編编]程|[監监][製制]|音[樂乐]|藝[術术]|[視视][覺觉]|企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|版[權权]|"
+    r"[發发]行|出品|宣[傳传]|[鳴鸣][謝谢])(?:[室棚師师組组團团手長长人理監监員员]|工程[師师]|指導|指导|[總总][監监]|[編编][寫写]|助理|[團团][隊队]|[設设][計计]|[處处]理)?)"
 )
 _EN_CREDIT_ROLE_PAT = (
-    r"(?:(?:(?:Acoustic|Electric|Lead|Rhythm|Bass|Additional|Live|Backing|Background|Vocal|Strings?|Brass|Horn|Woodwind|Co-|Executive|Assistant|Chief|Sound|Audio|Mixing|Mastering|Recording|Music|Creative|Art|MV|Video)\s+)*"
+    r"(?:(?:(?:Acoustic|Electric|Lead|Rhythm|Bass|Additional|Live|Backing|Background|Vocal|Strings?|Brass|Horn|Woodwind|Co-|Executive|Assistant|Chief|Sound|Audio|Mixing|Mastering|Recording|Music|Creative|Art|Visual|MV|Video|Spatial|Dolby)\s+)*"
     r"(?:Lyricist|Lyrics|Words|Composer|Composed|Music|Written|Arranger|Arranged|Arrangement|Producer|Produced|Production|"
-    r"Director|Directed|Mixed|Mixing|Mastered|Mastering|Recorded|Recording|Engineered|Engineer|Engineering|Programmed|Programming|"
+    r"Director|Directed|Mixed|Mixing|Mastered|Mastering|Recorded|Recording|Engineered|Engineer|Engineering|Programmed|Programming|Programme|Program|"
     r"Synthesizers?|Synths?|Guitars?|Bass|Drums?|Percussion|Piano|Keyboards?|Keys|Strings?|Violin|Viola|Cello|Flute|Saxophone|Trumpet|Trombone|Horns?|Harp|Band|Orchestra|"
-    r"Vocalist|Backing\s+Vocals?|Background\s+Vocals?|Harmony|Vocals?|Chorus|Studio|Label|Publisher|Published|Copyright)"
+    r"Vocalist|Backing\s+Vocals?|Background\s+Vocals?|Harmony|Vocals?|Chorus|Studio|Label|Publisher|Published|Copyright|Artwork|Design|Promotion|A&R)"
     r"(?:\s*(?:&|and|/|,)\s*(?:[A-Za-z][A-Za-z\s-]{1,24}))*"
     r"(?:\s+by)?)"
 )
@@ -617,6 +619,109 @@ _OPENING_TITLE_ARTIST_RE = re.compile(r"^.{1,36}\s[-—–]\s.{1,64}$")
 _OPENING_DUET_CREDIT_RE = re.compile(
     r"^[\u4e00-\u9fffA-Za-z0-9\s.'-]{1,18}\s*[&＆×]\s*[\u4e00-\u9fffA-Za-z0-9\s.'-]{1,18}$"
 )
+# Structural key-value metadata grammar for contiguous head/tail credit-block closure (eliminates ANY unseen or
+# future production role name like '編程 : Pandora', '特別顧問 : ...', '唢呐 : ...', 'Spatial Atmos : ...' without
+# keyword whack-a-mole, while strictly protecting single-char & recurring duet speaker prefixes!).
+_KV_EDGE_CREDIT_RE = re.compile(
+    r"^\s*("
+    r"[\u4e00-\u9fff]{2,12}(?:\s*[/／&＆]\s*[\u4e00-\u9fff]{1,10})?"
+    r"|[A-Za-z][A-Za-z0-9&/.\- ]{1,24}"
+    r"|(?:[\u4e00-\u9fff]{2,10}\s*[A-Za-z][A-Za-z0-9&/.\- ]{1,18}|[A-Za-z][A-Za-z0-9&/.\- ]{1,18}\s*[\u4e00-\u9fff]{2,10})"
+    r")(?:\s*[\(\[（【][^()\[\]（）【】]{1,24}[\)\]）】])?\s*[:：]\s*\S.+$"
+)
+
+
+def _drop_edge_credit_blocks(items: list, text_fn) -> list:
+    """First-principles Contiguous Edge Credit-Block Closure:
+    Runs BEFORE individual CREDIT_LINE_RE deletion across ALL lyric ingress parsers (clean_lyric_lines, parse_lrc,
+    parse_yrc). Drops any contiguous head or tail block composed of confirmed credits + key-value metadata lines
+    (excluding all duet speaker keys used in the song body and all 1-char speaker initials), eliminating unseen
+    role names in one structural pass with zero false drops on real lyrics or duet tags!
+    """
+    n_it = len(items or [])
+    if n_it < 6:
+        return items
+    texts = [str(text_fn(it) or "").strip() for it in items]
+
+    # Collect all duet speaker keys that recur in the song body (so named duet singers like '陳蕾：' / 'Jace:' are
+    # NEVER mistaken for credit keys even if a credit line happens to sit right next to them!).
+    spk_counts: dict[str, int] = {}
+    for t in texts:
+        if not t or CREDIT_LINE_RE.match(t):
+            continue
+        m_sp = DUET_LEAD_SPEAKER_RE.match(t)
+        if m_sp:
+            kn = _norm_speaker_key(m_sp.group(1))
+            if kn:
+                spk_counts[kn] = spk_counts.get(kn, 0) + 1
+    protected_spk_keys = (
+        {k for k, c in spk_counts.items() if c >= 2}
+        | _DUET_MALE_KEYS
+        | _DUET_FEMALE_KEYS
+        | _DUET_ALL_KEYS
+    )
+
+    def _classify(t: str) -> tuple[bool, bool, bool]:
+        # Returns (is_confirmed_credit, is_generic_kv, is_ignorable_edge)
+        if not t or _is_instrumental_placeholder(t):
+            return (False, False, True)
+        if CREDIT_LINE_RE.match(t):
+            return (True, False, False)
+        m_kv = _KV_EDGE_CREDIT_RE.match(t)
+        if m_kv:
+            k_raw = m_kv.group(1).strip()
+            kn = _norm_speaker_key(k_raw)
+            if (
+                len(kn) >= 2
+                and kn not in protected_spk_keys
+                and "'" not in k_raw
+                and len(k_raw.split()) <= 4
+            ):
+                return (False, True, False)
+        return (False, False, False)
+
+    # 1) Head contiguous credit-block closure
+    h_idx = 0
+    h_conf = 0
+    h_kv = 0
+    while h_idx < n_it:
+        t = texts[h_idx]
+        c_ok, kv_ok, ign = _classify(t)
+        is_open_hdr = (h_idx == 0) and bool(_OPENING_TITLE_ARTIST_RE.match(t) or _OPENING_DUET_CREDIT_RE.match(t))
+        if c_ok:
+            h_conf += 1
+            h_idx += 1
+        elif kv_ok:
+            h_kv += 1
+            h_idx += 1
+        elif ign or is_open_hdr:
+            h_idx += 1
+        else:
+            break
+    cut_head = h_idx if (h_conf >= 1 or h_kv >= 3) else 0
+
+    # 2) Tail contiguous credit-block closure
+    t_idx = n_it
+    t_conf = 0
+    t_kv = 0
+    while t_idx > cut_head:
+        t = texts[t_idx - 1]
+        c_ok, kv_ok, ign = _classify(t)
+        if c_ok:
+            t_conf += 1
+            t_idx -= 1
+        elif kv_ok:
+            t_kv += 1
+            t_idx -= 1
+        elif ign:
+            t_idx -= 1
+        else:
+            break
+    cut_tail = t_idx if (t_conf >= 1 or t_kv >= 3) else n_it
+
+    if cut_head == 0 and cut_tail == n_it:
+        return items
+    return items[cut_head:cut_tail]
 
 
 def _are_parallel_duet_lines(line_a: str, line_b: str) -> bool:
@@ -646,13 +751,18 @@ def _are_parallel_duet_lines(line_a: str, line_b: str) -> bool:
 def clean_lyric_lines(raw_lines: list[str]) -> list[str]:
     # Whole-song non-Chinese check so Japanese Kanji-only lines in Japanese songs are NEVER converted by OpenCC!
     is_non_zh = _is_non_chinese_cjk("\n".join(raw_lines or []))
-    staged: list[str] = []
+    pre_norm: list[str] = []
     for raw in raw_lines:
         s0 = _clean_inline_lyric_markup(raw, strip_unmatched=False)
         s = re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", "", s0).replace("\u3000", " ")).strip()
         s = _strip_unmatched_brackets_on_line(s)
-        if not s:
-            continue
+        if s:
+            pre_norm.append(s)
+    # Structural edge credit-block closure BEFORE per-line filtering (catches ANY unseen credit role!)
+    pre_norm = _drop_edge_credit_blocks(pre_norm, lambda x: x)
+
+    staged: list[str] = []
+    for s in pre_norm:
         if CREDIT_LINE_RE.match(s) or SECTION_HEADER_RE.match(s) or _is_instrumental_placeholder(s):
             continue
         if not staged and (_OPENING_TITLE_ARTIST_RE.match(s) or _OPENING_DUET_CREDIT_RE.match(s)):
@@ -718,13 +828,22 @@ def parse_lrc(lrc_text: str) -> list[dict]:
         text = _clean_inline_lyric_markup(text, strip_unmatched=False)
         text = bracket_tag_re.sub("", text).strip()
         text = _strip_unmatched_brackets_on_line(text)
-        if not text or CREDIT_LINE_RE.match(text) or SECTION_HEADER_RE.match(text) or _is_instrumental_placeholder(text):
+        if not text:
             continue
         for mins_s, secs_s in timestamps:
             t_sec = round(int(mins_s) * 60 + float(secs_s.replace(":", ".")), 2)
             raw_entries.append({"start": t_sec, "end": 0.0, "text": text, "words": []})
 
     raw_entries.sort(key=lambda x: x["start"])
+    # Structural edge credit-block closure BEFORE dropping individual credit lines (eliminates unseen tail/head roles!)
+    raw_entries = _drop_edge_credit_blocks(raw_entries, lambda x: x["text"])
+    raw_entries = [
+        x for x in raw_entries
+        if x["text"]
+        and not CREDIT_LINE_RE.match(x["text"])
+        and not SECTION_HEADER_RE.match(x["text"])
+        and not _is_instrumental_placeholder(x["text"])
+    ]
     # Drop opening [00:00.00] "Title - Artist" header line common in NetEase LRC files
     if raw_entries and raw_entries[0]["start"] <= 0.5 and re.search(r"\s[-—–]\s", raw_entries[0]["text"]):
         if len(raw_entries) >= 2 and (raw_entries[1]["start"] - raw_entries[0]["start"]) >= 2.0:
@@ -1076,6 +1195,13 @@ def parse_yrc(yrc_text: str) -> list[dict]:
         if toks:
             parsed_rows.append((line_s, max(line_s + 0.2, line_s + line_d), toks))
 
+    if not parsed_rows:
+        return []
+
+    parsed_rows = _drop_edge_credit_blocks(
+        parsed_rows,
+        lambda row: _clean_inline_lyric_markup(re.sub(r"\s+", " ", "".join(t[2] for t in row[2])).strip(), strip_unmatched=True),
+    )
     if not parsed_rows:
         return []
 
