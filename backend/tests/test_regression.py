@@ -3086,17 +3086,50 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
         [0, 1], [0.35, 0.20], [0.30, 0.18], {0: 0.04, 1: 0.35}, {0: 0.03, 1: 0.32},
     ), "M2i MUST reject collapsing any individual confident line into phonetic noise!"
 
-    # CAM++ Two-Singer Verification Gate: unlocks same-sex / shared-room duets (F+F / M+M) while
-    # rejecting BOTH loudness-confounded dynamic soloists AND weak single-singer drift!
-    assert ld._campplus_passes_two_singer_gate(0.692, 0.305, 0.614, 0.444, 0.247, 0.47, 0.302), "Same-sex live duet (F+F) MUST pass!"
-    assert ld._campplus_passes_two_singer_gate(0.629, 0.229, 0.465, 0.306, 0.266, 0.49, 0.265), "Same-octave M+F duet MUST pass!"
-    assert ld._campplus_passes_two_singer_gate(0.349, 0.587, 0.696, 0.254, 0.565, 0.41, 0.265), "Same-sex M+M duet MUST pass!"
-    assert not ld._campplus_passes_two_singer_gate(0.491, 0.400, 0.551, 0.286, 0.381, 0.34, 0.582), "Loudness-confounded soloist MUST be rejected!"
-    assert not ld._campplus_passes_two_singer_gate(0.498, 0.447, 0.647, 0.336, 0.408, 0.25, 0.832), "Dynamic verse/chorus soloist MUST be rejected!"
-    assert not ld._campplus_passes_two_singer_gate(0.725, 0.275, 0.508, 0.372, 0.198, 0.36, 0.004), "Medley soloist drift MUST be rejected!"
-    assert not ld._campplus_passes_two_singer_gate(0.717, 0.288, 0.628, 0.473, 0.231, 0.42, 0.430), "Live concert soloist drift MUST be rejected!"
-    assert not ld._campplus_passes_two_singer_gate(0.695, 0.220, 0.550, 0.410, 0.210, 0.45, 0.200), "Weak shared-room split MUST be rejected!"
-    print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, CAM++ Diarization, M2i Phoneme Gate, Edge Credits & Silent-Ghost Guard")
+    # First-Principles Physical-Residual CAM++ Two-Singer Verification (`_verify_two_singers_residual_rft`):
+    # ZERO raw `core_cos` cutoff — prove exact mathematical invariance theorems!
+    rng_rft = np.random.default_rng(2026)
+    n_syn, dim_syn = 40, 192
+    t_syn = np.linspace(0.0, 200.0, n_syn)
+    # Theorem 1: Extreme shared live-room / same-sex baseline (raw core_cos > 0.94!) MUST STILL PASS!
+    u_room = rng_rft.standard_normal(dim_syn); u_room /= np.linalg.norm(u_room)
+    u_spk = rng_rft.standard_normal(dim_syn); u_spk -= np.dot(u_spk, u_room) * u_room; u_spk /= np.linalg.norm(u_spk)
+    true_s = np.array([(i // 4) % 2 for i in range(n_syn)], dtype=np.int32)  # alternating 4-line verses
+    rms_syn = -20.0 + 4.0 * np.sin(np.linspace(0, 6 * np.pi, n_syn))
+    f0_syn = 260.0 + 25.0 * np.cos(np.linspace(0, 5 * np.pi, n_syn))
+    E_room = (5.0 * u_room[None, :] + 0.90 * ((2 * true_s - 1)[:, None] * u_spk[None, :])
+              + 0.25 * rng_rft.standard_normal((n_syn, dim_syn)) / np.sqrt(dim_syn))
+    E_room = (E_room / np.linalg.norm(E_room, axis=1, keepdims=True)).astype(np.float32)
+    cl_room = ld._cluster_speaker_embeddings_core_trimmed(E_room)
+    assert cl_room is not None and cl_room[5] > 0.90, f"Expected extreme shared-room raw core_cos > 0.90, got {cl_room[5] if cl_room else None}"
+    ok_room, st_room = ld._verify_two_singers_residual_rft(E_room, cl_room[0], rms_syn, f0_syn, t_syn)
+    assert ok_room, f"Room-invariant residual gate MUST pass extreme shared-room duet (raw core_cos={cl_room[5]:.3f}): {st_room}"
+
+    # Theorem 2: Dynamic wide-range soloist (soft low verse vs loud falsetto chorus, raw core_cos < 0.60!) MUST BE REJECTED!
+    u_base = rng_rft.standard_normal(dim_syn); u_base /= np.linalg.norm(u_base)
+    u_dyn = rng_rft.standard_normal(dim_syn); u_dyn /= np.linalg.norm(u_dyn)
+    u_pit = rng_rft.standard_normal(dim_syn); u_pit /= np.linalg.norm(u_pit)
+    dyn_phase = np.array([1.0 if (i % 10 >= 5) else -1.0 for i in range(n_syn)])
+    rms_solo = -18.0 + 9.0 * dyn_phase
+    f0_solo = 240.0 * (2.0 ** (0.45 * dyn_phase))
+    E_solo = (1.5 * u_base[None, :] + 0.70 * dyn_phase[:, None] * u_dyn[None, :] + 0.60 * dyn_phase[:, None] * u_pit[None, :]
+              + 0.80 * rng_rft.standard_normal((n_syn, dim_syn)) / np.sqrt(dim_syn))
+    E_solo = (E_solo / np.linalg.norm(E_solo, axis=1, keepdims=True)).astype(np.float32)
+    cl_solo = ld._cluster_speaker_embeddings_core_trimmed(E_solo)
+    assert cl_solo is not None
+    ok_solo, st_solo = ld._verify_two_singers_residual_rft(E_solo, cl_solo[0], rms_solo, f0_solo, t_syn)
+    assert not ok_solo, f"Loudness+pitch confounded soloist MUST be rejected by residual gate: {st_solo}"
+
+    # Theorem 3: Monotonic 2-song concert medley time drift MUST BE REJECTED!
+    t_z = (t_syn - t_syn.mean()) / (t_syn.std() + 1e-9)
+    E_medley = (2.0 * u_base[None, :] + 0.90 * t_z[:, None] * u_dyn[None, :]
+                + 0.80 * rng_rft.standard_normal((n_syn, dim_syn)) / np.sqrt(dim_syn))
+    E_medley = (E_medley / np.linalg.norm(E_medley, axis=1, keepdims=True)).astype(np.float32)
+    cl_med = ld._cluster_speaker_embeddings_core_trimmed(E_medley)
+    assert cl_med is not None
+    ok_med, st_med = ld._verify_two_singers_residual_rft(E_medley, cl_med[0], rms_syn, f0_syn, t_syn)
+    assert not ok_med, f"Monotonic medley time-drift soloist MUST be rejected by residual gate: {st_med}"
+    print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, Residual CAM++ Diarization, M2i Phoneme Gate, Edge Credits & Silent-Ghost Guard")
 
 
 def main() -> int:

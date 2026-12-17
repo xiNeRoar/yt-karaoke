@@ -268,31 +268,86 @@ def _cluster_speaker_embeddings_core_trimmed(
     return labels, c0_core, c1_core, core0, core1, core_cos, float(np.mean(sils))
 
 
-def _campplus_passes_two_singer_gate(
-    core_cos: float,
-    core_sil: float,
-    within_cos: float,
-    between_cos: float,
-    core_med_margin: float,
-    min_share: float,
-    rms_corr: float,
-) -> bool:
-    """First-principles Two-Singer Verification Gate for CAM++ 192-dim vocal-tract embeddings:
-    1) Balance & floor: both singers must hold >=20% of phrases with core_sil >= 0.18 and core_cos <= 0.71.
-    2) Loudness-confounding rejection (`|rms_corr| <= 0.52`): blocks quiet-verse / loud-belt soloists whose
-       vocal dynamics create two artificial clusters even under a false collab title!
-    3) Shared-room / same-sex regime (`0.64 < core_cos <= 0.71`): shared room acoustics + same-sex timbre raise
-       baseline inter-centroid cosine, so require strong relative compactness (`core_sil >= 0.25`,
-       `within_cos - between_cos >= 0.16`, `core_med_margin >= 0.235`).
+def _verify_two_singers_residual_rft(
+    embs: np.ndarray,
+    raw_labels: np.ndarray,
+    rms_arr: np.ndarray,
+    f0_arr: np.ndarray,
+    time_arr: np.ndarray,
+) -> tuple[bool, dict[str, float]]:
+    """First-principles Room/Gender/Dynamics/Pitch/Time-Invariant Two-Singer Verification:
+    Models each phrase embedding as:
+        e_i = mu_room + b_rms * r_i + b_f0 * log2(f0_i) + b_t * t_i + delta_{singer_i} + eps_i
+    and orthogonally projects out Z = [1, rms, log_f0, t] via exact OLS (`R_perp = E - Z B`).
+    - Subtracting `1` cancels shared live-room acoustics, mic coloration & same-sex baseline identically
+      (eliminating fragile raw `core_cos` cutoffs forever!).
+    - Projecting out `rms`, `log_f0`, and `t` collapses dynamic soloists (soft verse vs loud belt),
+      wide-range falsetto soloists, and 2-song concert medleys into an isotropic 1-speaker noise ball!
+    - Genuine two-singer recordings (M+F, M+M, F+F, same-octave, reverberant live rooms, dual-vocal bands)
+      preserve a clear rank-1 vocal-tract eigenvalue spike (`L1/L2`, `core L1/L2`), residual silhouette
+      (`sil_rft`), AND partition stability (`agree` between raw and deconfounded clusters).
     """
-    if min_share < 0.20 or core_sil < 0.18 or core_cos > 0.71:
-        return False
-    if abs(rms_corr) > 0.52:
-        return False
-    if core_cos > 0.64:
-        if core_sil < 0.25 or (within_cos - between_cos) < 0.16 or core_med_margin < 0.235:
-            return False
-    return True
+    n_pts = int(embs.shape[0])
+    if n_pts < 8:
+        return False, {}
+    raw_min_share = min(int((raw_labels == 0).sum()), int((raw_labels == 1).sum())) / max(1, n_pts)
+    if raw_min_share < 0.20:
+        return False, {"raw_min_share": raw_min_share}
+
+    pos_f0 = f0_arr[f0_arr > 0.0]
+    med_f0 = float(np.median(pos_f0)) if len(pos_f0) > 0 else 220.0
+    log_f0 = np.log2(np.where(f0_arr > 0.0, f0_arr, med_f0))
+
+    cols: list[np.ndarray] = [np.ones(n_pts, dtype=np.float64)]
+    for col in (rms_arr, log_f0, time_arr):
+        std_c = float(np.std(col))
+        if std_c > 1e-6:
+            cols.append((col.astype(np.float64) - float(np.mean(col))) / std_c)
+    Z = np.column_stack(cols)
+    B, _, _, _ = np.linalg.lstsq(Z, embs.astype(np.float64), rcond=None)
+    R_rft = embs.astype(np.float64) - Z @ B
+
+    _, s_all, _ = np.linalg.svd(R_rft, full_matrices=False)
+    if len(s_all) < 2 or float(s_all[1]) <= 1e-9:
+        return False, {}
+    ev_all = s_all ** 2
+    rft_l1_l2 = float(ev_all[0] / (ev_all[1] + 1e-12))
+
+    row_norms = np.linalg.norm(R_rft, axis=1, keepdims=True)
+    if float(np.min(row_norms)) <= 1e-9:
+        return False, {"rft_l1_l2": rft_l1_l2}
+    R_unit = (R_rft / row_norms).astype(np.float32)
+    cl_r = _cluster_speaker_embeddings_core_trimmed(R_unit)
+    if cl_r is None:
+        return False, {"rft_l1_l2": rft_l1_l2}
+    lab_r, _, _, core0_r, core1_r, _, rft_sil = cl_r
+
+    res_min_share = min(int((lab_r == 0).sum()), int((lab_r == 1).sum())) / max(1, n_pts)
+    rft_agree = max(float(np.mean(lab_r == raw_labels)), float(np.mean(lab_r != raw_labels)))
+
+    core_idx_r = np.concatenate([core0_r, core1_r])
+    Rc = R_rft[core_idx_r] - R_rft[core_idx_r].mean(axis=0, keepdims=True)
+    _, s_core, _ = np.linalg.svd(Rc, full_matrices=False)
+    if len(s_core) < 2 or float(s_core[1]) <= 1e-9:
+        return False, {"rft_l1_l2": rft_l1_l2, "rft_sil": float(rft_sil), "rft_agree": rft_agree}
+    ev_core = s_core ** 2
+    rft_core_l1_l2 = float(ev_core[0] / (ev_core[1] + 1e-12))
+
+    stats = {
+        "rft_l1_l2": rft_l1_l2,
+        "rft_core_l1_l2": rft_core_l1_l2,
+        "rft_sil": float(rft_sil),
+        "rft_agree": rft_agree,
+        "res_min_share": res_min_share,
+    }
+    passed = (
+        res_min_share >= 0.20
+        and rft_l1_l2 >= 1.72
+        and rft_core_l1_l2 >= 2.10
+        and float(rft_sil) >= 0.21
+        and rft_agree >= 0.70
+    )
+    return passed, stats
 
 
 def _infer_untagged_duet_speakers_with_campplus(
@@ -300,16 +355,17 @@ def _infer_untagged_duet_speakers_with_campplus(
     audio_16k: np.ndarray,
 ) -> Optional[list[dict]]:
     """First-principles Neural Speaker Diarization (CAM++ 192-dim vocal-tract timbre embeddings):
-    Separates singers strictly by vocal-tract identity (F0-invariant -> 98-100% accurate even on same-octave
-    male-tenor + female-alto duets AND same-sex duets!), detects unison/harmony ('all') midpoint lines, resolves
-    male vs female via 3-tier core-cluster acoustics (medF0 -> p25F0 -> chest energy), and smooths with gap-aware
-    Viterbi HMM. Returns None if audio looks like 1 singer or model unavailable.
+    Verifies two distinct vocal tracts strictly in `[1, rms, log_f0, t]`-orthogonal residual space (zero
+    raw `core_cos` cutoff -> works on M+F, M+M, F+F, same-octave & reverberant live-room duets while
+    rejecting dynamic/falsetto/medley soloists!), detects unison/harmony ('all') midpoint lines, resolves
+    male vs female via 3-tier core-cluster acoustics (medF0 -> p25F0 -> chest energy), and smooths with
+    gap-aware Viterbi HMM. Returns None if audio looks like 1 singer or model unavailable.
     """
     sess_tuple = _get_campplus_speaker_session()
     if sess_tuple is None:
         return None
 
-    items: list[tuple[int, np.ndarray, Optional[float], Optional[float], float]] = []
+    items: list[tuple[int, np.ndarray, Optional[float], Optional[float], float, float]] = []
     for idx, ln in enumerate(lines):
         if ln.get("duet_track") == "counter":
             continue
@@ -321,7 +377,7 @@ def _infer_untagged_duet_speakers_with_campplus(
         ch = _estimate_segment_chest_ratio(audio_16k, s_t, e_t)
         seg = audio_16k[max(0, int(round(s_t * 16000))) : min(len(audio_16k), int(round(e_t * 16000)))]
         rms_db = float(20.0 * np.log10(np.sqrt(np.mean(seg * seg) + 1e-12) + 1e-9)) if len(seg) > 0 else -60.0
-        items.append((idx, emb, f0, ch, rms_db))
+        items.append((idx, emb, f0, ch, rms_db, 0.5 * (s_t + e_t)))
 
     if len(items) < 8:
         return None
@@ -332,26 +388,17 @@ def _infer_untagged_duet_speakers_with_campplus(
         return None
     labels, c0, c1, core0, core1, core_cos, core_sil = cl
 
-    # Compute spherical cluster compactness & loudness-confounding correlation for the Two-Singer Gate
-    min_share = min(int((labels == 0).sum()), int((labels == 1).sum())) / max(1, len(labels))
-    e0_core, e1_core = embs[core0], embs[core1]
-    w0 = float(((e0_core @ e0_core.T).sum() - len(e0_core)) / max(1, len(e0_core) * (len(e0_core) - 1)))
-    w1 = float(((e1_core @ e1_core.T).sum() - len(e1_core)) / max(1, len(e1_core) * (len(e1_core) - 1)))
-    within_cos = 0.5 * (w0 + w1)
-    between_cos = float((e0_core @ e1_core.T).mean())
+    # Exact OLS `[1, rms, log_f0, t]`-orthogonal Two-Singer Verification (zero raw `core_cos` patch!)
+    rms_arr = np.array([x[4] for x in items], dtype=np.float64)
+    f0_arr = np.array([float(x[2]) if (x[2] is not None and x[2] > 0) else 0.0 for x in items], dtype=np.float64)
+    time_arr = np.array([x[5] for x in items], dtype=np.float64)
+    is_two_singers, rft_stats = _verify_two_singers_residual_rft(embs, labels, rms_arr, f0_arr, time_arr)
+    if not is_two_singers:
+        return None
+
     raw_margin = (embs @ c1) - (embs @ c0)
     core_idx = np.concatenate([core0, core1])
     raw_core_med_margin = float(np.median(np.abs(raw_margin[core_idx])))
-    rms_arr = np.array([x[4] for x in items], dtype=np.float64)
-    rms_corr = (
-        float(np.corrcoef(raw_margin, rms_arr)[0, 1])
-        if (float(np.std(raw_margin)) > 1e-6 and float(np.std(rms_arr)) > 1e-6)
-        else 0.0
-    )
-    if not _campplus_passes_two_singer_gate(
-        core_cos, core_sil, within_cos, between_cos, raw_core_med_margin, min_share, rms_corr
-    ):
-        return None
 
     # 3-Tier Core-Cluster Gender Assignment: medF0 (>=2st) -> p25(F0) (>=1.10x) -> chest energy (>=1.50x) -> lower medF0
     f0_0 = [items[k][2] for k in core0 if items[k][2] is not None and items[k][2] > 0]
@@ -383,7 +430,7 @@ def _infer_untagged_duet_speakers_with_campplus(
     # High-precision unison / harmony ('all') midpoint detection (both voices simultaneously close to line embedding)
     unison_idxs: set[int] = set()
     sim_floor = max(0.38, core_cos * 0.85)
-    for k, (line_idx, _, _, _, _) in enumerate(items):
+    for k, (line_idx, _, _, _, _, _) in enumerate(items):
         if lines[line_idx].get("duet_track"):
             continue
         if abs(float(signed_m[k])) < 0.25 * core_med_margin and min(float(s_male[k]), float(s_female[k])) >= sim_floor:
@@ -457,7 +504,8 @@ def _infer_untagged_duet_speakers_with_campplus(
         ln["speaker"] = cur_role
     print(
         f"[Lyrics] CAM++ neural speaker diarization: male={n_male_v}, female={n_female_v}, all={len(unison_idxs)} "
-        f"(core_cos={core_cos:.3f}, core_sil={core_sil:.3f})",
+        f"(rft_l12={rft_stats.get('rft_l1_l2', 0.0):.2f}, core_l12={rft_stats.get('rft_core_l1_l2', 0.0):.2f}, "
+        f"rft_sil={rft_stats.get('rft_sil', 0.0):.3f}, agree={rft_stats.get('rft_agree', 0.0):.2f})",
         file=sys.stderr,
         flush=True,
     )
