@@ -3141,6 +3141,30 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     ok_pace, st_pace = ld._verify_two_singers_residual_rft(E_pace, cl_pace[0], rms_syn, f0_syn, t_syn, dps_pace)
     assert not ok_pace, f"Syllable-pace confounded split MUST be rejected by 5-axis residual gate: {st_pace}"
 
+    # Theorem 5: Human Laryngeal Anti-Correlation Theorem (booming male <=220Hz + whisper-soft female >=255Hz,
+    # e.g. h13BuTpLSns live mix where low-F0 male is +8dB louder than high-F0 female!) MUST PASS, whereas
+    # single-singer positive belting (loud high + soft low) MUST STILL BE REJECTED!
+    half_mf = np.array([0 if i < n_syn // 2 else 1 for i in range(n_syn)], dtype=np.int32)
+    f0_anti = np.where(half_mf == 0, 300.0, 170.0)
+    rms_anti = np.where(half_mf == 0, -21.0, -12.0)  # male (170Hz) is +9dB louder than female (300Hz)!
+    E_anti = (3.0 * u_room[None, :] + 0.90 * ((2 * half_mf - 1)[:, None] * u_spk[None, :])
+              + 0.35 * rng_rft.standard_normal((n_syn, dim_syn)) / np.sqrt(dim_syn))
+    E_anti = (E_anti / np.linalg.norm(E_anti, axis=1, keepdims=True)).astype(np.float32)
+    cl_anti = ld._cluster_speaker_embeddings_core_trimmed(E_anti)
+    assert cl_anti is not None
+    ok_anti, st_anti = ld._verify_two_singers_residual_rft(
+        E_anti, cl_anti[0], rms_anti, f0_anti, t_syn, np.full(n_syn, 0.35),
+        raw_core0=cl_anti[3], raw_core1=cl_anti[4], raw_core_sil=cl_anti[6],
+    )
+    assert ok_anti, f"Laryngeal anti-correlation M+F duet (loud male + soft female) MUST pass: {st_anti}"
+    # Flip loudness to single-singer positive belting (high F0 is louder!) -> MUST STILL REJECT!
+    rms_pos_belt = np.where(half_mf == 0, -12.0, -21.0)
+    ok_pos, st_pos = ld._verify_two_singers_residual_rft(
+        E_anti, cl_anti[0], rms_pos_belt, f0_anti, t_syn, np.full(n_syn, 0.35),
+        raw_core0=cl_anti[3], raw_core1=cl_anti[4], raw_core_sil=cl_anti[6],
+    )
+    assert not ok_pos, f"Positive-belting (loud high + soft low) single-singer split MUST be rejected: {st_pos}"
+
     # Space-separated two-CJK-artist pre-filter (`彭羚 容祖兒 - 心淡`, `陳奕迅 楊千嬅 - 其實我記得`) without solo false-triggers!
     assert lt._is_collab_duet_title("彭羚 容祖兒 - 心淡 @《CONCERT YY黃偉文作品展》DVD")
     assert lt._is_collab_duet_title("陳奕迅 楊千嬅 - 其實我記得")
