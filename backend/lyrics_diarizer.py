@@ -13,7 +13,7 @@ from typing import Optional
 
 import numpy as np
 
-from lyrics_text import _is_collab_duet_title
+from lyrics_text import _is_collab_duet_title, estimate_syllable_units
 
 def _estimate_segment_pitch_hz(audio_16k: np.ndarray, start_s: float, end_s: float) -> Optional[float]:
     """FFT-accelerated YIN Cumulative Mean Normalized Difference Function (CMNDF) F0 estimator (85-550 Hz).
@@ -274,15 +274,17 @@ def _verify_two_singers_residual_rft(
     rms_arr: np.ndarray,
     f0_arr: np.ndarray,
     time_arr: np.ndarray,
+    dur_per_syl_arr: Optional[np.ndarray] = None,
 ) -> tuple[bool, dict[str, float]]:
-    """First-principles Room/Gender/Dynamics/Pitch/Time-Invariant Two-Singer Verification:
+    """First-principles Room/Gender/Dynamics/Pitch/Time/Pace-Invariant Two-Singer Verification:
     Models each phrase embedding as:
-        e_i = mu_room + b_rms * r_i + b_f0 * log2(f0_i) + b_t * t_i + delta_{singer_i} + eps_i
-    and orthogonally projects out Z = [1, rms, log_f0, t] via exact OLS (`R_perp = E - Z B`).
+        e_i = mu_room + b_rms*r_i + b_f0*log2(f0_i) + b_t*t_i + b_p*log2(dur_per_syl_i) + delta_{singer_i} + eps_i
+    and orthogonally projects out Z = [1, rms, log_f0, t, log_dur_per_syl] via exact OLS (`R_perp = E - Z B`).
     - Subtracting `1` cancels shared live-room acoustics, mic coloration & same-sex baseline identically
       (eliminating fragile raw `core_cos` cutoffs forever!).
-    - Projecting out `rms`, `log_f0`, and `t` collapses dynamic soloists (soft verse vs loud belt),
-      wide-range falsetto soloists, and 2-song concert medleys into an isotropic 1-speaker noise ball!
+    - Projecting out `rms`, `log_f0`, `t`, and `log_dur_per_syl` collapses dynamic soloists (soft verse vs
+      loud belt), wide-range falsetto soloists, 2-song concert medleys, AND unseparable slow-vibrato vs
+      fast-chorus live overlapping-harmony recordings into an isotropic 1-speaker noise ball!
     - Genuine two-singer recordings (M+F, M+M, F+F, same-octave, reverberant live rooms, dual-vocal bands)
       preserve a clear rank-1 vocal-tract eigenvalue spike (`L1/L2`, `core L1/L2`), residual silhouette
       (`sil_rft`), AND partition stability (`agree` between raw and deconfounded clusters).
@@ -298,8 +300,12 @@ def _verify_two_singers_residual_rft(
     med_f0 = float(np.median(pos_f0)) if len(pos_f0) > 0 else 220.0
     log_f0 = np.log2(np.where(f0_arr > 0.0, f0_arr, med_f0))
 
+    confounders: list[np.ndarray] = [rms_arr, log_f0, time_arr]
+    if dur_per_syl_arr is not None and len(dur_per_syl_arr) == n_pts:
+        confounders.append(np.log2(np.maximum(0.05, dur_per_syl_arr.astype(np.float64))))
+
     cols: list[np.ndarray] = [np.ones(n_pts, dtype=np.float64)]
-    for col in (rms_arr, log_f0, time_arr):
+    for col in confounders:
         std_c = float(np.std(col))
         if std_c > 1e-6:
             cols.append((col.astype(np.float64) - float(np.mean(col))) / std_c)
@@ -365,7 +371,7 @@ def _infer_untagged_duet_speakers_with_campplus(
     if sess_tuple is None:
         return None
 
-    items: list[tuple[int, np.ndarray, Optional[float], Optional[float], float, float]] = []
+    items: list[tuple[int, np.ndarray, Optional[float], Optional[float], float, float, float]] = []
     for idx, ln in enumerate(lines):
         if ln.get("duet_track") == "counter":
             continue
@@ -377,7 +383,9 @@ def _infer_untagged_duet_speakers_with_campplus(
         ch = _estimate_segment_chest_ratio(audio_16k, s_t, e_t)
         seg = audio_16k[max(0, int(round(s_t * 16000))) : min(len(audio_16k), int(round(e_t * 16000)))]
         rms_db = float(20.0 * np.log10(np.sqrt(np.mean(seg * seg) + 1e-12) + 1e-9)) if len(seg) > 0 else -60.0
-        items.append((idx, emb, f0, ch, rms_db, 0.5 * (s_t + e_t)))
+        n_syl = max(1.0, estimate_syllable_units(ln.get("text", "")))
+        dps = max(0.05, (e_t - s_t) / n_syl)
+        items.append((idx, emb, f0, ch, rms_db, 0.5 * (s_t + e_t), dps))
 
     if len(items) < 8:
         return None
@@ -388,11 +396,12 @@ def _infer_untagged_duet_speakers_with_campplus(
         return None
     labels, c0, c1, core0, core1, core_cos, core_sil = cl
 
-    # Exact OLS `[1, rms, log_f0, t]`-orthogonal Two-Singer Verification (zero raw `core_cos` patch!)
+    # Exact OLS `[1, rms, log_f0, t, log_dur_per_syl]`-orthogonal Two-Singer Verification (zero raw `core_cos` patch!)
     rms_arr = np.array([x[4] for x in items], dtype=np.float64)
     f0_arr = np.array([float(x[2]) if (x[2] is not None and x[2] > 0) else 0.0 for x in items], dtype=np.float64)
     time_arr = np.array([x[5] for x in items], dtype=np.float64)
-    is_two_singers, rft_stats = _verify_two_singers_residual_rft(embs, labels, rms_arr, f0_arr, time_arr)
+    dps_arr = np.array([x[6] for x in items], dtype=np.float64)
+    is_two_singers, rft_stats = _verify_two_singers_residual_rft(embs, labels, rms_arr, f0_arr, time_arr, dps_arr)
     if not is_two_singers:
         return None
 
@@ -430,7 +439,7 @@ def _infer_untagged_duet_speakers_with_campplus(
     # High-precision unison / harmony ('all') midpoint detection (both voices simultaneously close to line embedding)
     unison_idxs: set[int] = set()
     sim_floor = max(0.38, core_cos * 0.85)
-    for k, (line_idx, _, _, _, _, _) in enumerate(items):
+    for k, (line_idx, _, _, _, _, _, _) in enumerate(items):
         if lines[line_idx].get("duet_track"):
             continue
         if abs(float(signed_m[k])) < 0.25 * core_med_margin and min(float(s_male[k]), float(s_female[k])) >= sim_floor:

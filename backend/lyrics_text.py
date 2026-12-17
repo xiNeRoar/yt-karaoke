@@ -835,6 +835,17 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "") -> bool:
                     # Reject series/format suffixes such as 'THE FIRST TAKE' or 'Official MV'
                     if not any(re.search(r"\b(?:first\s+take|live|mv|official|concert|ost|karaoke)\b", p, re.I) for p in parts):
                         return True
+        # Space-separated pair of distinct 2-3 char CJK artist names strictly inside an isolated artist clause
+        # (e.g. '彭羚 容祖兒 - 心淡', '陳奕迅 楊千嬅 - 其實我記得')!
+        if allow_slash_comma:
+            m_cjk_pair = re.fullmatch(r"([\u4e00-\u9fff]{2,3})\s+([\u4e00-\u9fff]{2,3})", c)
+            if m_cjk_pair:
+                p1, p2 = m_cjk_pair.group(1), m_cjk_pair.group(2)
+                if p1 != p2 and not any(
+                    re.search(r"(?:官方|現場|歌手|音樂|電台|頻道|作品|精選|原唱|翻唱|伴奏|演唱|節目|推薦|專訪|特輯|劇集|主題|插曲|片尾)", p)
+                    for p in (p1, p2)
+                ):
+                    return True
         return False
 
     artist_clauses: list[tuple[str, bool]] = []

@@ -3129,7 +3129,34 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     assert cl_med is not None
     ok_med, st_med = ld._verify_two_singers_residual_rft(E_medley, cl_med[0], rms_syn, f0_syn, t_syn)
     assert not ok_med, f"Monotonic medley time-drift soloist MUST be rejected by residual gate: {st_med}"
-    print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, Residual CAM++ Diarization, M2i Phoneme Gate, Edge Credits & Silent-Ghost Guard")
+
+    # Theorem 4: Slow-vibrato vs fast-syllabic articulation pace (`log(dur/syl)`) MUST BE REJECTED!
+    pace_phase = np.array([1.0 if (i % 8 >= 4) else -1.0 for i in range(n_syn)])
+    dps_pace = np.where(pace_phase > 0, 0.20, 0.70)
+    E_pace = (2.0 * u_base[None, :] + 0.90 * pace_phase[:, None] * u_dyn[None, :]
+              + 0.80 * rng_rft.standard_normal((n_syn, dim_syn)) / np.sqrt(dim_syn))
+    E_pace = (E_pace / np.linalg.norm(E_pace, axis=1, keepdims=True)).astype(np.float32)
+    cl_pace = ld._cluster_speaker_embeddings_core_trimmed(E_pace)
+    assert cl_pace is not None
+    ok_pace, st_pace = ld._verify_two_singers_residual_rft(E_pace, cl_pace[0], rms_syn, f0_syn, t_syn, dps_pace)
+    assert not ok_pace, f"Syllable-pace confounded split MUST be rejected by 5-axis residual gate: {st_pace}"
+
+    # Space-separated two-CJK-artist pre-filter (`彭羚 容祖兒 - 心淡`, `陳奕迅 楊千嬅 - 其實我記得`) without solo false-triggers!
+    assert lt._is_collab_duet_title("彭羚 容祖兒 - 心淡 @《CONCERT YY黃偉文作品展》DVD")
+    assert lt._is_collab_duet_title("陳奕迅 楊千嬅 - 其實我記得")
+    assert not lt._is_collab_duet_title("官方 容祖兒 - 心淡")
+    assert not lt._is_collab_duet_title("陳蕾 - 窮人的薔薇")
+
+    # Harmonicity / Voicing Tail Gate: 3.0s held 330Hz note + 5.0s loud broadband applause -> MUST stop at ~3.0s!
+    t_ap = np.arange(sr * 9, dtype=np.float32) / sr
+    y_ap = np.zeros_like(t_ap)
+    y_ap[int(0.5 * sr) : int(3.5 * sr)] = 0.30 * np.sin(2.0 * np.pi * 330.0 * t_ap[int(0.5 * sr) : int(3.5 * sr)])
+    y_ap[int(3.5 * sr) : int(8.5 * sr)] = 0.25 * rng_rft.standard_normal(int(5.0 * sr)).astype(np.float32)
+    db20_ap = lw._compute_db_profile_20ms(y_ap, 0.02)
+    v20_ap = lw._compute_voicing_profile_20ms(y_ap, 0.02)
+    tail_end_ap = lw._local_vocal_tail_offset(0.5, 8.5, db20_ap, -35.0, voice20=v20_ap)
+    assert 3.2 <= tail_end_ap <= 3.8, f"Voicing tail gate MUST preserve 3.0s held note and stop before 5s applause, got {tail_end_ap:.2f}s"
+    print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, 5-Axis Residual CAM++, Voicing Tail Gate, M2i Phoneme Gate & Silent-Ghost Guard")
 
 
 def main() -> int:

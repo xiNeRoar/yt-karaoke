@@ -5055,22 +5055,60 @@ def _romanize_token_for_ctc(tok: str, valid_chars: set[str]) -> str:
     return clean or "*"
 
 
+def _compute_voicing_profile_20ms(audio_16k: np.ndarray, step_sec: float = 0.02) -> np.ndarray:
+    """Fast FFT-accelerated 20ms vocal harmonicity / periodicity profile in [0, 1] over [85 Hz, 800 Hz].
+    Physically separates sustained human singing notes (periodic vocal-fold vibration: 0.60..0.99)
+    from broadband unvoiced concert crowd applause, cheers, and stage noise (<0.35)!
+    """
+    if audio_16k is None or len(audio_16k) < 1024:
+        return np.zeros(0, dtype=np.float32)
+    hop = max(1, int(round(step_sec * 16000)))
+    win = 640
+    tau_min = 20   # ~800 Hz
+    tau_max = 188  # ~85 Hz
+    n_frames = max(0, len(audio_16k) // hop)
+    out = np.zeros(n_frames, dtype=np.float32)
+    n_fft = 2048
+    for fi in range(n_frames):
+        pos = fi * hop
+        if pos + win + tau_max > len(audio_16k):
+            break
+        x = audio_16k[pos : pos + win].astype(np.float64)
+        e0 = float(np.dot(x, x))
+        if e0 < 1e-6:
+            continue
+        w_ext = audio_16k[pos : pos + win + tau_max].astype(np.float64)
+        csum = np.concatenate(([0.0], np.cumsum(w_ext * w_ext)))
+        e_tau = csum[win : win + tau_max + 1] - csum[0 : tau_max + 1]
+        fx = np.fft.rfft(x[::-1], n=n_fft)
+        fw = np.fft.rfft(w_ext, n=n_fft)
+        conv = np.fft.irfft(fx * fw, n=n_fft)[win - 1 : win - 1 + tau_max + 1]
+        denom = np.sqrt(np.maximum(1e-12, e0 * e_tau[tau_min : tau_max + 1]))
+        r = conv[tau_min : tau_max + 1] / denom
+        out[fi] = float(max(0.0, np.max(r)))
+    return out
+
+
 def _local_vocal_tail_offset(
     s: float,
     limit_e: float,
     db20: np.ndarray,
     global_thr: float,
     step_sec: float = 0.02,
+    voice20: Optional[np.ndarray] = None,
 ) -> float:
     """Walk forward on 20ms isolated-vocal RMS strictly from `s + 0.10s` (NEVER from stretched ctc_end!)
     using a local peak-decay floor `max(global_thr, word_peak - 16.0 dB)` and 160ms (8-frame) silence stop.
-    Eliminates giant stretches across instrumental solos while preserving genuine held notes.
+    When `voice20` harmonicity is provided, sustained tails past `s + 0.50s` MUST also remain harmonically
+    voiced (`voice20 >= 0.44`), physically stopping before unvoiced concert crowd applause/cheers while
+    preserving 100% of genuine held notes and short unvoiced consonants!
     """
     if limit_e <= s + 0.06:
         return max(s + 0.04, limit_e)
     n_db = len(db20)
     if n_db == 0:
         return min(limit_e, s + 0.35)
+    n_v = len(voice20) if voice20 is not None else 0
     p0 = max(0, int(s / step_sec))
     p1 = min(n_db, max(p0 + 1, int(np.ceil((s + 0.35) / step_sec))))
     peak = float(np.max(db20[p0:p1])) if p1 > p0 else global_thr
@@ -5082,7 +5120,8 @@ def _local_vocal_tail_offset(
         idx = int(t / step_sec)
         if idx >= n_db:
             break
-        if db20[idx] > thr:
+        is_voiced = (n_v == 0) or (t < s + 0.50) or (idx >= n_v) or (float(voice20[idx]) >= 0.44)
+        if db20[idx] > thr and is_voiced:
             quiet = 0
             best = t + step_sec
         else:
@@ -6087,6 +6126,7 @@ def refine_lines_with_ctc(
     if len(db20) < 10:
         return lines, False
     global_thr = _adaptive_vocal_threshold_db(db20)
+    voice20 = _compute_voicing_profile_20ms(audio_16k, 0.02)
 
     # M1: Strip simultaneous parenthetical backing overlays ONLY when time-conservation proves they sit on a repeated chorus!
     work_lines, stripped_overlay_cnt = _strip_repeated_chorus_overlay_parens(lines, db20, global_thr)
@@ -6205,8 +6245,8 @@ def refine_lines_with_ctc(
                     end_t = max(s + 0.04, nxt_w_s)
                 else:
                     limit_e = max(s + 0.06, nxt_w_s - (0.04 if same_line_next else 0.08))
-                    # Walk vocal tail strictly from `s + 0.10s` (NEVER trusting stretched ctc_end across silence!)
-                    best_e = _local_vocal_tail_offset(s, limit_e, db20, global_thr)
+                    # Walk vocal tail strictly from `s + 0.10s` (NEVER trusting stretched ctc_end across silence/applause!)
+                    best_e = _local_vocal_tail_offset(s, limit_e, db20, global_thr, voice20=voice20)
                     if same_line_next and (nxt_w_s - best_e) <= 0.22:
                         end_t = max(s + 0.04, nxt_w_s)
                     else:
