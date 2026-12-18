@@ -880,6 +880,19 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "", yt_channel: str 
     t_clean = _DUET_DRAMA_OR_SHOW_BRACKET_RE.sub(" ", t_raw).strip()
     if DUET_GLOBAL_COLLAB_RE.search(t_clean) or DUET_GLOBAL_COLLAB_RE.search(yt_artist or ""):
         return True
+    # Parenthetical/bracketed '(with Artist)' collab credit (e.g. '周杰倫【說好不哭 (with 五月天阿信)】')
+    # strictly excluding pronouns & orchestral/instrument credits so 'Dancing With A Stranger' / '(With You)' /
+    # '(with Piano)' NEVER false-match!
+    for m_pw in re.finditer(r"[\(（\[【]\s*with\s+([^()（）\[\]【】]{2,48})[\)）\]】]", t_clean, re.IGNORECASE):
+        pw_body = m_pw.group(1).strip()
+        if pw_body and not re.match(
+            r"^(?:the|a|an|my|your|his|her|our|their|me|you|him|us|them)\b", pw_body, re.IGNORECASE
+        ) and not re.search(
+            r"\b(?:orchestra|philharmonic|symphony|band|choir|piano|guitar|strings|lyrics|subtitles)\b|管弦|交響|鋼琴|吉他|結他|字幕|歌詞",
+            pw_body,
+            re.IGNORECASE,
+        ):
+            return True
 
     def _clause_has_multi_artists(cl: str, allow_slash_comma: bool = True) -> bool:
         c = (cl or "").strip()
@@ -947,6 +960,11 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "", yt_channel: str 
                 if len(ts_s) >= 4 and re.search(r"(?:\s+[xX×&＆+＋]\s+|(?<=[\u4e00-\u9fff])[xX×](?=[\u4e00-\u9fff])|[×&＆、])", ts_s):
                     artist_clauses.append((ts_s, False))
     elif len(m_head) == 1:
+        # Handle unspaced CJK hyphen titles like '滾-梁漢文,楊千嬅' without splitting English hyphenated words ('Merry-Go-Round')
+        cjk_hyph = re.split(r"(?<=[\u4e00-\u9fff])-(?=[\u4e00-\u9fff])", t_clean, maxsplit=1)
+        if len(cjk_hyph) == 2 and cjk_hyph[1].strip():
+            artist_clauses.append((cjk_hyph[0].strip(), True))
+            artist_clauses.append((cjk_hyph[1].strip(), True))
         # No explicit artist-title delimiter: inspect stripped title directly ONLY for explicit artist separators
         artist_clauses.append((t_clean, False))
 

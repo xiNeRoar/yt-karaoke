@@ -3347,7 +3347,22 @@ def test_adversarial_pipeline_audit_fixes() -> None:
     # 7) P1-2 Multi-singer collaboration title (3+ singers, +, 和/與, duo channel) & 3+ singer F0 resolution
     assert lt._is_collab_duet_title("林家謙 x 鄧小巧 x 馮允謙 - 某種老朋友") is True
     assert lt._is_collab_duet_title("211107 馮允謙 Jay Fung [Focus] - 留下來的人_C All Star(Cover) @Still A Live - Jay X Serrini X 鄧小巧") is True
+    assert lt._is_collab_duet_title("周杰倫 Jay Chou【說好不哭 Won't Cry (with 五月天阿信 Mayday Ashin)】Official MV") is True
+    assert lt._is_collab_duet_title("滾-梁漢文,楊千嬅") is True
+    assert lt._is_collab_duet_title("陳奕迅 (with The Heritage Orchestra) Official MV") is False
+    assert lt._is_collab_duet_title("Sam Smith - Stay (With You)") is False
     assert lt._is_collab_duet_title("陳奕迅+王菲 - 因為愛情") is True
+    # Kanji-titled Japanese songs ('紅蓮華') with Japanese Kana in description MUST pick 'ja' instead of 'zh-TW'!
+    assert lw._pick_youtube_subtitle_lang(
+        {"zh-TW": [], "ja": [], "en": []},
+        title="LiSA - 紅蓮華 / THE FIRST TAKE",
+        video_lang="",
+        description="「THE FIRST TAKE」は、一発撮りのパフォーマンスを鮮明に切り取るYouTubeチャンネル。LiSAが登場し紅蓮華を披露。",
+    ) == "ja"
+    lw_src = (ROOT / "backend" / "lyrics_worker.py").read_text(encoding="utf-8")
+    wk_src = (ROOT / "backend" / "worker.py").read_text(encoding="utf-8")
+    assert "has_trans_risk" not in lw_src, "Layer 1 CC audio-language verification must be unconditional (no heuristic bypass!)"
+    assert '"subtitles_urls": yt_sub_urls' in wk_src, "worker.py must persist subtitles_urls for zero-yt-dlp CC track recovery!"
     assert lt._is_collab_duet_title("陳奕迅與王菲 - 因為愛情") is True
     assert lt._is_collab_duet_title("《CHILL CLUB》小肥 / J.Arie《逼得寵物太緊》") is True
     assert lt._is_collab_duet_title("某首歌", yt_channel="Serrini & Jan Curious") is True

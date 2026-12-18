@@ -418,16 +418,22 @@ def main() -> int:
             yt_sub_lang = ""
             yt_sub_url = ""
             yt_sub_lines: list[dict] = []
+            yt_sub_urls: dict[str, str] = {}
             _subs = info.get("subtitles") or {}
             if isinstance(_subs, dict) and _subs:
+                for _lk, _lfmts in _subs.items():
+                    if not isinstance(_lk, str) or _lk.lower() == "live_chat" or not isinstance(_lfmts, list):
+                        continue
+                    _u = next((f.get("url") for f in _lfmts if isinstance(f, dict) and f.get("ext") == "json3" and f.get("url")), "")
+                    if _u:
+                        yt_sub_urls[_lk] = _u
                 try:
                     from lyrics_worker import _pick_youtube_subtitle_lang, _download_json3_subtitles
                     _chosen = _pick_youtube_subtitle_lang(
                         _subs, title=title, video_lang=yt_video_lang, description=yt_desc
                     )
                     if _chosen:
-                        _fmts = _subs.get(_chosen) or []
-                        _j3 = next((f.get("url") for f in _fmts if f.get("ext") == "json3" and f.get("url")), "")
+                        _j3 = yt_sub_urls.get(_chosen, "")
                         if _j3:
                             yt_sub_lang = _chosen
                             yt_sub_url = _j3
@@ -830,6 +836,7 @@ def main() -> int:
             "language": yt_video_lang,
             "subtitles_lang": yt_sub_lang,
             "subtitles_url": yt_sub_url,
+            "subtitles_urls": yt_sub_urls,
             "yt_sub_lines": yt_sub_lines,
             "yt_meta_present": True,
             "device_used": state["device_used"],

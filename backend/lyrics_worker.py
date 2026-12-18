@@ -2364,19 +2364,20 @@ def _pick_youtube_subtitle_lang(subs: dict, title: str = "", video_lang: str = "
     has_hangul = bool(re.search(r"[\uac00-\ud7af]", t))
     has_cjk = bool(re.search(r"[\u4e00-\u9fff]", t))
 
-    # When video_lang is missing and title is pure ASCII (e.g. 'YOASOBI - Idol' or 'BLACKPINK - Pink Venom'),
-    # check the script ratio of the opening description (first 300 non-space chars) to detect JA/KO/ZH originals!
+    # When video_lang is missing, check opening description (first 300 non-space chars) for Japanese Kana / Korean Hangul
+    # EVEN when title contains Kanji (e.g. 'LiSA - 紅蓮華 / THE FIRST TAKE', '炎', '怪物' — Kanji has zero Kana in title
+    # but Japanese descriptions have abundant Kana, preventing Chinese translation CC from hijacking Japanese songs!).
     desc_lang_hint = ""
-    if not v_low and not (has_kana or has_hangul or has_cjk) and description:
+    if not v_low and not (has_kana or has_hangul) and description:
         d_head = re.sub(r"https?://\S+", "", description[:450])
         d_clean = re.sub(r"[\s\W_]+", "", d_head)[:300]
         if len(d_clean) >= 20:
             d_total = len(d_clean)
-            if len(re.findall(r"[\u3040-\u30ff]", d_clean)) / d_total >= 0.15:
+            if len(re.findall(r"[\u3040-\u30ff]", d_clean)) / d_total >= 0.12:
                 desc_lang_hint = "ja"
-            elif len(re.findall(r"[\uac00-\ud7af]", d_clean)) / d_total >= 0.15:
+            elif len(re.findall(r"[\uac00-\ud7af]", d_clean)) / d_total >= 0.12:
                 desc_lang_hint = "ko"
-            elif len(re.findall(r"[\u4e00-\u9fff]", d_clean)) / d_total >= 0.25:
+            elif (not has_cjk) and len(re.findall(r"[\u4e00-\u9fff]", d_clean)) / d_total >= 0.25:
                 desc_lang_hint = "zh"
 
     if v_low.startswith("yue") or (v_low.startswith("zh") and ("hk" in v_low)):
@@ -7869,8 +7870,12 @@ def main() -> int:
         # Even when force_ai=True ("AI 對齊"), ALWAYS preserve YouTube metadata (desc/track/artist/channel) and keep
         # verified human CC as a last-resort text pool if Layer 2 DB lookup finds nothing (e.g. indie/unlisted tracks)!
         yt_subs_all: dict = {}
+        yt_subs_urls: dict[str, str] = {}
         if meta_data.get("yt_meta_present"):
             yt_lang = meta_data.get("subtitles_lang") or ""
+            raw_urls = meta_data.get("subtitles_urls")
+            if isinstance(raw_urls, dict):
+                yt_subs_urls = {str(k): str(v) for k, v in raw_urls.items() if k and v}
             cached_subs = meta_data.get("yt_sub_lines")
             if isinstance(cached_subs, list) and len(cached_subs) >= 4:
                 yt_lines = cached_subs
@@ -7882,6 +7887,11 @@ def main() -> int:
                 args.video_id, subs_out=subs_info_out
             )
             yt_subs_all = subs_info_out.get("subtitles") or {}
+            for _lk, _lfmts in yt_subs_all.items():
+                if isinstance(_lk, str) and _lk.lower() != "live_chat" and isinstance(_lfmts, list):
+                    _u = next((f.get("url") for f in _lfmts if isinstance(f, dict) and f.get("ext") == "json3" and f.get("url")), "")
+                    if _u:
+                        yt_subs_urls[_lk] = _u
             if subs_info_out.get("video_lang") and not yt_video_lang:
                 yt_video_lang = subs_info_out["video_lang"]
             if fetched_title and fetched_title != args.video_id:
@@ -7932,50 +7942,52 @@ def main() -> int:
             audio_16k_yt, db_prof_yt, step_yt, onset_yt = cached_vocal_profile
             cc_covers_vocals = True
 
-            # P0-1 Audio-Grounded Subtitle Language Verification:
-            # Verify CC script against actual sung audio language whenever there is any translation-hijack risk
-            # (e.g., English CC on CJK/JP/KR MV, Chinese CC on 【中字】/English/JP/KR MV, or multi-track CC).
+            # P0-1 Unconditional Audio-Grounded Subtitle Language Contract (ZERO title-text heuristics!):
+            # ALWAYS verify YouTube CC script against the actual sung vocals (~0.15s GPU, 2-window confirmation on
+            # disagreement so bilingual songs never false-reject). Catches Kanji-titled Japanese songs ('紅蓮華'),
+            # English-titled CJK/JP/KR MVs, and 【中字】 uploads alike — and switches cleanly to the audio-matched track!
             if len(audio_16k_yt) >= 16000 * 10:
                 cc_script_l = detect_lyrics_language([str(ln.get("text") or "") for ln in yt_lines], sub_lang=yt_lang)
-                title_meta_blob = f"{title} {yt_channel} {yt_desc[:250]}"
-                has_trans_risk = (
-                    len(yt_subs_all) >= 2
-                    or (cc_script_l == "en" and bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", title_meta_blob)))
-                    or (cc_script_l in ("zh", "yue") and bool(re.search(r"(中字|中文字幕|翻譯|翻译|sub|eng|mv)", title, re.I)))
-                    or (cc_script_l in ("zh", "yue") and not bool(re.search(r"[\u4e00-\u9fff]", title)))
-                    or bool(PARODY_OR_ALT_LANG_RE.search(title))
+                det_cc_lang, det_cc_prob = _detect_sung_audio_language(
+                    audio_16k_yt, db_prof_yt, step_yt, onset_yt, args.device_mode, expected_lang=cc_script_l
                 )
-                if has_trans_risk:
-                    det_cc_lang, det_cc_prob = _detect_sung_audio_language(
-                        audio_16k_yt, db_prof_yt, step_yt, onset_yt, args.device_mode, expected_lang=cc_script_l
-                    )
-                    if det_cc_lang and det_cc_prob >= 0.70 and not _sub_lang_matches_audio_lang(yt_lang, yt_lines, det_cc_lang):
-                        # Attempt recovery from another human CC track matching det_cc_lang before rejecting Layer 1!
-                        switched_cc = False
-                        if yt_subs_all:
-                            alt_lang_key = _pick_youtube_subtitle_lang(yt_subs_all, title="", video_lang=det_cc_lang, description="")
-                            if alt_lang_key and alt_lang_key != yt_lang:
-                                alt_fmts = yt_subs_all.get(alt_lang_key) or []
-                                alt_url = next((f["url"] for f in alt_fmts if f.get("ext") == "json3" and f.get("url")), None)
-                                alt_lines = _download_json3_subtitles(alt_url, alt_lang_key) if alt_url else None
-                                if alt_lines:
-                                    alt_lines = _sanitize_subtitle_lines(alt_lines)
-                                    if alt_lines and _sub_lang_matches_audio_lang(alt_lang_key, alt_lines, det_cc_lang):
-                                        print(
-                                            f"[Lyrics] Switched translated YouTube CC ({yt_lang}) -> audio-matched track ({alt_lang_key}, audio={det_cc_lang}).",
-                                            file=sys.stderr,
-                                            flush=True,
-                                        )
-                                        yt_lines = alt_lines
-                                        yt_lang = alt_lang_key
-                                        switched_cc = True
-                        if not switched_cc:
-                            cc_covers_vocals = False
-                            print(
-                                f"[Lyrics] Rejected translated YouTube CC (sub={yt_lang}/{cc_script_l} vs sung audio={det_cc_lang}, p={det_cc_prob:.2f}).",
-                                file=sys.stderr,
-                                flush=True,
-                            )
+                if det_cc_lang and det_cc_prob >= 0.70 and not _sub_lang_matches_audio_lang(yt_lang, yt_lines, det_cc_lang):
+                    # Attempt recovery from another human CC track matching det_cc_lang before rejecting Layer 1!
+                    switched_cc = False
+                    if not yt_subs_urls:
+                        # Older meta.json without subtitles_urls: fetch available human CC tracks on demand
+                        _live_subs_out: dict = {}
+                        fetch_youtube_human_subtitles(args.video_id, subs_out=_live_subs_out)
+                        for _lk, _lfmts in (_live_subs_out.get("subtitles") or {}).items():
+                            if isinstance(_lk, str) and _lk.lower() != "live_chat" and isinstance(_lfmts, list):
+                                _u = next((f.get("url") for f in _lfmts if isinstance(f, dict) and f.get("ext") == "json3" and f.get("url")), "")
+                                if _u:
+                                    yt_subs_urls[_lk] = _u
+                    if yt_subs_urls:
+                        alt_lang_key = _pick_youtube_subtitle_lang(
+                            {k: [] for k in yt_subs_urls}, title="", video_lang=det_cc_lang, description=""
+                        )
+                        if alt_lang_key and alt_lang_key != yt_lang:
+                            alt_url = yt_subs_urls.get(alt_lang_key, "")
+                            alt_lines = _download_json3_subtitles(alt_url, alt_lang_key) if alt_url else None
+                            if alt_lines:
+                                alt_lines = _sanitize_subtitle_lines(alt_lines)
+                                if alt_lines and _sub_lang_matches_audio_lang(alt_lang_key, alt_lines, det_cc_lang):
+                                    print(
+                                        f"[Lyrics] Switched translated YouTube CC ({yt_lang}) -> audio-matched track ({alt_lang_key}, audio={det_cc_lang}).",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                                    yt_lines = alt_lines
+                                    yt_lang = alt_lang_key
+                                    switched_cc = True
+                    if not switched_cc:
+                        cc_covers_vocals = False
+                        print(
+                            f"[Lyrics] Rejected translated YouTube CC (sub={yt_lang}/{cc_script_l} vs sung audio={det_cc_lang}, p={det_cc_prob:.2f}).",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
             uncov_head_cc = 0.0
             uncov_tail_cc = 0.0
