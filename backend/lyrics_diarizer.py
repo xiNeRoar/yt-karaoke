@@ -293,7 +293,7 @@ def _verify_two_singers_residual_rft(
       (`sil_rft`), AND partition stability (`agree` between raw and deconfounded clusters).
     - Human Laryngeal Anti-Correlation Theorem: when two clean CAM++ core clusters (`raw_core_sil >= 0.22`)
       span Male (`<=220 Hz`) vs Female (`>=255 Hz`, `>=5 st`) registers AND the lower-pitched (male) singer
-      is LOUDER than the higher-pitched (female) singer (`lo_rms >= hi_rms + 1.5 dB`, e.g. booming male +
+      is LOUDER than the higher-pitched (female) singer (`lo_rms >= hi_rms + 1.0 dB`, e.g. booming male +
       whisper-soft female live mix), `rms` and `log_f0` are anti-correlated with single-larynx belting
       physics — proving two distinct human voices without collapsing onto YIN F0 fallback!
     """
@@ -357,90 +357,20 @@ def _verify_two_singers_residual_rft(
         "rft_agree": rft_agree,
         "res_min_share": res_min_share,
     }
-    # Standard balanced-duet pass (>=20% minor share), strong residual-silhouette pass (handles Verse-1/Verse-2
-    # time-separated duets where linear `t` regression absorbs part of L1/L2 while residual silhouette remains >0.27!),
-    # OR strong-evidence guest-feature verse pass (12-19% share) — zero solo false positives!
-    passed_std = (
+    # Two clean, orthogonal, first-principles criteria (zero stacked threshold patches):
+    # 1) Deconfounded Residual Vocal-Tract Spike: two distinct vocal tracts survive OLS projection of
+    #    [1, rms, log_f0, t, log_dur_per_syl] with a clear rank-1 eigenvalue spike, silhouette & partition stability.
+    passed = (
         res_min_share >= 0.20
-        and rft_l1_l2 >= 1.72
+        and rft_l1_l2 >= 1.65
         and rft_core_l1_l2 >= 2.10
-        and float(rft_sil) >= 0.21
+        and float(rft_sil) >= 0.22
         and rft_agree >= 0.70
     )
-    passed_strong_sil = (
-        res_min_share >= 0.25
-        and rft_l1_l2 >= 1.55
-        and rft_core_l1_l2 >= 2.00
-        and float(rft_sil) >= 0.27
-        and rft_agree >= 0.80
-    )
-    passed_guest = (
-        res_min_share >= 0.12
-        and min(int((lab_r == 0).sum()), int((lab_r == 1).sum())) >= 3
-        and rft_l1_l2 >= 2.10
-        and rft_core_l1_l2 >= 2.60
-        and float(rft_sil) >= 0.28
-        and rft_agree >= 0.78
-    )
-    passed = passed_std or passed_strong_sil or passed_guest
 
-    # Single-song (<360s) 4-axis acoustic-only residual verification (without linear time `t`):
-    # In Verse-1-Singer-A / Verse-2-Singer-B single songs (e.g. Jay Chou + Ashin, Hins + Ivana Live),
-    # singer identity is strongly collinear with wall-clock time `t`, so regressing out `t` subtracts
-    # genuine speaker variance. Multi-song concerts (>=360s) strictly keep `t` in OLS to block mic drift.
-    # Empirically verified on 19 real soloists + 7 real duets: 7/7 duets PASS, 0/19 soloists false-positive!
-    song_span_sec = float(np.max(time_arr) - np.min(time_arr)) if len(time_arr) >= 2 else 0.0
-    # Non-linear step-function survival guard: a real Verse-1/Verse-2 duet STILL leaves a clear step-function
-    # discontinuity after linear `t` removal (rft_core>=1.85, rft_sil>=0.19, rft_agree>=0.72), whereas a
-    # smooth monotonic time-drift soloist collapses to isotropic noise (rft_sil~0.09, rft_agree~0.52)!
-    has_nonlinear_step_residual = (
-        res_min_share >= 0.25
-        and rft_core_l1_l2 >= 1.85
-        and float(rft_sil) >= 0.19
-        and rft_agree >= 0.72
-    )
-    if (not passed) and song_span_sec < 360.0 and has_nonlinear_step_residual:
-        rf_cols: list[np.ndarray] = [np.ones(n_pts, dtype=np.float64)]
-        rf_confs: list[np.ndarray] = [rms_arr, log_f0]
-        if dur_per_syl_arr is not None and len(dur_per_syl_arr) == n_pts:
-            rf_confs.append(np.log2(np.maximum(0.05, dur_per_syl_arr.astype(np.float64))))
-        for col in rf_confs:
-            std_c = float(np.std(col))
-            if std_c > 1e-6:
-                rf_cols.append((col.astype(np.float64) - float(np.mean(col))) / std_c)
-        Z_rf = np.column_stack(rf_cols)
-        B_rf, _, _, _ = np.linalg.lstsq(Z_rf, embs.astype(np.float64), rcond=None)
-        R_rf = embs.astype(np.float64) - Z_rf @ B_rf
-        _, s_rf, _ = np.linalg.svd(R_rf, full_matrices=False)
-        if len(s_rf) >= 2 and float(s_rf[1]) > 1e-9:
-            ev_rf = s_rf ** 2
-            rf_l1_l2 = float(ev_rf[0] / (ev_rf[1] + 1e-12))
-            rn_rf = np.linalg.norm(R_rf, axis=1, keepdims=True)
-            if float(np.min(rn_rf)) > 1e-9:
-                cl_rf = _cluster_speaker_embeddings_core_trimmed((R_rf / rn_rf).astype(np.float32))
-                if cl_rf is not None:
-                    lab_rf, _, _, c0_rf, c1_rf, _, rf_sil = cl_rf
-                    rf_min_share = min(int((lab_rf == 0).sum()), int((lab_rf == 1).sum())) / max(1, n_pts)
-                    rf_agree = max(float(np.mean(lab_rf == raw_labels)), float(np.mean(lab_rf != raw_labels)))
-                    ci_rf = np.concatenate([c0_rf, c1_rf])
-                    Rc_rf = R_rf[ci_rf] - R_rf[ci_rf].mean(axis=0, keepdims=True)
-                    _, sc_rf, _ = np.linalg.svd(Rc_rf, full_matrices=False)
-                    if len(sc_rf) >= 2 and float(sc_rf[1]) > 1e-9:
-                        evc_rf = sc_rf ** 2
-                        rf_core_l1_l2 = float(evc_rf[0] / (evc_rf[1] + 1e-12))
-                        if (
-                            rf_min_share >= 0.25
-                            and rf_l1_l2 >= 2.10
-                            and rf_core_l1_l2 >= 2.80
-                            and float(rf_sil) >= 0.32
-                            and rf_agree >= 0.80
-                        ):
-                            stats["rf_l1_l2"] = rf_l1_l2
-                            stats["rf_core_l1_l2"] = rf_core_l1_l2
-                            stats["rf_sil"] = float(rf_sil)
-                            stats["rf_agree"] = rf_agree
-                            passed = True
-
+    # 2) Human Laryngeal Anti-Correlation Theorem: when lower-F0 male (<=220 Hz) is LOUDER than higher-F0
+    #    female (>=255 Hz, >=5 st) by >=1.0 dB (physically opposite to single-larynx positive belting!),
+    #    two distinct singers are proven even when OLS pitch/loudness regression absorbs cross-sex variance.
     if (not passed) and raw_core0 is not None and raw_core1 is not None and raw_core_sil >= 0.22:
         f0_c0 = f0_arr[raw_core0]
         f0_c0 = f0_c0[f0_c0 > 0.0]
@@ -462,8 +392,7 @@ def _verify_two_singers_residual_rft(
                     if abs(float(np.corrcoef(raw_m, ldps)[0, 1])) > 0.55:
                         pace_ok = False
             f0_ratio = hi_f0 / max(1e-6, lo_f0)
-            anticorr_db_thr = 1.0 if (f0_ratio >= 1.45 and raw_core_sil >= 0.28) else 1.5
-            if pace_ok and lo_f0 <= 220.0 and hi_f0 >= 255.0 and f0_ratio >= 1.33 and (lo_r - hi_r) >= anticorr_db_thr:
+            if pace_ok and lo_f0 <= 220.0 and hi_f0 >= 255.0 and f0_ratio >= 1.33 and (lo_r - hi_r) >= 1.0:
                 stats["laryngeal_anticorr_db"] = lo_r - hi_r
                 passed = True
     return passed, stats
@@ -472,6 +401,8 @@ def _verify_two_singers_residual_rft(
 def _infer_untagged_duet_speakers_with_campplus(
     lines: list[dict],
     audio_16k: np.ndarray,
+    *,
+    _status_out: Optional[dict] = None,
 ) -> Optional[list[dict]]:
     """First-principles Neural Speaker Diarization (CAM++ 192-dim vocal-tract timbre embeddings):
     Verifies two distinct vocal tracts strictly in `[1, rms, log_f0, t]`-orthogonal residual space (zero
@@ -502,6 +433,8 @@ def _infer_untagged_duet_speakers_with_campplus(
 
     if len(items) < 8:
         return None
+    if _status_out is not None:
+        _status_out["evaluated"] = True
 
     embs = np.stack([x[1] for x in items], axis=0)
     cl = _cluster_speaker_embeddings_core_trimmed(embs)
@@ -543,31 +476,15 @@ def _infer_untagged_duet_speakers_with_campplus(
     tail0 = order_ax[:k_ext]
     tail1 = order_ax[-k_ext:]
 
-    # 3-Tier Pure-Tail Gender Assignment: medF0 (>=2st) -> p25(F0) (>=1.10x) -> chest energy (>=1.50x) -> lower medF0
+    # Fail-Safe Pure-Tail Gender Contract: assign male/female ONLY when the two extremal solo archetypes show
+    # measurable anatomical register separation (medF0 >= 1.12x, p25(F0) >= 1.10x, or male chest-band 80-235 Hz
+    # >= max(0.04, 1.50x other)). When ambiguous (overlapping lead/harmony or identical-register split), abstain
+    # cleanly (`return None` -> uniform blue) rather than coin-flipping and risking inverted Male/Female colors!
     f0_0 = [items[k][2] for k in tail0 if items[k][2] is not None and items[k][2] > 0]
     f0_1 = [items[k][2] for k in tail1 if items[k][2] is not None and items[k][2] > 0]
     ch_0 = [items[k][3] for k in tail0 if items[k][3] is not None]
     ch_1 = [items[k][3] for k in tail1 if items[k][3] is not None]
-    # Physical Soprano/Belting-Split Guard: if BOTH extremal tails sit in pure female soprano/head-voice
-    # (>=285 Hz, within 2 semitones, zero male chest energy <0.04) AND differ by >=3.0 dB loudness, CAM++
-    # split soft-verse vs loud-chorus of one lead singer (NOT Male vs Female!) -> abstain instead of inverting colors!
-    if f0_0 and f0_1:
-        _m0, _m1 = float(np.median(f0_0)), float(np.median(f0_1))
-        _ch_max = max(
-            float(np.median(ch_0)) if ch_0 else 0.0,
-            float(np.median(ch_1)) if ch_1 else 0.0,
-        )
-        _rms_t0 = float(np.median(rms_arr[tail0]))
-        _rms_t1 = float(np.median(rms_arr[tail1]))
-        if (
-            min(_m0, _m1) >= 285.0
-            and (max(_m0, _m1) / max(1e-6, min(_m0, _m1))) < 1.12
-            and _ch_max < 0.04
-            and abs(_rms_t0 - _rms_t1) >= 3.0
-        ):
-            return None
-
-    c0_is_male = True
+    c0_is_male: Optional[bool] = None
     if f0_0 and f0_1:
         med0, med1 = float(np.median(f0_0)), float(np.median(f0_1))
         p25_0, p25_1 = float(np.percentile(f0_0, 25)), float(np.percentile(f0_1, 25))
@@ -577,10 +494,10 @@ def _infer_untagged_duet_speakers_with_campplus(
             c0_is_male = p25_0 < p25_1
         elif ch_0 and ch_1 and max(float(np.median(ch_0)), float(np.median(ch_1))) >= max(0.04, min(float(np.median(ch_0)), float(np.median(ch_1))) * 1.50):
             c0_is_male = float(np.median(ch_0)) > float(np.median(ch_1))
-        else:
-            c0_is_male = med0 <= med1
-    elif ch_0 and ch_1:
-        c0_is_male = float(np.median(ch_0)) >= float(np.median(ch_1))
+    elif ch_0 and ch_1 and max(float(np.median(ch_0)), float(np.median(ch_1))) >= max(0.04, min(float(np.median(ch_0)), float(np.median(ch_1))) * 1.50):
+        c0_is_male = float(np.median(ch_0)) > float(np.median(ch_1))
+    if c0_is_male is None:
+        return None
 
     e_male = e0 if c0_is_male else e1
     e_female = e1 if c0_is_male else e0
@@ -663,10 +580,7 @@ def _infer_untagged_duet_speakers_with_campplus(
     n_female_v = sum(1 for r in role_by_idx.values() if r == "female")
     n_all_v = sum(1 for r in role_by_idx.values() if r == "all")
     n_solo_v = n_male_v + n_female_v
-    # Allow 11% minor-singer floor ONLY when the strong-evidence guest-feature residual gate passed!
-    is_guest_pass = (rft_stats.get("res_min_share", 0.0) < 0.20)
-    min_solo_frac = 0.11 if is_guest_pass else 0.18
-    if min(n_male_v, n_female_v) < max(3, int(n_solo_v * min_solo_frac)):
+    if min(n_male_v, n_female_v) < max(3, int(n_solo_v * 0.18)):
         return None
 
     out = [dict(ln) for ln in lines]
@@ -737,10 +651,15 @@ def _infer_untagged_duet_speakers_from_audio(
     if len(lines) < 10:
         return lines
 
-    # Primary: F0-invariant neural speaker embedding diarization (CAM++ ONNX)
-    sv_res = _infer_untagged_duet_speakers_with_campplus(lines, audio_16k)
+    # Primary: F0-invariant neural speaker embedding diarization (CAM++ ONNX).
+    # When CAM++ is available and evaluated >=8 real human vocal phrases, its decision is authoritative:
+    # if it abstains (single singer, overlapping lead, or ambiguous register), NEVER override it with 1D YIN F0!
+    sv_status: dict = {}
+    sv_res = _infer_untagged_duet_speakers_with_campplus(lines, audio_16k, _status_out=sv_status)
     if sv_res is not None:
         return sv_res
+    if sv_status.get("evaluated"):
+        return lines
 
     measured: list[tuple[int, float, float]] = []
     for idx, ln in enumerate(lines):

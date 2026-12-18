@@ -3206,12 +3206,25 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
         ld._estimate_segment_chest_ratio = lambda _a, st, _et: 0.65 if syn_f0s.get(int(round((st - 2.0) / 3.0)), 200.0) < 220.0 else 0.05
         dummy_audio = np.full(16000 * 200, 0.10, dtype=np.float32)
         res_ob = ld._infer_untagged_duet_speakers_with_campplus(syn_lines, dummy_audio)
+        # Theorem 7: Fail-Safe Gender Abstention — even with strong embedding split, if BOTH extremal tails sit
+        # in the same pitch & chest register (no anatomical Male vs Female separation), MUST abstain (None -> uniform blue)
+        # instead of coin-flipping and risking inverted gender colors!
+        ld._estimate_segment_pitch_hz = lambda _a, st, _et: 320.0 if syn_f0s.get(int(round((st - 2.0) / 3.0)), 200.0) < 220.0 else 326.0
+        ld._estimate_segment_chest_ratio = lambda _a, st, _et: 0.01
+        res_ambig_gender = ld._infer_untagged_duet_speakers_with_campplus(syn_lines, dummy_audio)
+        # Theorem 8: Authoritative CAM++ Abstention — once CAM++ evaluates >=8 real vocal embeddings and abstains,
+        # `_infer_untagged_duet_speakers_from_audio` MUST NEVER fall through to crude 1D YIN F0 fallback!
+        ld._estimate_segment_pitch_hz = lambda _a, st, _et: 155.0 if int(round((st - 2.0) / 3.0)) < 30 else 330.0
+        ld._extract_campplus_embedding = lambda _s, _a, st, _et: (u_m_true + 0.05 * rng_ob.standard_normal(dim_syn) / np.sqrt(dim_syn)).astype(np.float32)
+        res_no_f0_override = ld._infer_untagged_duet_speakers_from_audio(syn_lines, dummy_audio, "Singer A X Singer B - Song")
     finally:
         ld._get_campplus_speaker_session = orig_get_sess
         ld._extract_campplus_embedding = orig_ext_emb
         ld._estimate_segment_pitch_hz = orig_est_f0
         ld._estimate_segment_chest_ratio = orig_est_ch
     assert res_ob is not None, "Heavy asymmetric duet MUST NOT return None!"
+    assert res_ambig_gender is None, "Ambiguous same-register gender split MUST abstain (None -> uniform blue) instead of coin-flipping!"
+    assert all("speaker" not in x for x in res_no_f0_override), "Authoritative CAM++ abstention MUST NOT fall through to YIN F0 fallback!"
     m_ok = sum(1 for ln, gt in zip(res_ob, syn_roles_gt) if gt == "male" and ln.get("speaker") == "male")
     f_ok = sum(1 for ln, gt in zip(res_ob, syn_roles_gt) if gt == "female" and ln.get("speaker") == "female")
     a_ok = sum(1 for ln, gt in zip(res_ob, syn_roles_gt) if gt == "all" and ln.get("speaker") == "all")
