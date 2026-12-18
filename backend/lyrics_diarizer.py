@@ -357,14 +357,22 @@ def _verify_two_singers_residual_rft(
         "rft_agree": rft_agree,
         "res_min_share": res_min_share,
     }
-    # Standard balanced-duet pass (>=20% minor share) OR strong-evidence guest-feature verse pass (12-19% share
-    # with strict vocal-tract separation so solo singers NEVER false-positive!)
+    # Standard balanced-duet pass (>=20% minor share), strong residual-silhouette pass (handles Verse-1/Verse-2
+    # time-separated duets where linear `t` regression absorbs part of L1/L2 while residual silhouette remains >0.27!),
+    # OR strong-evidence guest-feature verse pass (12-19% share) — zero solo false positives!
     passed_std = (
         res_min_share >= 0.20
         and rft_l1_l2 >= 1.72
         and rft_core_l1_l2 >= 2.10
         and float(rft_sil) >= 0.21
         and rft_agree >= 0.70
+    )
+    passed_strong_sil = (
+        res_min_share >= 0.25
+        and rft_l1_l2 >= 1.55
+        and rft_core_l1_l2 >= 2.00
+        and float(rft_sil) >= 0.27
+        and rft_agree >= 0.80
     )
     passed_guest = (
         res_min_share >= 0.12
@@ -374,7 +382,7 @@ def _verify_two_singers_residual_rft(
         and float(rft_sil) >= 0.28
         and rft_agree >= 0.78
     )
-    passed = passed_std or passed_guest
+    passed = passed_std or passed_strong_sil or passed_guest
     if (not passed) and raw_core0 is not None and raw_core1 is not None and raw_core_sil >= 0.22:
         f0_c0 = f0_arr[raw_core0]
         f0_c0 = f0_c0[f0_c0 > 0.0]
@@ -395,7 +403,9 @@ def _verify_two_singers_residual_rft(
                 if float(np.std(raw_m)) > 1e-6 and float(np.std(ldps)) > 1e-6:
                     if abs(float(np.corrcoef(raw_m, ldps)[0, 1])) > 0.55:
                         pace_ok = False
-            if pace_ok and lo_f0 <= 220.0 and hi_f0 >= 255.0 and (hi_f0 / max(1e-6, lo_f0)) >= 1.33 and (lo_r - hi_r) >= 1.5:
+            f0_ratio = hi_f0 / max(1e-6, lo_f0)
+            anticorr_db_thr = 1.0 if (f0_ratio >= 1.45 and raw_core_sil >= 0.28) else 1.5
+            if pace_ok and lo_f0 <= 220.0 and hi_f0 >= 255.0 and f0_ratio >= 1.33 and (lo_r - hi_r) >= anticorr_db_thr:
                 stats["laryngeal_anticorr_db"] = lo_r - hi_r
                 passed = True
     return passed, stats

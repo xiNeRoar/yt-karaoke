@@ -3346,6 +3346,7 @@ def test_adversarial_pipeline_audit_fixes() -> None:
 
     # 7) P1-2 Multi-singer collaboration title (3+ singers, +, 和/與, duo channel) & 3+ singer F0 resolution
     assert lt._is_collab_duet_title("林家謙 x 鄧小巧 x 馮允謙 - 某種老朋友") is True
+    assert lt._is_collab_duet_title("211107 馮允謙 Jay Fung [Focus] - 留下來的人_C All Star(Cover) @Still A Live - Jay X Serrini X 鄧小巧") is True
     assert lt._is_collab_duet_title("陳奕迅+王菲 - 因為愛情") is True
     assert lt._is_collab_duet_title("陳奕迅與王菲 - 因為愛情") is True
     assert lt._is_collab_duet_title("《CHILL CLUB》小肥 / J.Arie《逼得寵物太緊》") is True

@@ -937,6 +937,15 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "", yt_channel: str 
             ps = pipe_seg.strip()
             if len(ps) >= 3:
                 artist_clauses.append((ps, True))
+        # Also inspect trailing dash-separated artist clauses (e.g. '... @Still A Live - Jay X Serrini X 鄧小巧')
+        # strictly requiring explicit collab symbols (x/×/&/、/+, NEVER English prose 'with'!) so titles like
+        # 'Sam Smith - Dancing With A Stranger' never false-match!
+        dash_segs = re.split(r"\s[-—–]\s", t_clean)
+        if len(dash_segs) >= 3:
+            for tail_seg in dash_segs[1:]:
+                ts_s = tail_seg.strip()
+                if len(ts_s) >= 4 and re.search(r"(?:\s+[xX×&＆+＋]\s+|(?<=[\u4e00-\u9fff])[xX×](?=[\u4e00-\u9fff])|[×&＆、])", ts_s):
+                    artist_clauses.append((ts_s, False))
     elif len(m_head) == 1:
         # No explicit artist-title delimiter: inspect stripped title directly ONLY for explicit artist separators
         artist_clauses.append((t_clean, False))
