@@ -3235,6 +3235,35 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     tail_end_ap = lw._local_vocal_tail_offset(0.5, 8.5, db20_ap, -35.0, voice20=v20_ap)
     assert 3.2 <= tail_end_ap <= 3.8, f"Voicing tail gate MUST preserve 3.0s held note and stop before 5s applause, got {tail_end_ap:.2f}s"
 
+    # Channel-artist extraction, artist-only scoring (never pollutes title!), and cross-script semantic gate:
+    # Solves English-titled CJK/JP/KR songs on official artist channels (e.g. title='The Best is Yet to Come',
+    # channel='Yatfung 林一峰') AND blocks cross-script fail-open when audio is CJK vs English homonym DB hit!
+    ch_cands = lw._clean_channel_artist_candidates("Yatfung 林一峰")
+    assert "林一峰" in ch_cands and "Yatfung" in ch_cands, f"Bilingual channel split failed: {ch_cands}"
+    assert lw._clean_channel_artist_candidates("Universal Music Official") == ["Universal Music"]
+    q_ch = lw._extract_query_candidates("The Best is Yet to Come", channel="Yatfung 林一峰")
+    assert any("林一峰" in q and "The Best is Yet to Come" in q for q in q_ch), f"Channel artist missing from queries: {q_ch}"
+    sc_lin = lw._track_matches_title(
+        "The Best is Yet to Come", "林一峰", "The Best is Yet to Come",
+        artist_context="Yatfung 林一峰 | 林一峰 | Yatfung",
+    )
+    sc_eng = lw._track_matches_title(
+        "The Best is Yet to Come", "Frank Sinatra", "The Best is Yet to Come",
+        artist_context="Yatfung 林一峰 | 林一峰 | Yatfung",
+    )
+    assert sc_lin > sc_eng + 0.40, f"Channel artist match must clearly outrank homonym artist: {sc_lin} vs {sc_eng}"
+    # Channel name MUST NEVER falsely match a track title!
+    assert lw._track_matches_title(
+        "林一峰", "Someone Else", "The Best is Yet to Come",
+        artist_context="Yatfung 林一峰 | 林一峰",
+    ) == 0.0, "artist_context must NEVER pollute title matching!"
+    # Cross-script Semantic Identity Gate: Cantonese audio probe vs English official lyrics MUST REJECT (not fail-open!)
+    ok_xs, st_xs = lw._probe_matches_official_lyrics(
+        [{"text": "永遠有一個吻未嘗 有些燭光未燃亮"}, {"text": "假使抱著你拳頭 難道要緊握不放手"}],
+        ["I light the fire, you pour the wine", "You tell me you'll always be mine", "The lights are low"],
+    )
+    assert not ok_xs, f"Cross-script CJK audio vs English official lyrics MUST reject, got {st_xs}"
+
     # Configurable Admin Panel max_video_duration_min (1..180 min) wired end-to-end across main, separator, worker, TrayApp!
     import worker as wk_mod
     assert wk_mod.classify_worker_error(RuntimeError("影片長度超過 30 分鐘（42 分鐘），為保護磁碟同資源已暫停處理。"))[0] == "duration_limit"
