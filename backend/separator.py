@@ -120,6 +120,7 @@ class KaraokeSeparatorManager:
         self.max_queue_size = 3
         self.rate_limit_per_10min = 5
         self.max_clients = 100
+        self.max_video_duration_min = 15
 
         self.gdrive = GoogleDriveStorage(GDRIVE_INDEX_FILE)
         self.log = CloudSyncedLogger(TEMP_DIR, find_rclone_exe, self.gdrive.is_configured)
@@ -271,6 +272,7 @@ class KaraokeSeparatorManager:
                 f"--url={target_url}",
                 "--device-mode=auto",
                 "--force-hq",
+                f"--max-duration-min={getattr(self, 'max_video_duration_min', 15)}",
                 f"--cache-dir={staging_root}",
                 f"--status-file={staging_status}",
             ]
@@ -485,6 +487,8 @@ class KaraokeSeparatorManager:
                     self.rate_limit_per_10min = max(1, min(50, int(cfg["rate_limit_per_10min"])))
                 if cfg.get("max_clients"):
                     self.max_clients = max(5, min(500, int(cfg["max_clients"])))
+                if cfg.get("max_video_duration_min"):
+                    self.max_video_duration_min = max(1, min(180, int(cfg["max_video_duration_min"])))
             except Exception:
                 pass
 
@@ -500,6 +504,7 @@ class KaraokeSeparatorManager:
                     "max_queue_size": self.max_queue_size,
                     "rate_limit_per_10min": self.rate_limit_per_10min,
                     "max_clients": self.max_clients,
+                    "max_video_duration_min": self.max_video_duration_min,
                 },
                 stamp_updated_at=False,
             )
@@ -726,9 +731,9 @@ class KaraokeSeparatorManager:
         is_cpu = (effective_mode == "cpu") or ("CPU Fast AI" in dev_used) or ("Dynamic CPU" in dev_used)
         if dur > 0:
             if is_cpu:
-                hard_timeout = max(900.0, min(2100.0, dur * 2.2 + 240.0))
+                hard_timeout = max(900.0, min(7200.0, dur * 2.2 + 240.0))
             else:
-                hard_timeout = max(600.0, min(1500.0, dur * 2.0 + 180.0))
+                hard_timeout = max(600.0, min(5400.0, dur * 2.0 + 180.0))
         else:
             hard_timeout = 600.0
         return (hard_timeout, 300.0)
@@ -845,6 +850,7 @@ class KaraokeSeparatorManager:
                     f"--mode={mode}",
                     f"--url={target_url}",
                     f"--device-mode={effective_mode}",
+                    f"--max-duration-min={getattr(self, 'max_video_duration_min', 15)}",
                     f"--cache-dir={self.cache_dir}",
                     f"--status-file={status_file}",
                 ]
@@ -1509,7 +1515,7 @@ class KaraokeSeparatorManager:
                 dur_sec = float(meta.get("duration") or 0.0)
                 is_cpu_lyrics = (eff_mode == "cpu") or (not has_gpu) or (free_mb < 3200)
                 if is_cpu_lyrics:
-                    lyrics_timeout = max(600, min(2100, int(dur_sec * 3.5) + 150)) if dur_sec > 0 else 900
+                    lyrics_timeout = max(600, min(5400, int(dur_sec * 3.5) + 150)) if dur_sec > 0 else 900
                 elif free_mb < 6500:
                     # Contended GPU (shared with another app) may run 2-3x slower or fall back to CPU mid-worker
                     lyrics_timeout = max(540, min(1500, int(dur_sec * 2.8) + 150)) if dur_sec > 0 else 720

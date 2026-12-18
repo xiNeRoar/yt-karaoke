@@ -216,6 +216,7 @@ namespace YtKaraokeTray
         private NumericUpDown _numMaxQueue;
         private NumericUpDown _numRateLimit;
         private NumericUpDown _numMaxClients;
+        private NumericUpDown _numMaxDurationMin;
         private Button _btnApplyLimits;
 
         private Label _lblGdriveStatus;
@@ -442,18 +443,20 @@ namespace YtKaraokeTray
             cardOverload.Controls.AddRange(new Control[] { _btnAuto, _btnGpu, _btnCpu, _btnPauseNew });
 
             // Numeric limits row
-            cardOverload.Controls.Add(new Label { Text = "排隊上限:", Font = new Font("Microsoft JhengHei UI", 10f), ForeColor = TextMuted, Location = new Point(S(14), S(90)), AutoSize = true });
-            _numMaxQueue = MakeNum(94, 87, 58, 1, 20, 3);
-            cardOverload.Controls.Add(new Label { Text = "每人/10分:", Font = new Font("Microsoft JhengHei UI", 10f), ForeColor = TextMuted, Location = new Point(S(164), S(90)), AutoSize = true });
-            _numRateLimit = MakeNum(256, 87, 58, 1, 50, 5);
-            cardOverload.Controls.Add(new Label { Text = "人數上限:", Font = new Font("Microsoft JhengHei UI", 10f), ForeColor = TextMuted, Location = new Point(S(326), S(90)), AutoSize = true });
-            _numMaxClients = MakeNum(406, 87, 70, 5, 500, 100);
+            cardOverload.Controls.Add(new Label { Text = "排隊:", Font = new Font("Microsoft JhengHei UI", 9.5f), ForeColor = TextMuted, Location = new Point(S(14), S(91)), AutoSize = true });
+            _numMaxQueue = MakeNum(58, 87, 50, 1, 20, 3);
+            cardOverload.Controls.Add(new Label { Text = "每10分:", Font = new Font("Microsoft JhengHei UI", 9.5f), ForeColor = TextMuted, Location = new Point(S(116), S(91)), AutoSize = true });
+            _numRateLimit = MakeNum(176, 87, 50, 1, 50, 5);
+            cardOverload.Controls.Add(new Label { Text = "人數:", Font = new Font("Microsoft JhengHei UI", 9.5f), ForeColor = TextMuted, Location = new Point(S(234), S(91)), AutoSize = true });
+            _numMaxClients = MakeNum(278, 87, 62, 5, 500, 100);
+            cardOverload.Controls.Add(new Label { Text = "片長(分):", Font = new Font("Microsoft JhengHei UI", 9.5f), ForeColor = TextMuted, Location = new Point(S(348), S(91)), AutoSize = true });
+            _numMaxDurationMin = MakeNum(422, 87, 62, 1, 180, 15);
 
-            _btnApplyLimits = MakeButton("套用限流設定", 488, 84, 214, 36, BtnNeutral, TextPrimary);
+            _btnApplyLimits = MakeButton("套用限流設定", 494, 84, 208, 36, BtnNeutral, TextPrimary);
             _btnApplyLimits.Font = new Font("Microsoft JhengHei UI", 10f);
             _btnApplyLimits.Click += async (s, e) => await ApplyOverloadLimitsAsync();
 
-            cardOverload.Controls.AddRange(new Control[] { _numMaxQueue, _numRateLimit, _numMaxClients, _btnApplyLimits });
+            cardOverload.Controls.AddRange(new Control[] { _numMaxQueue, _numRateLimit, _numMaxClients, _numMaxDurationMin, _btnApplyLimits });
             Controls.Add(cardOverload);
 
             // Google Drive Cloud Storage Card
@@ -927,6 +930,7 @@ namespace YtKaraokeTray
                     _numMaxQueue.Value = Math.Max(1, Math.Min(20, GetInt(h, "max_queue_size", 3)));
                     _numRateLimit.Value = Math.Max(1, Math.Min(50, GetInt(h, "rate_limit_per_10min", 5)));
                     _numMaxClients.Value = Math.Max(5, Math.Min(500, GetInt(h, "max_clients", 100)));
+                    _numMaxDurationMin.Value = Math.Max(1, Math.Min(180, GetInt(h, "max_video_duration_min", 15)));
                 }
 
                 _lblStatusPill.Text = "運行中";
@@ -1120,10 +1124,11 @@ namespace YtKaraokeTray
         {
             if (!_backendOnline) return;
             string payload = string.Format(
-                "{{\"max_queue_size\":{0},\"rate_limit_per_10min\":{1},\"max_clients\":{2}}}",
+                "{{\"max_queue_size\":{0},\"rate_limit_per_10min\":{1},\"max_clients\":{2},\"max_video_duration_min\":{3}}}",
                 (int)_numMaxQueue.Value,
                 (int)_numRateLimit.Value,
-                (int)_numMaxClients.Value
+                (int)_numMaxClients.Value,
+                (int)_numMaxDurationMin.Value
             );
             string resp = await HttpRequestAsync("POST", "/api/settings", payload, 2500, true);
             if (resp != null)

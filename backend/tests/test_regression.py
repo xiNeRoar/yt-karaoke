@@ -3180,7 +3180,17 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     v20_ap = lw._compute_voicing_profile_20ms(y_ap, 0.02)
     tail_end_ap = lw._local_vocal_tail_offset(0.5, 8.5, db20_ap, -35.0, voice20=v20_ap)
     assert 3.2 <= tail_end_ap <= 3.8, f"Voicing tail gate MUST preserve 3.0s held note and stop before 5s applause, got {tail_end_ap:.2f}s"
-    print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, 5-Axis Residual CAM++, Voicing Tail Gate, M2i Phoneme Gate & Silent-Ghost Guard")
+
+    # Configurable Admin Panel max_video_duration_min (1..180 min) wired end-to-end across main, separator, worker, TrayApp!
+    import worker as wk_mod
+    assert wk_mod.classify_worker_error(RuntimeError("影片長度超過 30 分鐘（42 分鐘），為保護磁碟同資源已暫停處理。"))[0] == "duration_limit"
+    assert wk_mod.classify_worker_error(RuntimeError("影片長度超過 15 分鐘（20 分鐘），為保護磁碟同資源已暫停處理。"))[0] == "duration_limit"
+    sep_src = (ROOT / "backend" / "separator.py").read_text(encoding="utf-8")
+    main_src = (ROOT / "backend" / "main.py").read_text(encoding="utf-8")
+    tray_src = (ROOT / "tray-app" / "TrayApp.cs").read_text(encoding="utf-8")
+    assert "max_video_duration_min" in main_src and "max_video_duration_min" in sep_src and "max_video_duration_min" in tray_src
+    assert sep_src.count("--max-duration-min=") >= 2, "Both normal and HQ worker spawns must receive --max-duration-min!"
+    print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, 5-Axis Residual CAM++, Voicing Tail Gate, M2i Phoneme Gate, Admin Duration Limit & Silent-Ghost Guard")
 
 
 def main() -> int:

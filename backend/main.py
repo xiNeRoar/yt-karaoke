@@ -170,6 +170,7 @@ class SettingsRequest(BaseModel):
     max_queue_size: Optional[int] = None
     rate_limit_per_10min: Optional[int] = None
     max_clients: Optional[int] = None
+    max_video_duration_min: Optional[int] = None
 
 
 class CreateInvitesRequest(BaseModel):
@@ -256,6 +257,7 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
         "max_queue_size": manager.max_queue_size,
         "rate_limit_per_10min": manager.rate_limit_per_10min,
         "max_clients": manager.max_clients,
+        "max_video_duration_min": manager.max_video_duration_min,
         "extension_reload_nonce": _get_extension_reload_nonce(),
         "migration_running": mig["running"],
         "migration_done": mig["done"],
@@ -304,6 +306,8 @@ def update_settings(req: SettingsRequest, x_admin_token: Optional[str] = Header(
         manager.rate_limit_per_10min = max(1, min(50, int(req.rate_limit_per_10min)))
     if req.max_clients is not None:
         manager.max_clients = max(5, min(500, int(req.max_clients)))
+    if req.max_video_duration_min is not None:
+        manager.max_video_duration_min = max(1, min(180, int(req.max_video_duration_min)))
     manager.save_config()
     return {"status": "ok", "device_mode": manager.device_mode, "storage_mode": manager.storage_mode}
 

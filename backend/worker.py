@@ -13,6 +13,7 @@ import argparse
 import gc
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -252,7 +253,7 @@ def classify_worker_error(raw_exc: object) -> tuple[str, str, bool]:
     ):
         return ("live_stream", "唔支援直播或尚未首播影片，請揀選一般 MV 或歌曲", True)
 
-    if "超過 15 分鐘" in raw:
+    if re.search(r"超過\s*\d+\s*分鐘", raw):
         return ("duration_limit", raw, True)
 
     if any(
@@ -308,7 +309,11 @@ def main() -> int:
     parser.add_argument("--cache-dir", default=str(CACHE_DIR))
     parser.add_argument("--status-file", required=True)
     parser.add_argument("--force-hq", action="store_true", help="Require BS-RoFormer HQ on GPU; exit 2 if VRAM < 3000MB")
+    parser.add_argument("--max-duration-min", type=int, default=15, help="Maximum allowed video duration in minutes (1-180)")
     args = parser.parse_args()
+
+    max_dur_min = max(1, min(180, int(args.max_duration_min)))
+    max_dur_sec = max_dur_min * 60
 
     device_mode = args.device_mode
     target_cache_root = Path(args.cache_dir)
@@ -362,8 +367,8 @@ def main() -> int:
             if info_dict.get("is_live"):
                 return "唔支援直播影片，請揀選一般 MV 或歌曲。"
             dur = float(info_dict.get("duration") or 0.0)
-            if dur > 900:
-                return f"影片長度超過 15 分鐘（{int(dur // 60)} 分鐘），為保護磁碟同資源已暫停處理。"
+            if dur > max_dur_sec:
+                return f"影片長度超過 {max_dur_min} 分鐘（{int(dur // 60)} 分鐘），為保護磁碟同資源已暫停處理。"
             return None
 
         cookie_opts = get_yt_cookie_opts()
@@ -402,8 +407,8 @@ def main() -> int:
             duration = float(info.get("duration") or 0.0)
             if info.get("is_live"):
                 raise RuntimeError("唔支援直播影片，請揀選一般 MV 或歌曲。")
-            if duration > 900:
-                raise RuntimeError(f"影片長度超過 15 分鐘（{int(duration // 60)} 分鐘），為保護磁碟同資源已暫停處理。")
+            if duration > max_dur_sec:
+                raise RuntimeError(f"影片長度超過 {max_dur_min} 分鐘（{int(duration // 60)} 分鐘），為保護磁碟同資源已暫停處理。")
             title = info.get("title") or args.video_id
             yt_track = (info.get("track") or "").strip()
             yt_artist = (info.get("artist") or info.get("creator") or "").strip()
