@@ -3165,6 +3165,60 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     )
     assert not ok_pos, f"Positive-belting (loud high + soft low) single-singer split MUST be rejected: {st_pos}"
 
+    # Theorem 6: Pure-Tail Extremal Archetypes + Oblique Simplex 3-State HMM on heavy (>50%) asymmetric duets!
+    # 12 pure male + 12 pure female + 36 asymmetric 65%M/35%F unison lines (60% of song is chorus, like iV4qduCR3MU!)
+    # Old 65%-bulk centroid + symmetric midpoint collapsed all 36 asymmetric choruses into 'male'; pure-tail oblique
+    # simplex + 3-state HMM MUST decode pure solos as male/female AND recover asymmetric choruses as 'all'!
+    rng_ob = np.random.default_rng(77)
+    u_m_true = rng_ob.standard_normal(dim_syn); u_m_true /= np.linalg.norm(u_m_true)
+    u_f_orth = rng_ob.standard_normal(dim_syn)
+    u_f_orth -= float(np.dot(u_f_orth, u_m_true)) * u_m_true
+    u_f_orth /= np.linalg.norm(u_f_orth)
+    u_f_true = 0.20 * u_m_true + np.sqrt(1.0 - 0.04) * u_f_orth  # realistic cross-singer baseline cos = 0.20
+    syn_lines = []
+    syn_embs: dict[int, np.ndarray] = {}
+    syn_f0s: dict[int, float] = {}
+    syn_roles_gt: list[str] = (["male"] * 6 + ["female"] * 6 + ["all"] * 18) * 2
+    for idx_s, gt_r in enumerate(syn_roles_gt):
+        s_t = 2.0 + idx_s * 3.0
+        e_t = s_t + 2.5
+        syn_lines.append({"start": s_t, "end": e_t, "text": "測試合唱歌詞句", "words": []})
+        if gt_r == "male":
+            v = u_m_true + 0.10 * rng_ob.standard_normal(dim_syn) / np.sqrt(dim_syn)
+            syn_f0s[idx_s] = 180.0
+        elif gt_r == "female":
+            v = u_f_true + 0.10 * rng_ob.standard_normal(dim_syn) / np.sqrt(dim_syn)
+            syn_f0s[idx_s] = 340.0
+        else:
+            # Asymmetric 65% Male + 35% Female chorus mix (never 50/50!)
+            v = 0.65 * u_m_true + 0.35 * u_f_true + 0.10 * rng_ob.standard_normal(dim_syn) / np.sqrt(dim_syn)
+            syn_f0s[idx_s] = 205.0
+        syn_embs[idx_s] = (v / (np.linalg.norm(v) + 1e-12)).astype(np.float32)
+
+    orig_get_sess = ld._get_campplus_speaker_session
+    orig_ext_emb = ld._extract_campplus_embedding
+    orig_est_f0 = ld._estimate_segment_pitch_hz
+    orig_est_ch = ld._estimate_segment_chest_ratio
+    try:
+        ld._get_campplus_speaker_session = lambda: ("mock", "in", "out")
+        ld._extract_campplus_embedding = lambda _s, _a, st, _et: syn_embs.get(int(round((st - 2.0) / 3.0)))
+        ld._estimate_segment_pitch_hz = lambda _a, st, _et: syn_f0s.get(int(round((st - 2.0) / 3.0)), 200.0)
+        ld._estimate_segment_chest_ratio = lambda _a, st, _et: 0.65 if syn_f0s.get(int(round((st - 2.0) / 3.0)), 200.0) < 220.0 else 0.05
+        dummy_audio = np.full(16000 * 200, 0.10, dtype=np.float32)
+        res_ob = ld._infer_untagged_duet_speakers_with_campplus(syn_lines, dummy_audio)
+    finally:
+        ld._get_campplus_speaker_session = orig_get_sess
+        ld._extract_campplus_embedding = orig_ext_emb
+        ld._estimate_segment_pitch_hz = orig_est_f0
+        ld._estimate_segment_chest_ratio = orig_est_ch
+    assert res_ob is not None, "Heavy asymmetric duet MUST NOT return None!"
+    m_ok = sum(1 for ln, gt in zip(res_ob, syn_roles_gt) if gt == "male" and ln.get("speaker") == "male")
+    f_ok = sum(1 for ln, gt in zip(res_ob, syn_roles_gt) if gt == "female" and ln.get("speaker") == "female")
+    a_ok = sum(1 for ln, gt in zip(res_ob, syn_roles_gt) if gt == "all" and ln.get("speaker") == "all")
+    assert m_ok >= 11 and f_ok >= 11 and a_ok >= 34, (
+        f"Pure-Tail Oblique Simplex 3-State HMM failed asymmetric duet test: m={m_ok}/12, f={f_ok}/12, a={a_ok}/36"
+    )
+
     # Space-separated two-CJK-artist pre-filter (`彭羚 容祖兒 - 心淡`, `陳奕迅 楊千嬅 - 其實我記得`) without solo false-triggers!
     assert lt._is_collab_duet_title("彭羚 容祖兒 - 心淡 @《CONCERT YY黃偉文作品展》DVD")
     assert lt._is_collab_duet_title("陳奕迅 楊千嬅 - 其實我記得")

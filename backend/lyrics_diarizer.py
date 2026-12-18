@@ -177,7 +177,7 @@ def _extract_campplus_embedding(
         import torchaudio
 
         sess, in_name, out_name = sess_tuple
-        wav_t = torch.from_numpy(np.ascontiguousarray(seg, dtype=np.float32)).unsqueeze(0)
+        wav_t = torch.from_numpy(np.array(seg, dtype=np.float32, copy=True)).unsqueeze(0)
         feat = torchaudio.compliance.kaldi.fbank(
             wav_t,
             num_mel_bins=80,
@@ -439,15 +439,33 @@ def _infer_untagged_duet_speakers_with_campplus(
     if not is_two_singers:
         return None
 
-    raw_margin = (embs @ c1) - (embs @ c0)
-    core_idx = np.concatenate([core0, core1])
-    raw_core_med_margin = float(np.median(np.abs(raw_margin[core_idx])))
+    # Pure-Tail Extremal Archetypes (2-Archetype Convex Hull Vertices):
+    # In duets where 40-70% of lines are unison/harmony choruses with asymmetric loudness, top-65% cluster bulk
+    # averaging drags the louder singer's centroid toward the duet midpoint (collapsing 'all' into that singer).
+    # Iteratively anchoring on the extreme ~16% pure solo tails preserves uncontaminated solo vocal-tract archetypes!
+    n_pts = int(embs.shape[0])
+    k_ext = max(2, min(12, int(round(n_pts * 0.16)), n_pts // 3))
+    axis = (embs @ c1) - (embs @ c0)
+    e0 = c0.copy()
+    e1 = c1.copy()
+    for _ in range(5):
+        order_ax = np.argsort(axis)
+        t0 = order_ax[:k_ext]
+        t1 = order_ax[-k_ext:]
+        e0 = embs[t0].mean(axis=0)
+        e1 = embs[t1].mean(axis=0)
+        e0 /= (float(np.linalg.norm(e0)) + 1e-12)
+        e1 /= (float(np.linalg.norm(e1)) + 1e-12)
+        axis = (embs @ e1) - (embs @ e0)
+    order_ax = np.argsort(axis)
+    tail0 = order_ax[:k_ext]
+    tail1 = order_ax[-k_ext:]
 
-    # 3-Tier Core-Cluster Gender Assignment: medF0 (>=2st) -> p25(F0) (>=1.10x) -> chest energy (>=1.50x) -> lower medF0
-    f0_0 = [items[k][2] for k in core0 if items[k][2] is not None and items[k][2] > 0]
-    f0_1 = [items[k][2] for k in core1 if items[k][2] is not None and items[k][2] > 0]
-    ch_0 = [items[k][3] for k in core0 if items[k][3] is not None]
-    ch_1 = [items[k][3] for k in core1 if items[k][3] is not None]
+    # 3-Tier Pure-Tail Gender Assignment: medF0 (>=2st) -> p25(F0) (>=1.10x) -> chest energy (>=1.50x) -> lower medF0
+    f0_0 = [items[k][2] for k in tail0 if items[k][2] is not None and items[k][2] > 0]
+    f0_1 = [items[k][2] for k in tail1 if items[k][2] is not None and items[k][2] > 0]
+    ch_0 = [items[k][3] for k in tail0 if items[k][3] is not None]
+    ch_1 = [items[k][3] for k in tail1 if items[k][3] is not None]
     c0_is_male = True
     if f0_0 and f0_1:
         med0, med1 = float(np.median(f0_0)), float(np.median(f0_1))
@@ -463,75 +481,86 @@ def _infer_untagged_duet_speakers_with_campplus(
     elif ch_0 and ch_1:
         c0_is_male = float(np.median(ch_0)) >= float(np.median(ch_1))
 
-    c_male = c0 if c0_is_male else c1
-    c_female = c1 if c0_is_male else c0
-    s_male = embs @ c_male
-    s_female = embs @ c_female
-    signed_m = s_female - s_male  # >0 favors female, <0 favors male
-    core_med_margin = max(0.10, raw_core_med_margin)
+    e_male = e0 if c0_is_male else e1
+    e_female = e1 if c0_is_male else e0
+    tail_male = tail0 if c0_is_male else tail1
+    tail_female = tail1 if c0_is_male else tail0
 
-    # High-precision unison / harmony ('all') midpoint detection (both voices simultaneously close to line embedding)
-    unison_idxs: set[int] = set()
-    sim_floor = max(0.38, core_cos * 0.85)
+    # Exact 2x2 Oblique Simplex Projection onto span(e_male, e_female):
+    #   v ≈ alpha_M * e_male + beta_F * e_female
+    # Pure solo phrases lie on the simplex axes (minor coordinate ~ 0); simultaneous unison/harmony duets
+    # (even at asymmetric 70%/30% loudness ratios!) move strictly into the positive interior (BOTH alpha_M, beta_F > 0).
+    c_pure = float(np.dot(e_male, e_female))
+    det = max(1e-6, 1.0 - c_pure * c_pure)
+    s_male = embs @ e_male
+    s_female = embs @ e_female
+    a_m = (s_male - c_pure * s_female) / det
+    b_f = (s_female - c_pure * s_male) / det
+    mu_m = max(0.45, float(np.median(a_m[tail_male])))
+    mu_f = max(0.45, float(np.median(b_f[tail_female])))
+    u_m = np.maximum(0.0, a_m / mu_m)
+    u_f = np.maximum(0.0, b_f / mu_f)
+
+    # Condition-number-adaptive barycentric duet boundaries: in reverberant rooms with higher baseline c_pure,
+    # oblique noise scales up with c_pure, so the required minor-voice barycentric share tightens automatically.
+    w_t = min(0.40, 0.28 + 0.18 * max(0.0, c_pure - 0.28))
+    u_t = 0.22 + 0.12 * max(0.0, c_pure - 0.28)
+
+    # True 3-State Gap-Aware Viterbi HMM ({0: male, 1: female, 2: all}) in barycentric oblique simplex space
+    obs_by_idx: dict[int, tuple[float, float, float]] = {}
+    sigma_p = 0.14
+    inv_2var = 1.0 / (2.0 * sigma_p * sigma_p)
     for k, (line_idx, _, _, _, _, _, _) in enumerate(items):
+        xm, xf = float(u_m[k]), float(u_f[k])
+        pf = xf / (xm + xf + 1e-6)  # 0.0 = pure male, 1.0 = pure female
+        dm = max(0.0, pf - 0.10)
+        df = max(0.0, (1.0 - pf) - 0.10)
+        da_p = max(0.0, w_t - pf) + max(0.0, pf - (1.0 - w_t))
+        da_u = max(0.0, u_t - min(xm, xf))
+        ll_m = -(dm * dm) * inv_2var
+        ll_f = -(df * df) * inv_2var
+        ll_a = -((da_p * da_p + da_u * da_u) * inv_2var) - 0.65
         if lines[line_idx].get("duet_track"):
-            continue
-        if abs(float(signed_m[k])) < 0.25 * core_med_margin and min(float(s_male[k]), float(s_female[k])) >= sim_floor:
-            unison_idxs.add(line_idx)
+            ll_a -= 50.0
+        obs_by_idx[line_idx] = (ll_m, ll_f, ll_a)
 
-    # Gap-aware 2-state Viterbi HMM decoding in cosine-margin space (eliminates single-line noise while preserving
-    # crisp call-and-response switches!)
-    margin_by_idx = {items[k][0]: float(signed_m[k]) for k in range(len(items))}
     seq_idxs = [idx for idx, ln in enumerate(lines) if ln.get("duet_track") != "counter"]
     if not seq_idxs:
         return None
-    sigma_m = max(0.08, 0.42 * core_med_margin)
-    inv_2var = 1.0 / (2.0 * sigma_m * sigma_m)
     m_len = len(seq_idxs)
-    dp = np.full((m_len, 2), -1e9, dtype=np.float64)
-    back = np.zeros((m_len, 2), dtype=np.int32)
-
-    def _emit_sv(line_idx: int) -> tuple[float, float]:
-        mv = margin_by_idx.get(line_idx)
-        if mv is None or line_idx in unison_idxs:
-            return (0.0, 0.0)
-        return (-((mv + core_med_margin) ** 2) * inv_2var, -((mv - core_med_margin) ** 2) * inv_2var)
-
-    dp[0, 0], dp[0, 1] = _emit_sv(seq_idxs[0])
+    dp = np.full((m_len, 3), -1e9, dtype=np.float64)
+    back = np.zeros((m_len, 3), dtype=np.int32)
+    dp[0] = obs_by_idx.get(seq_idxs[0], (0.0, 0.0, -1.0))
     for t_i in range(1, m_len):
         cur_li = seq_idxs[t_i]
         prev_li = seq_idxs[t_i - 1]
         dt_gap = max(0.0, float(lines[cur_li]["start"]) - float(lines[prev_li]["end"]))
         is_duet_bar = bool(lines[cur_li].get("duet_track")) or bool(lines[prev_li].get("duet_track"))
-        # Gentle tie-breaking continuity only on tight lines (neural embeddings are already 98-100% accurate per line,
-        # so NEVER over-smooth rapid alternating call-and-response like '我驚你'/'我愛你'!)
-        switch_pen = 0.0 if (dt_gap >= 0.45 or is_duet_bar or prev_li in unison_idxs) else 0.12
-        e0, e1 = _emit_sv(cur_li)
-        for st_cur, em in ((0, e0), (1, e1)):
-            s_stay = dp[t_i - 1, st_cur]
-            s_chg = dp[t_i - 1, 1 - st_cur] - switch_pen
-            if s_stay >= s_chg:
-                dp[t_i, st_cur] = s_stay + em
-                back[t_i, st_cur] = st_cur
-            else:
-                dp[t_i, st_cur] = s_chg + em
-                back[t_i, st_cur] = 1 - st_cur
+        # Gentle continuity inside tight phrases prevents 1-line chorus flicker while preserving crisp switches!
+        switch_pen = 0.0 if (dt_gap >= 0.70 or is_duet_bar) else 0.40
+        em = obs_by_idx.get(cur_li, (0.0, 0.0, -0.8))
+        for st_cur in range(3):
+            best_v = -1e18
+            best_p = 0
+            for st_prev in range(3):
+                val = dp[t_i - 1, st_prev] - (0.0 if st_prev == st_cur else switch_pen) + em[st_cur]
+                if val > best_v:
+                    best_v = val
+                    best_p = st_prev
+            dp[t_i, st_cur] = best_v
+            back[t_i, st_cur] = best_p
 
     best_states = [0] * m_len
-    best_states[-1] = 1 if dp[-1, 1] > dp[-1, 0] else 0
+    best_states[-1] = int(np.argmax(dp[-1]))
     for t_i in range(m_len - 2, -1, -1):
         best_states[t_i] = int(back[t_i + 1, best_states[t_i + 1]])
 
-    role_by_idx: dict[int, str] = {}
-    for t_i in range(m_len):
-        li = seq_idxs[t_i]
-        if li in unison_idxs:
-            role_by_idx[li] = "all"
-        else:
-            role_by_idx[li] = "female" if best_states[t_i] == 1 else "male"
+    state_names = ("male", "female", "all")
+    role_by_idx: dict[int, str] = {seq_idxs[t_i]: state_names[best_states[t_i]] for t_i in range(m_len)}
 
     n_male_v = sum(1 for r in role_by_idx.values() if r == "male")
     n_female_v = sum(1 for r in role_by_idx.values() if r == "female")
+    n_all_v = sum(1 for r in role_by_idx.values() if r == "all")
     n_solo_v = n_male_v + n_female_v
     if min(n_male_v, n_female_v) < max(3, int(n_solo_v * 0.18)):
         return None
@@ -546,9 +575,10 @@ def _infer_untagged_duet_speakers_with_campplus(
         cur_role = role_by_idx.get(idx, cur_role)
         ln["speaker"] = cur_role
     print(
-        f"[Lyrics] CAM++ neural speaker diarization: male={n_male_v}, female={n_female_v}, all={len(unison_idxs)} "
-        f"(rft_l12={rft_stats.get('rft_l1_l2', 0.0):.2f}, core_l12={rft_stats.get('rft_core_l1_l2', 0.0):.2f}, "
-        f"rft_sil={rft_stats.get('rft_sil', 0.0):.3f}, agree={rft_stats.get('rft_agree', 0.0):.2f})",
+        f"[Lyrics] CAM++ neural speaker diarization: male={n_male_v}, female={n_female_v}, all={n_all_v} "
+        f"(c_pure={c_pure:.2f}, w_t={w_t:.2f}, rft_l12={rft_stats.get('rft_l1_l2', 0.0):.2f}, "
+        f"core_l12={rft_stats.get('rft_core_l1_l2', 0.0):.2f}, rft_sil={rft_stats.get('rft_sil', 0.0):.3f}, "
+        f"agree={rft_stats.get('rft_agree', 0.0):.2f})",
         file=sys.stderr,
         flush=True,
     )
