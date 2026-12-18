@@ -5499,14 +5499,17 @@ def _build_ctc_blocks(
     lines: list[dict],
     interlude_gap: float = 3.0,
     max_span_sec: float = 65.0,
+    db20: Optional[np.ndarray] = None,
+    global_thr: Optional[float] = None,
 ) -> list[tuple[list[int], bool]]:
     """Partition lines into monotonic CTC alignment blocks: `(line_indices, is_isolated_backing)`.
 
     1. Isolates simultaneous parenthetical backing vocals (e.g. `（怎判斷我最後結果）`, `(GAME ON)`)
        into their own bounded single-line local windows so overlapping harmony/backing vocals NEVER
        scramble the monotonic Viterbi alignment of lead-vocal lines!
-    2. Splits main-vocal blocks cleanly at instrumental interludes (`gap >= 3.0s`), span ceilings
-       (`> 65s`), and sustained script switches (e.g. English section <-> CJK section).
+    2. Splits main-vocal blocks cleanly at ACOUSTICALLY VERIFIED instrumental interludes (`gap >= 3.0s`
+       that actually contain vocal silence — NEVER splitting across a fake Stage-1 drift gap filled with
+       continuous singing!), span ceilings (`> 65s`), and sustained script switches.
     """
     if not lines:
         return []
@@ -5575,8 +5578,30 @@ def _build_ctc_blocks(
                 if prev_same and nxt_same:
                     script_switch = True
 
+        def _gap_is_real_interlude(t_a: float, t_b: float) -> bool:
+            if db20 is None or global_thr is None or len(db20) == 0:
+                return True
+            f0 = max(0, int((t_a + 0.25) / 0.02))
+            f1 = min(len(db20), int((t_b - 0.25) / 0.02))
+            if f1 <= f0 + 15:
+                return True
+            sil = db20[f0:f1] <= global_thr
+            if float(np.mean(sil)) >= 0.50:
+                return True
+            # Also split if there is a contiguous >= 1.80s (90 frames) silent break inside the gap
+            run = 0
+            for is_s in sil:
+                if is_s:
+                    run += 1
+                    if run >= 90:
+                        return True
+                else:
+                    run = 0
+            return False
+
         span_break = (span > max_span_sec and gap >= 0.55) or (span > 95.0)
-        if gap >= interlude_gap or span_break or script_switch:
+        is_interlude_break = (gap >= interlude_gap) and _gap_is_real_interlude(float(lines[prev_i]["end"]), float(ln["start"]))
+        if is_interlude_break or span_break or script_switch:
             blocks.append((cur, False))
             cur = [idx]
         else:
@@ -6337,6 +6362,119 @@ def _apply_single_line_acoustic_safeguards(
     return out, fixes
 
 
+def _rescue_uncovered_voiced_holes(
+    lines: list[dict],
+    audio_dur: float,
+    db20: np.ndarray,
+    global_thr: float,
+    voice20: np.ndarray,
+    align_single_fn,
+) -> tuple[list[dict], int]:
+    """First-principles Vocal-Mass Conservation across inter-line holes (runs BEFORE M4 duet expansion):
+    When both Stage-1 and Block CTC leave a >=2.2s hole between consecutive lead lines that is filled with
+    sustained harmonically-voiced singing (act>=75%, voiced>=55%, >=1.8s — zero applause/instrumentals!),
+    AND the 1..3 immediately following lines are compressed late relative to the song's median singing pace,
+    re-aligns those 1..3 lines across `[gap_start, run_end]` via syllable-proportional guided local CTC!
+    """
+    if not lines or len(lines) < 4 or len(db20) < 20 or len(voice20) < 20:
+        return lines, 0
+    out = [dict(ln) for ln in lines]
+    paces: list[float] = []
+    for ln in out:
+        syl = estimate_syllable_units(ln.get("text", ""))
+        dur = float(ln["end"]) - float(ln["start"])
+        if syl >= 4.0 and 0.12 <= (dur / syl) <= 1.20:
+            paces.append(dur / syl)
+    if len(paces) < 4:
+        return out, 0
+    med_pace = float(np.median(paces))
+    n_db = len(db20)
+    n_v = len(voice20)
+    rescued = 0
+
+    i = 1
+    while i < len(out):
+        gap_s = float(out[i - 1]["end"])
+        gap_e = float(out[i]["start"])
+        gap = gap_e - gap_s
+        if gap < 2.2 or gap > 14.0:
+            i += 1
+            continue
+        f0 = max(0, int((gap_s + 0.15) / 0.02))
+        f1 = min(n_db, n_v, int((gap_e - 0.15) / 0.02))
+        if f1 - f0 < 90:
+            i += 1
+            continue
+        act_mask = db20[f0:f1] > global_thr
+        voiced_mask = act_mask & (voice20[f0:f1] >= 0.50)
+        act_frac = float(np.mean(act_mask))
+        voiced_frac = float(np.mean(voiced_mask))
+        voiced_sec = float(np.sum(voiced_mask)) * 0.02
+        if act_frac < 0.75 or voiced_frac < 0.55 or voiced_sec < 1.8:
+            i += 1
+            continue
+
+        # Find best following compressed prefix of 1..3 contiguous lines
+        best_k = 0
+        best_err = float("inf")
+        for k in range(1, min(4, len(out) - i + 1)):
+            if k >= 2 and (float(out[i + k - 1]["start"]) - float(out[i + k - 2]["end"])) >= 1.5:
+                break
+            sub = out[i : i + k]
+            tot_syl = sum(max(1.0, estimate_syllable_units(x.get("text", ""))) for x in sub)
+            cur_span = max(0.2, float(sub[-1]["end"]) - float(sub[0]["start"]))
+            new_span = max(0.2, float(sub[-1]["end"]) - (gap_s + 0.08))
+            cur_pace = cur_span / tot_syl
+            new_pace = new_span / tot_syl
+            if cur_pace < 0.78 * med_pace and new_pace <= 1.35 * med_pace:
+                err_new = abs(new_pace - med_pace)
+                err_cur = abs(cur_pace - med_pace)
+                if err_new < err_cur and err_new < best_err:
+                    best_err = err_new
+                    best_k = k
+
+        if best_k <= 0:
+            i += 1
+            continue
+
+        sub = out[i : i + best_k]
+        span_start = gap_s + 0.08
+        span_end = float(sub[-1]["end"])
+        syls = [max(1.0, estimate_syllable_units(x.get("text", ""))) for x in sub]
+        tot_s = float(sum(syls))
+        acc = 0.0
+        realigned: list[dict] = []
+        prev_e_loc = span_start
+        ok_all = True
+        for m in range(best_k):
+            est_s = span_start + (span_end - span_start) * (acc / tot_s)
+            acc += syls[m]
+            est_e = span_start + (span_end - span_start) * (acc / tot_s)
+            win_s = max(span_start, prev_e_loc - 0.10, est_s - 0.65)
+            win_e = min(audio_dur, span_end + 0.25, est_e + 0.65)
+            res_m = align_single_fn(i + m, sub[m], win_s, win_e)
+            if res_m is None:
+                ok_all = False
+                break
+            ln_new = res_m[0]
+            dur_m = float(ln_new["end"]) - float(ln_new["start"])
+            if dur_m < max(0.35, 0.14 * syls[m]):
+                ok_all = False
+                break
+            realigned.append(ln_new)
+            prev_e_loc = float(ln_new["end"])
+
+        if ok_all and len(realigned) == best_k and (float(sub[0]["start"]) - float(realigned[0]["start"])) >= 1.2:
+            for m in range(best_k):
+                out[i + m] = realigned[m]
+            rescued += best_k
+            i += best_k
+        else:
+            i += 1
+
+    return out, rescued
+
+
 def _find_ctc_evacuated_subruns(
     blk: list[int],
     lines: list[dict],
@@ -6501,7 +6639,7 @@ def refine_lines_with_ctc(
         )
     lines = _project_synced_duet_lines_to_1d(work_lines)
 
-    blocks = _build_ctc_blocks(lines)
+    blocks = _build_ctc_blocks(lines, db20=db20, global_thr=global_thr)
     if not blocks:
         return lines, False
 
@@ -6882,6 +7020,14 @@ def refine_lines_with_ctc(
                         evac_rescued += 1
         if evac_rescued > 0:
             out_lines = _enforce_strict_monotonic_bounds(out_lines, first_onset, audio_dur)
+
+        # M2j: Vocal-Mass Conservation across uncovered voiced singing holes BEFORE M4 duet expansion
+        out_lines, hole_rescued = _rescue_uncovered_voiced_holes(
+            out_lines, audio_dur, db20, global_thr, voice20, _align_single_local
+        )
+        if hole_rescued > 0:
+            out_lines = _enforce_strict_monotonic_bounds(out_lines, first_onset, audio_dur)
+
         # M4: Speaker-tag visual anchors + Dual-Track Simultaneous Counterpoint Duet Alignment (runs BEFORE M3 smoothing!)
         def _align_text_local(text_str: str, win_s: float, win_e: float, next_bound_s: float) -> Optional[tuple[list[dict], float, float]]:
             ws_cl = max(0.0, float(win_s))

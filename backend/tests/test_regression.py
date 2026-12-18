@@ -173,7 +173,7 @@ def test_worker_and_separator_invariants() -> None:
     assert "is_cpu_lyrics" in sep_src, "_run_lyrics_worker must scale timeout when running on CPU fallback"
     assert "whisper_ctc_ai" in lw_src and "whisper_qwen3_ai" in lw_src, "Free-transcribe fallback must pass through Stage-2 20ms CTC (with Qwen3 fallback)"
     assert "netease_yrc_verified" in lw_src and "_verify_and_shift_yrc_against_vocals" in lw_src, "Tier 0 NetEase YRC must be acoustically verified before emission"
-    assert "refine_lines_with_ctc" in lw_src and "_build_ctc_blocks(lines)" in lw_src, "Primary Stage-2 must use 20ms CTC with _build_ctc_blocks"
+    assert "refine_lines_with_ctc" in lw_src and "_build_ctc_blocks(lines, db20=db20, global_thr=global_thr)" in lw_src, "Primary Stage-2 must use 20ms CTC with acoustic-verified _build_ctc_blocks"
     assert "is_real_anchor = float(ref.get(\"sim\") or 0.0) > 0.0" in lw_src, "Must never overwrite acoustic alignment of recovered lines with linear placeholders"
     assert "align_chunk, blk_time_map = build_silence_collapsed_audio(" in lw_src, "Live block alignment must compress long guitar-solo/instrumental silences"
     assert "_alignment_needs_live_rematch(aligned, audio_dur, db_profile, step_sec, time_map=time_map, lang=lang)" in lw_src, "Must pass real db_profile + time_map + lang to detect unaligned Song #2 / encores!"
@@ -3363,6 +3363,44 @@ def test_adversarial_pipeline_audit_fixes() -> None:
     wk_src = (ROOT / "backend" / "worker.py").read_text(encoding="utf-8")
     assert "has_trans_risk" not in lw_src, "Layer 1 CC audio-language verification must be unconditional (no heuristic bypass!)"
     assert '"subtitles_urls": yt_sub_urls' in wk_src, "worker.py must persist subtitles_urls for zero-yt-dlp CC track recovery!"
+
+    # Acoustic-verified CTC interlude split: MUST NOT split across a 5.0s active-singing Stage-1 drift gap,
+    # MUST split across a 5.0s genuine silent interlude!
+    gap_lines = [
+        {"start": 10.0, "end": 14.0, "text": "第一句歌詞測試"},
+        {"start": 19.0, "end": 23.0, "text": "第二句歌詞測試"},
+    ]
+    db_active = np.full(1500, -18.0, dtype=np.float32)
+    db_silent_gap = np.full(1500, -18.0, dtype=np.float32)
+    db_silent_gap[int(14.2 / 0.02) : int(18.8 / 0.02)] = -60.0
+    blks_act = lw._build_ctc_blocks(gap_lines, db20=db_active, global_thr=-40.0)
+    blks_sil = lw._build_ctc_blocks(gap_lines, db20=db_silent_gap, global_thr=-40.0)
+    assert len(blks_act) == 1, f"Active singing gap MUST stay in 1 CTC block, got {blks_act}"
+    assert len(blks_sil) == 2, f"Silent interlude MUST split into 2 CTC blocks, got {blks_sil}"
+
+    # Vocal-Mass Conservation voiced-hole recovery: rescues compressed lines after a 5s voiced hole,
+    # ignores unvoiced applause (voice20 < 0.50)!
+    hole_lines = [
+        {"start": 0.0, "end": 4.8, "text": "第一句正常速度歌", "words": []},
+        {"start": 5.0, "end": 9.8, "text": "第二句正常速度歌", "words": []},
+        {"start": 10.0, "end": 14.8, "text": "第三句正常速度歌", "words": []},
+        {"start": 15.0, "end": 19.8, "text": "第四句正常速度歌", "words": []},
+        # 5.0s hole [19.8..24.8] followed by 2 compressed lines [24.8..31.0] (16 syl in 6.2s = 0.39 vs 0.60 med)
+        {"start": 24.8, "end": 28.0, "text": "第五句被推遲歌詞", "words": []},
+        {"start": 28.1, "end": 31.0, "text": "第六句被推遲歌詞", "words": []},
+    ]
+    db_h = np.full(1700, -16.0, dtype=np.float32)
+    v_voiced = np.full(1700, 0.85, dtype=np.float32)
+    v_applause = np.full(1700, 0.20, dtype=np.float32)
+
+    def _mock_align_hole(idx, ln, ws, we):
+        ns, ne = round(ws + 0.1, 2), round(we - 0.1, 2)
+        return ({**ln, "start": ns, "end": ne, "words": lt._even_words_for_line(ln["text"], ns, ne)}, 0.5)
+
+    res_v, cnt_v = lw._rescue_uncovered_voiced_holes(hole_lines, 34.0, db_h, -40.0, v_voiced, _mock_align_hole)
+    res_a, cnt_a = lw._rescue_uncovered_voiced_holes(hole_lines, 34.0, db_h, -40.0, v_applause, _mock_align_hole)
+    assert cnt_v == 2 and res_v[4]["start"] < 21.0, f"Voiced-hole recovery failed: cnt={cnt_v} L4={res_v[4]}"
+    assert cnt_a == 0, f"Unvoiced applause must NEVER trigger voiced-hole recovery: cnt={cnt_a}"
     assert lt._is_collab_duet_title("陳奕迅與王菲 - 因為愛情") is True
     assert lt._is_collab_duet_title("《CHILL CLUB》小肥 / J.Arie《逼得寵物太緊》") is True
     assert lt._is_collab_duet_title("某首歌", yt_channel="Serrini & Jan Curious") is True

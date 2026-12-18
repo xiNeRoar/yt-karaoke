@@ -430,9 +430,9 @@ def _verify_two_singers_residual_rft(
                         rf_core_l1_l2 = float(evc_rf[0] / (evc_rf[1] + 1e-12))
                         if (
                             rf_min_share >= 0.25
-                            and rf_l1_l2 >= 1.65
-                            and rf_core_l1_l2 >= 2.05
-                            and float(rf_sil) >= 0.28
+                            and rf_l1_l2 >= 2.10
+                            and rf_core_l1_l2 >= 2.80
+                            and float(rf_sil) >= 0.32
                             and rf_agree >= 0.80
                         ):
                             stats["rf_l1_l2"] = rf_l1_l2
@@ -548,6 +548,25 @@ def _infer_untagged_duet_speakers_with_campplus(
     f0_1 = [items[k][2] for k in tail1 if items[k][2] is not None and items[k][2] > 0]
     ch_0 = [items[k][3] for k in tail0 if items[k][3] is not None]
     ch_1 = [items[k][3] for k in tail1 if items[k][3] is not None]
+    # Physical Soprano/Belting-Split Guard: if BOTH extremal tails sit in pure female soprano/head-voice
+    # (>=285 Hz, within 2 semitones, zero male chest energy <0.04) AND differ by >=3.0 dB loudness, CAM++
+    # split soft-verse vs loud-chorus of one lead singer (NOT Male vs Female!) -> abstain instead of inverting colors!
+    if f0_0 and f0_1:
+        _m0, _m1 = float(np.median(f0_0)), float(np.median(f0_1))
+        _ch_max = max(
+            float(np.median(ch_0)) if ch_0 else 0.0,
+            float(np.median(ch_1)) if ch_1 else 0.0,
+        )
+        _rms_t0 = float(np.median(rms_arr[tail0]))
+        _rms_t1 = float(np.median(rms_arr[tail1]))
+        if (
+            min(_m0, _m1) >= 285.0
+            and (max(_m0, _m1) / max(1e-6, min(_m0, _m1))) < 1.12
+            and _ch_max < 0.04
+            and abs(_rms_t0 - _rms_t1) >= 3.0
+        ):
+            return None
+
     c0_is_male = True
     if f0_0 and f0_1:
         med0, med1 = float(np.median(f0_0)), float(np.median(f0_1))
