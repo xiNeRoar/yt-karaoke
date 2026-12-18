@@ -3,7 +3,14 @@
 
   const API_BASE = "http://127.0.0.1:18765";
   const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
-  const AUDIO_PATH_RE = /^\/api\/audio\/[A-Za-z0-9_-]{11}\/pure\/(instrumental|vocals)$/;
+  const AUDIO_VER_RE = /^[A-Za-z0-9_.-]{1,48}$/;
+  const AUDIO_PATH_RE = /^\/api\/audio\/[A-Za-z0-9_-]{11}\/pure\/(instrumental|vocals)(?:\?v=[A-Za-z0-9_.-]{1,48})?$/;
+
+  function buildAudioPath(videoId, mode, stem, audioVer = "") {
+    const base = `/api/audio/${videoId}/${mode}/${stem}`;
+    const v = typeof audioVer === "string" ? audioVer.trim() : "";
+    return v && AUDIO_VER_RE.test(v) ? `${base}?v=${v}` : base;
+  }
   const CLIENT_ID = (() => {
     const b = new Uint8Array(6);
     crypto.getRandomValues(b);
@@ -145,6 +152,15 @@
     try {
       const cache = await caches.open(AUDIO_CACHE_NAME);
       const reqUrl = `${API_BASE}${path}`;
+      // Evict older audio_ver entries for the same stem so HQ upgrades replace stale cpu_fast stems cleanly!
+      const basePrefix = reqUrl.split("?")[0];
+      const prevKeys = await cache.keys();
+      for (const k of prevKeys) {
+        const kUrl = k.url || "";
+        if (kUrl !== reqUrl && (kUrl === basePrefix || kUrl.startsWith(`${basePrefix}?`))) {
+          await cache.delete(k);
+        }
+      }
       await cache.put(
         reqUrl,
         new Response(bufCopy, {
@@ -470,11 +486,11 @@
     }
 
     _effectiveSemitones() {
-      // Automatically preserve musical pitch when user slows/speeds YouTube playbackRate (e.g. 0.75x practice)!
+      // Automatically preserve musical pitch when user slows/speeds YouTube playbackRate (e.g. 0.5x..2x practice)!
       const rateComp = this.playbackRate && Math.abs(this.playbackRate - 1.0) > 0.005
         ? -12.0 * Math.log2(this.playbackRate)
         : 0.0;
-      return Math.max(-12, Math.min(12, this.semitones + rateComp));
+      return Math.max(-18, Math.min(18, this.semitones + rateComp));
     }
 
     _updateRouting() {
@@ -523,13 +539,13 @@
       }
     }
 
-    ensureVocalsLoaded() {
+    ensureVocalsLoaded(retryCount = 0) {
       if (!this.ctx || !this.loadedKey || this.vocBuffer) return;
       if (!this._loadedVideoId || !this._loadedMode) return;
       if (this._vocLoadingKey === this.loadedKey) return;
       const key = this.loadedKey;
       const seq = this._loadSeq;
-      const path = `/api/audio/${this._loadedVideoId}/${this._loadedMode}/vocals`;
+      const path = buildAudioPath(this._loadedVideoId, this._loadedMode, "vocals", this._loadedAudioVer || "");
       this._vocLoadingKey = key;
       fetchAudioArrayBuffer(path)
         .then((raw) => this.ctx.decodeAudioData(raw))
@@ -539,15 +555,24 @@
         })
         .catch(() => {
           if (this._vocLoadingKey === key) this._vocLoadingKey = null;
+          // Auto-retry once after a transient download failure when user actively requested guide vocals
+          if (retryCount < 1 && this.vocalVolume > 0.001 && this._loadSeq === seq && this.loadedKey === key) {
+            setTimeout(() => {
+              if (this._loadSeq === seq && this.loadedKey === key && !this.vocBuffer && this.vocalVolume > 0.001) {
+                this.ensureVocalsLoaded(retryCount + 1);
+              }
+            }, 1500);
+          }
         });
     }
 
-    async loadTracks(videoId, mode, onProgress) {
+    async loadTracks(videoId, mode, onProgress, audioVer = "") {
       const seq = ++this._loadSeq;
       if (onProgress) onProgress("載入伴奏中...", 94);
       await this.ensureContext();
       if (seq !== this._loadSeq) return;
-      const key = `${videoId}_${mode}`;
+      const verTag = typeof audioVer === "string" && AUDIO_VER_RE.test(audioVer) ? audioVer : "";
+      const key = verTag ? `${videoId}_${mode}_${verTag}` : `${videoId}_${mode}`;
       if (this.loadedKey === key && this.instBuffer && (this.vocBuffer || this.vocalVolume <= 0.001)) {
         if (!this.vocBuffer) this.ensureVocalsLoaded();
         return;
@@ -555,11 +580,13 @@
 
       if (onProgress) onProgress("載入伴奏中...", 95);
       // Pipeline download -> decode per stem independently (start decoding instrumental the instant IT finishes!)
-      const instBufP = fetchAudioArrayBuffer(`/api/audio/${videoId}/${mode}/instrumental`).then((raw) =>
+      const instPath = buildAudioPath(videoId, mode, "instrumental", verTag);
+      const vocPath = buildAudioPath(videoId, mode, "vocals", verTag);
+      const instBufP = fetchAudioArrayBuffer(instPath).then((raw) =>
         this.ctx.decodeAudioData(raw)
       );
       this._vocLoadingKey = key;
-      const vocBufP = fetchAudioArrayBuffer(`/api/audio/${videoId}/${mode}/vocals`).then((raw) =>
+      const vocBufP = fetchAudioArrayBuffer(vocPath).then((raw) =>
         this.ctx.decodeAudioData(raw)
       );
 
@@ -572,6 +599,7 @@
           this.loadedKey = key;
           this._loadedVideoId = videoId;
           this._loadedMode = mode;
+          this._loadedAudioVer = verTag;
         } finally {
           if (this._vocLoadingKey === key) this._vocLoadingKey = null;
         }
@@ -596,6 +624,7 @@
       this.loadedKey = key;
       this._loadedVideoId = videoId;
       this._loadedMode = mode;
+      this._loadedAudioVer = verTag;
 
       vocBufP
         .then((vocBuf) => {
@@ -604,6 +633,9 @@
         })
         .catch(() => {
           if (this._vocLoadingKey === key) this._vocLoadingKey = null;
+          if (this.vocalVolume > 0.001 && this._loadSeq === seq && this.loadedKey === key) {
+            this.ensureVocalsLoaded(0);
+          }
         });
     }
 
@@ -702,9 +734,6 @@
 
     setSemitones(semi) {
       this.semitones = Math.max(-6, Math.min(6, Math.round(semi)));
-      if (this.pitchWrapper) {
-        this.pitchWrapper.setSemitones(this.semitones);
-      }
       this._updateRouting();
     }
 
@@ -716,6 +745,7 @@
       this.loadedKey = null;
       this._loadedVideoId = null;
       this._loadedMode = null;
+      this._loadedAudioVer = "";
       this._vocLoadingKey = null;
     }
   }
@@ -735,6 +765,7 @@
     deviceMode: "gpu",
     gpuName: "",
     cachedModes: [],
+    audioVer: "",
     cachedVideoIds: new Set(),
     catalogLoaded: false,
     pollTimer: null,
@@ -1366,10 +1397,12 @@
       let wordIdx = 0;
       let elapsedChars = 0;
       let prevSubEnd = start;
+      let carryOverChars = 0;
 
       for (let si = 0; si < subTexts.length; si++) {
         const stxt = subTexts[si];
-        const need = Math.max(1, contentLen(stxt) || nonSpaceLen(stxt));
+        const rawNeed = Math.max(1, contentLen(stxt) || nonSpaceLen(stxt));
+        const need = Math.max(1, rawNeed - carryOverChars);
         const subWords = [];
 
         if (words.length > 0 && wordIdx < words.length) {
@@ -1384,6 +1417,9 @@
             collected += wlen;
             wordIdx++;
           }
+          carryOverChars = Math.max(0, collected - need);
+        } else {
+          carryOverChars = 0;
         }
 
         let subStart;
@@ -1800,13 +1836,24 @@
 
     stopLyricsPolling();
     let inFlight = false;
+    let pollFailCount = 0;
     state.lyricsPollTimer = setInterval(async () => {
       if (inFlight || reqSeq !== lyricsReqSeq || !state.lyricsEnabled || state.videoId !== targetVideoId) return;
       inFlight = true;
       try {
         const stRes = await apiRequest(`/api/lyrics/${targetVideoId}?mode=${targetMode}`);
         if (reqSeq !== lyricsReqSeq || state.videoId !== targetVideoId || !state.lyricsEnabled) return;
-        if (!stRes.ok || !stRes.data) return;
+        if (!stRes.ok || !stRes.data) {
+          pollFailCount++;
+          if (pollFailCount >= 8) {
+            stopLyricsPolling();
+            state.lyricsLoading = false;
+            if (ov) ov.statusEl.textContent = "伺服器連線中斷，請稍後重試";
+            updateUI();
+          }
+          return;
+        }
+        pollFailCount = 0;
         const d = stRes.data;
         if (d.status === "ready" && d.lines) {
           stopLyricsPolling();
@@ -1845,13 +1892,16 @@
     }
   }
 
-  async function activateLoadedTracks(videoId, mode) {
+  async function activateLoadedTracks(videoId, mode, audioVer = "") {
+    const effVer = audioVer || state.audioVer || "";
+    const verTag = typeof effVer === "string" && AUDIO_VER_RE.test(effVer) ? effVer : "";
+    const expectedKey = verTag ? `${videoId}_${mode}_${verTag}` : `${videoId}_${mode}`;
     await engine.loadTracks(videoId, mode, (msg, pct) => {
       if (state.videoId === videoId) setStatus(msg, false, pct);
-    });
+    }, verTag);
     if (state.videoId !== videoId || state.mode !== mode) return;
     const vocRequired = engine.vocalVolume > 0.001;
-    if (engine.loadedKey !== `${videoId}_${mode}` || !engine.instBuffer || (vocRequired && !engine.vocBuffer)) {
+    if (engine.loadedKey !== expectedKey || !engine.instBuffer || (vocRequired && !engine.vocBuffer)) {
       state.busy = false;
       setStatus("音訊載入未完成，請重試", true, 0);
       updateUI();
@@ -1875,6 +1925,7 @@
   function startPollingJob(targetVideoId, targetMode, autoActivate) {
     stopPolling();
     let inFlight = false;
+    let pollFailCount = 0;
 
     const tick = async () => {
       if (inFlight) return;
@@ -1886,16 +1937,29 @@
       try {
         const stRes = await apiRequest(`/api/status/${targetVideoId}?mode=${targetMode}`);
         if (state.videoId !== targetVideoId || state.mode !== targetMode) return;
-        if (!stRes.ok || !stRes.data) return;
+        if (!stRes.ok || !stRes.data) {
+          pollFailCount++;
+          if (pollFailCount >= 8) {
+            stopPolling();
+            state.busy = false;
+            setStatus("伺服器連線中斷，請稍後重試", true, 0);
+            updateUI();
+          }
+          return;
+        }
+        pollFailCount = 0;
         const st = stRes.data;
         state.cachedModes = st.cached_modes || state.cachedModes;
+        if (typeof st.audio_ver === "string" && st.audio_ver) {
+          state.audioVer = st.audio_ver;
+        }
 
         if (st.status === "ready") {
           stopPolling();
           markVideoIdCached(targetVideoId);
           if (autoActivate) {
             try {
-              await activateLoadedTracks(targetVideoId, targetMode);
+              await activateLoadedTracks(targetVideoId, targetMode, st.audio_ver || state.audioVer);
             } catch (e) {
               state.busy = false;
               setStatus(`音訊載入失敗：${e.message}`, true, 0);
@@ -1953,10 +2017,13 @@
       }
 
       const job = res.data;
+      if (typeof job.audio_ver === "string" && job.audio_ver) {
+        state.audioVer = job.audio_ver;
+      }
       if (job.status === "ready") {
         if (!state.cachedModes.includes(targetMode)) state.cachedModes.push(targetMode);
         markVideoIdCached(targetVideoId);
-        await activateLoadedTracks(targetVideoId, targetMode);
+        await activateLoadedTracks(targetVideoId, targetMode, job.audio_ver || state.audioVer);
         return;
       }
 
@@ -2005,6 +2072,7 @@
       if (stRes.ok && stRes.data) {
         const st = stRes.data;
         state.cachedModes = st.cached_modes || [];
+        state.audioVer = typeof st.audio_ver === "string" ? st.audio_ver : "";
         if (state.cachedModes.includes("pure")) {
           markVideoIdCached(targetVideoId);
         }
@@ -2065,7 +2133,7 @@
         type: "button",
         onPointerEnter: () => {
           if (!state.active && !state.busy && state.videoId && state.cachedModes.includes(state.mode)) {
-            prefetchAudioPath(`/api/audio/${state.videoId}/${state.mode}/instrumental`);
+            prefetchAudioPath(buildAudioPath(state.videoId, state.mode, "instrumental", state.audioVer));
           }
         },
         onClick: () => {
@@ -2476,6 +2544,7 @@
       state.lyricsSourceLabel = "";
       disableLyricsOverlay();
       state.cachedModes = [];
+      state.audioVer = "";
       state.videoId = newVideoId;
 
       if (!newVideoId) {

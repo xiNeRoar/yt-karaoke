@@ -11,7 +11,16 @@ from difflib import SequenceMatcher
 from typing import Optional
 
 LIVE_KEYWORDS_RE = re.compile(
-    r"(\blive\b|\bconcert\b|演唱會|演唱会|音樂會|音乐会|現場|现场|\bcover\b|翻唱|\bacoustic\b|\bunplugged\b|\bremix\b|plug\s*dj|\bmedley\b|串燒|\bktv\b|試聽|试听|短版|\bcut\b|\bclip\b|片段|\bmashup\b|組曲|组曲|合集|精選|精选|聯唱|联唱)",
+    r"(\blive\b|\bconcert\b|演唱會|演唱会|音樂會|音乐会|現場|现场|\bcover\b|翻唱|\bacoustic\b|\bunplugged\b|\bremix\b|"
+    r"plug\s*dj|\bmedley\b|串燒|\bktv\b|試聽|试听|短版|\bcut\b|\bclip\b|片段|\bmashup\b|組曲|组曲|合集|精選|精选|聯唱|联唱|"
+    r"\bfirst\s+take\b|\btiny\s+desk\b|\bsession\b|\bbusking\b|彈唱|弹唱|不插電|不插电|聲生不息|声生不息|\bchill\s*club\b|"
+    r"\bsped\s*up\b|\bslowed\b|\bnightcore\b|改詞|改词|惡搞|恶搞|\bparody\b)",
+    re.IGNORECASE,
+)
+
+
+PARODY_OR_ALT_LANG_RE = re.compile(
+    r"(改詞|改词|惡搞|恶搞|\bparody\b|二創|二创|廣東話版|粤语版|國語版|国语版|中文版|日文版|英文版|\bsped\s*up\b|\bslowed\b|\bnightcore\b)",
     re.IGNORECASE,
 )
 
@@ -82,8 +91,23 @@ VERSION_TAG_RE = re.compile(
 
 
 def _is_non_chinese_cjk(text: str) -> bool:
-    """True when text contains Japanese Kana or Korean Hangul (must NEVER be passed through Chinese OpenCC!)."""
-    return bool(re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text or ""))
+    """True when text is genuinely Japanese or Korean (must NEVER be passed through Chinese OpenCC!).
+    Uses script-ratio gating on full songs (>=30 chars) so a single Japanese/Korean loanword inside a
+    40-line Chinese song never disables HK Traditional conversion, while short JP/KR titles/lines stay protected!
+    """
+    s = text or ""
+    if not re.search(r"[\u3040-\u30ff\uac00-\ud7af]", s):
+        return False
+    compact = re.sub(r"[\s\W_]+", "", s)
+    total = max(1, len(compact))
+    kana = len(re.findall(r"[\u3040-\u30ff]", compact))
+    hangul = len(re.findall(r"[\uac00-\ud7af]", compact))
+    if total >= 30:
+        return (kana / total >= 0.03) or (hangul / total >= 0.05)
+    hanzi = len(re.findall(r"[\u4e00-\u9fff]", compact))
+    if hanzi == 0:
+        return True
+    return ((kana + hangul) / total >= 0.15) or ((kana + hangul) >= 2)
 
 
 def to_hk_traditional(text: str) -> str:
@@ -585,6 +609,39 @@ def _line_script_kind(text: str) -> str:
     return "other"
 
 
+def _select_primary_bilingual_idx(
+    group_texts: list[str],
+    preferred_script: str = "",
+    is_ja: bool = False,
+    is_ko: bool = False,
+    is_zh: bool = False,
+) -> int:
+    """Select the single original sung lyric from an N-line (N>=2) stacked/same-timestamp bilingual block
+    (handles 3-line Hangul+Romaji+EN, JA+ZH translations, ZH+EN, KO+EN without concatenating translations!).
+    """
+    if len(group_texts) <= 1:
+        return 0
+    kinds = [_line_script_kind(t) for t in group_texts]
+    pref = (preferred_script or "").lower()
+    if pref == "ja" or is_ja:
+        # Japanese Kana line strictly beats pure-Hanzi Chinese translation or English/Romaji!
+        if "ja" in kinds:
+            return kinds.index("ja")
+        # Pure-Kanji Japanese line still beats English/Korean translation
+        if "zh" in kinds and any(k not in ("ja", "zh") for k in kinds):
+            return kinds.index("zh")
+    elif pref == "ko" or is_ko:
+        if "ko" in kinds:
+            return kinds.index("ko")
+    elif pref == "zh" or is_zh:
+        if "zh" in kinds:
+            return kinds.index("zh")
+    elif pref == "en":
+        if "en" in kinds:
+            return kinds.index("en")
+    return 0
+
+
 def parse_lrc(lrc_text: str) -> list[dict]:
     raw_entries: list[dict] = []
     ts_re = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
@@ -592,6 +649,8 @@ def parse_lrc(lrc_text: str) -> list[dict]:
     bracket_tag_re = re.compile(r"^\s*\[[^\]]{1,24}\]\s*")
     raw_all = ts_re.sub("", lrc_text or "")
     is_non_zh = _is_non_chinese_cjk(raw_all)
+    song_has_ja = bool(re.search(r"[\u3040-\u30ff]", raw_all)) and is_non_zh
+    song_has_ko = bool(re.search(r"[\uac00-\ud7af]", raw_all)) and is_non_zh
     for raw in (lrc_text or "").splitlines():
         s_raw = raw.strip()
         timestamps = ts_re.findall(s_raw)
@@ -623,17 +682,30 @@ def parse_lrc(lrc_text: str) -> list[dict]:
         if len(raw_entries) >= 2 and (raw_entries[1]["start"] - raw_entries[0]["start"]) >= 2.0:
             raw_entries.pop(0)
 
-    # Deduplicate same-timestamp bilingual translation lines (prevents end == start 0.00s lines and EN/JA/KO + ZH pollution!)
-    # Determine primary non-ZH script if bilingual pairs exist
+    def _belongs_to_bilingual_group(base_e: dict, cand_e: dict) -> bool:
+        dt = abs(cand_e["start"] - base_e["start"])
+        if dt < 0.05:
+            return True
+        # Staggered translation tracks (50-149ms offset) ONLY group across DIFFERENT scripts (never merge same-script duets!)
+        if dt < 0.15 and _line_script_kind(cand_e["text"]) != _line_script_kind(base_e["text"]):
+            return True
+        return False
+
+    # Deduplicate same-timestamp / staggered bilingual translation lines (prevents end == start 0.00s lines and EN/JA/KO + ZH pollution!)
     pair_scripts: dict[str, int] = {}
     i_p = 0
     while i_p < len(raw_entries):
         j_p = i_p + 1
-        while j_p < len(raw_entries) and abs(raw_entries[j_p]["start"] - raw_entries[i_p]["start"]) < 0.05:
+        while j_p < len(raw_entries) and _belongs_to_bilingual_group(raw_entries[i_p], raw_entries[j_p]):
             j_p += 1
         if j_p - i_p >= 2:
-            # First line in bilingual LRC is conventionally the original sung lyric
-            k0 = _line_script_kind(raw_entries[i_p]["text"])
+            grp_ks = [_line_script_kind(e["text"]) for e in raw_entries[i_p:j_p]]
+            if song_has_ja and "ja" in grp_ks:
+                k0 = "ja"
+            elif song_has_ko and "ko" in grp_ks:
+                k0 = "ko"
+            else:
+                k0 = grp_ks[0]
             pair_scripts[k0] = pair_scripts.get(k0, 0) + 1
         i_p = j_p
     primary_bilingual = max(pair_scripts, key=pair_scripts.get) if pair_scripts else ""
@@ -643,24 +715,20 @@ def parse_lrc(lrc_text: str) -> list[dict]:
     i_d = 0
     while i_d < len(raw_entries):
         j_d = i_d + 1
-        while j_d < len(raw_entries) and abs(raw_entries[j_d]["start"] - raw_entries[i_d]["start"]) < 0.05:
+        while j_d < len(raw_entries) and _belongs_to_bilingual_group(raw_entries[i_d], raw_entries[j_d]):
             j_d += 1
         group = raw_entries[i_d:j_d]
         if len(group) == 1:
             chosen = group[0]
         else:
-            # Prefer line matching the primary original script (or first non-ZH when bilingual song is EN/JA/KO)
-            chosen = group[0]
-            if primary_bilingual:
-                for g in group:
-                    if _line_script_kind(g["text"]) == primary_bilingual:
-                        chosen = g
-                        break
-            elif is_non_zh:
-                for g in group:
-                    if _line_script_kind(g["text"]) in ("ja", "ko"):
-                        chosen = g
-                        break
+            pick_idx = _select_primary_bilingual_idx(
+                [g["text"] for g in group],
+                preferred_script=primary_bilingual,
+                is_ja=song_has_ja,
+                is_ko=song_has_ko,
+                is_zh=(not is_non_zh and primary_bilingual == "zh"),
+            )
+            chosen = group[pick_idx]
         clean_text = _strip_lyric_question_marks(chosen["text"] if is_non_zh else to_hk_traditional(chosen["text"]))
         if clean_text:
             sp_only_lrc = _extract_standalone_speaker_prefix(clean_text)
@@ -801,12 +869,12 @@ _DUET_DRAMA_OR_SHOW_BRACKET_RE = re.compile(
 )
 
 
-def _is_collab_duet_title(title_hint: str, yt_artist: str = "") -> bool:
-    """Detect explicit multi-artist collaboration metadata across CJK & Western titles
-    (e.g. 'MC 張天賦 X Chantel 姚焯菲', '張學友 & 梅艷芳', 'Lady Gaga, Bruno Mars - Die With A Smile'),
-    strictly isolating artist clauses so solo titles like 'Phil Lam – 高山低谷 / THE FIRST TAKE',
-    '陳蕾 - 窮人的薔薇/ 以正義之名', '(TVB電視劇 洗冤錄1&2 主題曲)', or 'Sam Smith - Dancing With A Stranger'
-    NEVER false-match!
+def _is_collab_duet_title(title_hint: str, yt_artist: str = "", yt_channel: str = "") -> bool:
+    """Detect explicit multi-artist collaboration metadata (2..5 singers) across CJK & Western titles
+    (e.g. 'MC 張天賦 X Chantel 姚焯菲', '張學友 & 梅艷芳', 'Lady Gaga, Bruno Mars - Die With A Smile',
+    '林家謙 x 鄧小巧 x 馮允謙', '陳奕迅+王菲'), strictly isolating artist clauses so solo titles like
+    'Phil Lam – 高山低谷 / THE FIRST TAKE', '陳蕾 - 窮人的薔薇/ 以正義之名',
+    '(TVB電視劇 洗冤錄1&2 主題曲)', or 'Sam Smith - Dancing With A Stranger' NEVER false-match!
     """
     t_raw = (title_hint or "").strip()
     t_clean = _DUET_DRAMA_OR_SHOW_BRACKET_RE.sub(" ", t_raw).strip()
@@ -817,16 +885,16 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "") -> bool:
         c = (cl or "").strip()
         if not c or len(c) < 3:
             return False
-        # Reject R&B or digit-adjacent '&' (e.g. '1&2')
-        c_no_rnb = re.sub(r"\bR\s*&\s*B\b|\d+\s*[&＆x×/]\s*\d+", " ", c, flags=re.IGNORECASE)
+        # Reject R&B or digit-adjacent '&' / '+' (e.g. '1&2', 'A+B')
+        c_no_rnb = re.sub(r"\bR\s*&\s*B\b|\d+\s*[&＆x×/+＋]\s*\d+", " ", c, flags=re.IGNORECASE)
         sep_pats = (
-            (r"\s+(?:x|×|with)\s+", r"\s*[×&＆、/]\s*", r"\s*[,，]\s*")
+            (r"\s+(?:x|×|with)\s+", r"\s*[×&＆、/+＋]\s*", r"\s*[,，]\s*", r"(?<=[\u4e00-\u9fff])[xX](?=[\u4e00-\u9fff])")
             if allow_slash_comma
-            else (r"\s+(?:x|×|with)\s+", r"\s*[×&＆、]\s*")
+            else (r"\s+(?:x|×|with)\s+", r"\s*[×&＆、+＋]\s*", r"(?<=[\u4e00-\u9fff])[xX](?=[\u4e00-\u9fff])")
         )
         for sep_pat in sep_pats:
             parts = [p.strip() for p in re.split(sep_pat, c_no_rnb, flags=re.IGNORECASE) if p.strip()]
-            if len(parts) == 2 and all(2 <= len(p) <= 32 for p in parts):
+            if 2 <= len(parts) <= 5 and all(2 <= len(p) <= 48 for p in parts):
                 # Deduplicate Topic-channel doubled artist credits (e.g. 'LUV TOWN, LUV TOWN')!
                 norm_parts = {_norm_lyrics_cmp(p) for p in parts if _norm_lyrics_cmp(p)}
                 if len(norm_parts) < 2:
@@ -835,10 +903,10 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "") -> bool:
                     # Reject series/format suffixes such as 'THE FIRST TAKE' or 'Official MV'
                     if not any(re.search(r"\b(?:first\s+take|live|mv|official|concert|ost|karaoke)\b", p, re.I) for p in parts):
                         return True
-        # Space-separated pair of distinct 2-3 char CJK artist names strictly inside an isolated artist clause
-        # (e.g. '彭羚 容祖兒 - 心淡', '陳奕迅 楊千嬅 - 其實我記得')!
+        # Space-separated or '和'/'與' pair of distinct 2-3 char CJK artist names strictly inside an isolated artist clause
+        # (e.g. '彭羚 容祖兒 - 心淡', '陳奕迅與王菲 - 因為愛情')!
         if allow_slash_comma:
-            m_cjk_pair = re.fullmatch(r"([\u4e00-\u9fff]{2,3})\s+([\u4e00-\u9fff]{2,3})", c)
+            m_cjk_pair = re.fullmatch(r"([\u4e00-\u9fff]{2,3})(?:\s+|[和與与])([\u4e00-\u9fff]{2,3})", c)
             if m_cjk_pair:
                 p1, p2 = m_cjk_pair.group(1), m_cjk_pair.group(2)
                 if p1 != p2 and not any(
@@ -851,6 +919,10 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "") -> bool:
     artist_clauses: list[tuple[str, bool]] = []
     if yt_artist and yt_artist.strip():
         artist_clauses.append((yt_artist.strip(), True))
+    if yt_channel and yt_channel.strip():
+        ch_c = re.sub(r"\s*-\s*Topic\s*$", "", yt_channel.strip(), flags=re.IGNORECASE).strip()
+        if ch_c and not re.search(r"(?:tvb|viutv|warner|universal|sony|eeg|records|music|channel|官方|頻道)", ch_c, re.IGNORECASE):
+            artist_clauses.append((ch_c, False))
 
     # 1) Explicit 'by <artists>' clause (e.g. '《相愛很難》 by 梅艷芳、張學友 ( Anita Mui / Jacky Cheung )')
     m_by = re.search(r"\bby\s+([^()（）\[\]【】|｜]+)", t_clean, re.IGNORECASE)
@@ -860,7 +932,11 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "") -> bool:
     # 2) Leading artist clause before title delimiter (' - ', ' – ', ' — ', '《', '「', '『')
     m_head = re.split(r"\s[-—–]\s|[《「『]", t_clean, maxsplit=1)
     if len(m_head) >= 2 and m_head[0].strip():
-        artist_clauses.append((m_head[0].strip(), True))
+        head_raw = m_head[0].strip()
+        for pipe_seg in re.split(r"[|｜]+", head_raw):
+            ps = pipe_seg.strip()
+            if len(ps) >= 3:
+                artist_clauses.append((ps, True))
     elif len(m_head) == 1:
         # No explicit artist-title delimiter: inspect stripped title directly ONLY for explicit artist separators
         artist_clauses.append((t_clean, False))
@@ -870,9 +946,12 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "") -> bool:
     #    'Sam Smith - Dancing With A Stranger' are never scanned as artist clauses!
     if re.search(r"[《》「」『』]", t_clean):
         for outside_seg in re.split(r"《[^《》]*》|「[^「」]*」|『[^『』]*』", t_clean):
-            os_s = outside_seg.strip()
-            if len(os_s) >= 4:
-                artist_clauses.append((os_s, False))
+            for sub_seg in re.split(r"[|｜]+", outside_seg):
+                os_s = sub_seg.strip()
+                if 4 <= len(os_s) <= 64:
+                    # Allow '/' and ',' on clean short artist sub-segments outside book brackets (e.g. '《CHILL CLUB》A / B《歌名》')
+                    allow_sc = (len(os_s) <= 44 and not re.search(r"[!！?？。；;]", os_s))
+                    artist_clauses.append((os_s, allow_sc))
 
     return any(_clause_has_multi_artists(cl, allow_sc) for cl, allow_sc in artist_clauses)
 

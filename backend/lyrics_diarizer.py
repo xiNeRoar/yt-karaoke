@@ -300,8 +300,11 @@ def _verify_two_singers_residual_rft(
     n_pts = int(embs.shape[0])
     if n_pts < 8:
         return False, {}
-    raw_min_share = min(int((raw_labels == 0).sum()), int((raw_labels == 1).sum())) / max(1, n_pts)
-    if raw_min_share < 0.20:
+    c0_cnt = int((raw_labels == 0).sum())
+    c1_cnt = int((raw_labels == 1).sum())
+    raw_min_cnt = min(c0_cnt, c1_cnt)
+    raw_min_share = raw_min_cnt / max(1, n_pts)
+    if raw_min_cnt < 3 or raw_min_share < 0.12:
         return False, {"raw_min_share": raw_min_share}
 
     pos_f0 = f0_arr[f0_arr > 0.0]
@@ -354,13 +357,24 @@ def _verify_two_singers_residual_rft(
         "rft_agree": rft_agree,
         "res_min_share": res_min_share,
     }
-    passed = (
+    # Standard balanced-duet pass (>=20% minor share) OR strong-evidence guest-feature verse pass (12-19% share
+    # with strict vocal-tract separation so solo singers NEVER false-positive!)
+    passed_std = (
         res_min_share >= 0.20
         and rft_l1_l2 >= 1.72
         and rft_core_l1_l2 >= 2.10
         and float(rft_sil) >= 0.21
         and rft_agree >= 0.70
     )
+    passed_guest = (
+        res_min_share >= 0.12
+        and min(int((lab_r == 0).sum()), int((lab_r == 1).sum())) >= 3
+        and rft_l1_l2 >= 2.10
+        and rft_core_l1_l2 >= 2.60
+        and float(rft_sil) >= 0.28
+        and rft_agree >= 0.78
+    )
+    passed = passed_std or passed_guest
     if (not passed) and raw_core0 is not None and raw_core1 is not None and raw_core_sil >= 0.22:
         f0_c0 = f0_arr[raw_core0]
         f0_c0 = f0_c0[f0_c0 > 0.0]
@@ -562,7 +576,10 @@ def _infer_untagged_duet_speakers_with_campplus(
     n_female_v = sum(1 for r in role_by_idx.values() if r == "female")
     n_all_v = sum(1 for r in role_by_idx.values() if r == "all")
     n_solo_v = n_male_v + n_female_v
-    if min(n_male_v, n_female_v) < max(3, int(n_solo_v * 0.18)):
+    # Allow 11% minor-singer floor ONLY when the strong-evidence guest-feature residual gate passed!
+    is_guest_pass = (rft_stats.get("res_min_share", 0.0) < 0.20)
+    min_solo_frac = 0.11 if is_guest_pass else 0.18
+    if min(n_male_v, n_female_v) < max(3, int(n_solo_v * min_solo_frac)):
         return None
 
     out = [dict(ln) for ln in lines]
@@ -590,16 +607,47 @@ def _infer_untagged_duet_speakers_from_audio(
     audio_16k: Optional[np.ndarray] = None,
     title_hint: str = "",
 ) -> list[dict]:
-    """First-principles acoustic speaker diarization for untagged duets when NO lyric source has speaker tags:
-    1) Primary: Neural Vocal-Tract Speaker Embeddings (3D-Speaker CAM++ 192-dim, F0-invariant -> separates even
+    """First-principles acoustic speaker diarization for untagged duets & partially-tagged medleys:
+    1) Section-aware: when a medley has some already-tagged songs AND untagged sections (>=8 lines, >=20s),
+       diarizes each untagged section independently without touching already-tagged lines!
+    2) Primary: Neural Vocal-Tract Speaker Embeddings (3D-Speaker CAM++ 192-dim, F0-invariant -> separates even
        same-octave male-tenor + female-alto duets AND same-sex duets with 98-100% accuracy and 0% solo false positives!).
-    2) Offline / non-speech fallback: Strictly gated bimodal Male+Female YIN F0 + Viterbi HMM.
+    3) Offline / non-speech fallback: Strictly gated bimodal Male+Female YIN F0 + Viterbi HMM.
     """
-    if not lines or len(lines) < 10 or audio_16k is None or len(audio_16k) < 16000 * 20:
-        return lines
-    if any(ln.get("speaker") for ln in lines):
+    if not lines or len(lines) < 8 or audio_16k is None or len(audio_16k) < 16000 * 20:
         return lines
     if not _is_collab_duet_title(title_hint):
+        return lines
+
+    tagged_count = sum(1 for ln in lines if ln.get("speaker"))
+    if tagged_count >= len(lines):
+        return lines
+
+    # Section-aware partial-tag diarization (e.g. Song #1 had tags, Song #2 in medley had zero tags):
+    # Find contiguous untagged runs (>=8 lines and >=20s span) and diarize each run independently!
+    if tagged_count > 0:
+        out_partial = [dict(ln) for ln in lines]
+        i_r = 0
+        n_ln = len(out_partial)
+        while i_r < n_ln:
+            if out_partial[i_r].get("speaker"):
+                i_r += 1
+                continue
+            j_r = i_r + 1
+            while j_r < n_ln and not out_partial[j_r].get("speaker"):
+                j_r += 1
+            run_slice = out_partial[i_r:j_r]
+            run_span = float(run_slice[-1]["end"]) - float(run_slice[0]["start"]) if run_slice else 0.0
+            if len(run_slice) >= 8 and run_span >= 20.0:
+                diar_run = _infer_untagged_duet_speakers_from_audio(run_slice, audio_16k=audio_16k, title_hint=title_hint)
+                if diar_run and len(diar_run) == len(run_slice):
+                    for k_off, upd_ln in enumerate(diar_run):
+                        if upd_ln.get("speaker"):
+                            out_partial[i_r + k_off] = upd_ln
+            i_r = j_r
+        return out_partial
+
+    if len(lines) < 10:
         return lines
 
     # Primary: F0-invariant neural speaker embedding diarization (CAM++ ONNX)

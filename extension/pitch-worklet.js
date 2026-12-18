@@ -7,8 +7,8 @@ class KaraokePitchProcessor extends AudioWorkletProcessor {
       {
         name: "semitones",
         defaultValue: 0,
-        minValue: -12,
-        maxValue: 12,
+        minValue: -18,
+        maxValue: 18,
         automationRate: "k-rate",
       },
     ];

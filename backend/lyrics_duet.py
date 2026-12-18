@@ -985,7 +985,7 @@ def _normalize_duet_speakers_and_clean_text(
         elif (
             k in _DUET_ALL_KEYS
             or (has_mf_pair and k in ("d", "t", "a", "c"))
-            or (k in ("d", "t") and len(seen_keys) >= 3 and k not in compound_solo_parts and not compound_all_keys)
+            or (k in ("d", "t") and len(seen_keys) == 3 and k not in compound_solo_parts and not compound_all_keys)
         ):
             role_map[k] = "all"
         else:
@@ -993,7 +993,7 @@ def _normalize_duet_speakers_and_clean_text(
 
     if unknown_keys:
         f0_assigned = False
-        if len(unknown_keys) == 2 and audio_16k is not None and len(audio_16k) >= 16000 * 5:
+        if len(unknown_keys) >= 2 and audio_16k is not None and len(audio_16k) >= 16000 * 5:
             pitches: dict[str, list[float]] = {uk: [] for uk in unknown_keys}
             chest_ratios: dict[str, list[float]] = {uk: [] for uk in unknown_keys}
             cur_u = ""
@@ -1014,30 +1014,47 @@ def _normalize_duet_speakers_and_clean_text(
                     ch_r = _estimate_segment_chest_ratio(audio_16k, s_u, e_u)
                     if ch_r is not None:
                         chest_ratios[ku].append(ch_r)
-            k0, k1 = unknown_keys[0], unknown_keys[1]
-            if pitches[k0] and pitches[k1]:
-                m0, m1 = float(np.median(pitches[k0])), float(np.median(pitches[k1]))
-                lo_f, hi_f = min(m0, m1), max(m0, m1)
-                # 1) Primary: >= 2.0 semitones median register separation (2^(2/12) = 1.122)
-                if lo_f > 0 and (hi_f / lo_f) >= 1.12:
-                    role_map[k0] = "male" if m0 < m1 else "female"
-                    role_map[k1] = "female" if m0 < m1 else "male"
-                    f0_assigned = True
-                else:
-                    # 2) Same-octave tenor/alto tiebreaker: lower-register floor p25(F0) or chest-band energy (80-235 Hz)
-                    p25_0 = float(np.percentile(pitches[k0], 25))
-                    p25_1 = float(np.percentile(pitches[k1], 25))
-                    lo_p25, hi_p25 = min(p25_0, p25_1), max(p25_0, p25_1)
-                    if lo_p25 > 0 and (hi_p25 / lo_p25) >= 1.10:
-                        role_map[k0] = "male" if p25_0 < p25_1 else "female"
-                        role_map[k1] = "female" if p25_0 < p25_1 else "male"
+            if len(unknown_keys) == 2:
+                k0, k1 = unknown_keys[0], unknown_keys[1]
+                if pitches[k0] and pitches[k1]:
+                    m0, m1 = float(np.median(pitches[k0])), float(np.median(pitches[k1]))
+                    lo_f, hi_f = min(m0, m1), max(m0, m1)
+                    # 1) Primary: >= 2.0 semitones median register separation (2^(2/12) = 1.122)
+                    if lo_f > 0 and (hi_f / lo_f) >= 1.12:
+                        role_map[k0] = "male" if m0 < m1 else "female"
+                        role_map[k1] = "female" if m0 < m1 else "male"
                         f0_assigned = True
-                    elif chest_ratios[k0] and chest_ratios[k1]:
-                        c0, c1 = float(np.median(chest_ratios[k0])), float(np.median(chest_ratios[k1]))
-                        if max(c0, c1) >= max(0.04, min(c0, c1) * 1.50):
-                            role_map[k0] = "male" if c0 > c1 else "female"
-                            role_map[k1] = "female" if c0 > c1 else "male"
+                    else:
+                        # 2) Same-octave tenor/alto tiebreaker: lower-register floor p25(F0) or chest-band energy (80-235 Hz)
+                        p25_0 = float(np.percentile(pitches[k0], 25))
+                        p25_1 = float(np.percentile(pitches[k1], 25))
+                        lo_p25, hi_p25 = min(p25_0, p25_1), max(p25_0, p25_1)
+                        if lo_p25 > 0 and (hi_p25 / lo_p25) >= 1.10:
+                            role_map[k0] = "male" if p25_0 < p25_1 else "female"
+                            role_map[k1] = "female" if p25_0 < p25_1 else "male"
                             f0_assigned = True
+                        elif chest_ratios[k0] and chest_ratios[k1]:
+                            c0, c1 = float(np.median(chest_ratios[k0])), float(np.median(chest_ratios[k1]))
+                            if max(c0, c1) >= max(0.04, min(c0, c1) * 1.50):
+                                role_map[k0] = "male" if c0 > c1 else "female"
+                                role_map[k1] = "female" if c0 > c1 else "male"
+                                f0_assigned = True
+            else:
+                # 3+ named singers (trios / ensemble tracks): classify every singer individually via acoustic F0 register!
+                med_f0_by_k = {uk: float(np.median(pitches[uk])) for uk in unknown_keys if pitches[uk]}
+                if len(med_f0_by_k) >= 2:
+                    lo_f = min(med_f0_by_k.values())
+                    hi_f = max(med_f0_by_k.values())
+                    # Use natural male/female register split (~235 Hz) bounded by the observed ensemble range
+                    if lo_f > 0 and (hi_f / lo_f) >= 1.15:
+                        split_hz = min(255.0, max(205.0, float(np.sqrt(lo_f * hi_f))))
+                        for idx_u, uk in enumerate(unknown_keys):
+                            mf = med_f0_by_k.get(uk)
+                            if mf is not None:
+                                role_map[uk] = "male" if mf < split_hz else "female"
+                            else:
+                                role_map[uk] = "male" if (idx_u % 2 == 0) else "female"
+                        f0_assigned = True
         if not f0_assigned:
             if len(unknown_keys) == 2 and ("m" in unknown_keys or "f" in unknown_keys):
                 for uk in unknown_keys:

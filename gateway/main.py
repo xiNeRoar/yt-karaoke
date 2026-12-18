@@ -1000,6 +1000,9 @@ def get_status(video_id: str, mode: Literal["pure"] = "pure"):
     _validate_vid(video_id)
     if gw.has_song(video_id, mode):
         meta = gw.get_song_meta(video_id, mode)
+        q_tier = meta.get("quality_tier") or "gpu_hq"
+        c_ts = int(float(meta.get("created_at") or 0))
+        audio_ver = f"{q_tier}_{c_ts}" if c_ts > 0 else q_tier
         return {
             "video_id": video_id,
             "mode": mode,
@@ -1008,6 +1011,8 @@ def get_status(video_id: str, mode: Literal["pure"] = "pure"):
             "stage_text": "已就緒，隨時可以開唱",
             "title": meta.get("title", ""),
             "duration": meta.get("duration", 0),
+            "quality_tier": q_tier,
+            "audio_ver": audio_ver,
             "cached": True,
             "cached_modes": [mode],
         }

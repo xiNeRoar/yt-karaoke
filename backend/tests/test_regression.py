@@ -1191,7 +1191,7 @@ def test_question_mark_sanitization_ui_and_security_invariants() -> None:
     assert bg_src.count("sender.id !== chrome.runtime.id") >= 2, "background.js must verify sender.id on both onMessage and onConnect!"
     assert "isSafeApiPath" in bg_src and "/api/admin/" in bg_src and "/api/internal/" in bg_src
     assert 'method === "POST" ? "POST" : "GET"' in bg_src and "CATALOG_GET_IDS" in bg_src
-    assert r"/^\/api\/audio\/[A-Za-z0-9_-]{11}\/pure\/(instrumental|vocals)$/" in bg_src
+    assert r"/^\/api\/audio\/[A-Za-z0-9_-]{11}\/pure\/(instrumental|vocals)(?:\?v=[A-Za-z0-9_.-]{1,48})?$/" in bg_src
     assert 'rel = "noopener noreferrer"' in popup_src and "validVidRe" in popup_src and "encodeURIComponent" in popup_src
     ver_parts = tuple(int(x) for x in str(manifest_data.get("version") or "0.0.0").split("."))
     assert ver_parts >= (1, 3, 2), f"Expected extension version >= 1.3.2, got {manifest_data.get('version')}"
@@ -3240,7 +3240,9 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     # channel='Yatfung 林一峰') AND blocks cross-script fail-open when audio is CJK vs English homonym DB hit!
     ch_cands = lw._clean_channel_artist_candidates("Yatfung 林一峰")
     assert "林一峰" in ch_cands and "Yatfung" in ch_cands, f"Bilingual channel split failed: {ch_cands}"
-    assert lw._clean_channel_artist_candidates("Universal Music Official") == ["Universal Music"]
+    assert lw._clean_channel_artist_candidates("Eason Chan Official") == ["Eason Chan"]
+    assert lw._clean_channel_artist_candidates("Universal Music Official") == []
+    assert lw._clean_channel_artist_candidates("Warner Music Hong Kong") == []
     q_ch = lw._extract_query_candidates("The Best is Yet to Come", channel="Yatfung 林一峰")
     assert any("林一峰" in q and "The Best is Yet to Come" in q for q in q_ch), f"Channel artist missing from queries: {q_ch}"
     sc_lin = lw._track_matches_title(
@@ -3276,6 +3278,108 @@ def test_zero_uncovered_singing_structural_invariants() -> None:
     print("[PASS] Zero-uncovered-singing, Modular DAG, Tier-1/2 Unified 1D Projection, 5-Axis Residual CAM++, Voicing Tail Gate, M2i Phoneme Gate, Admin Duration Limit & Silent-Ghost Guard")
 
 
+def test_adversarial_pipeline_audit_fixes() -> None:
+    """First-principles regression suite locking ALL Batch 1 (P0) & Batch 2 (P1/P2) structural audit fixes."""
+    import numpy as np
+    import lyrics_text as lt
+    import lyrics_worker as lw
+    import lyrics_duet as ld
+
+    # 1) P0-1 Audio-grounded subtitle language compatibility
+    assert lw._lang_codes_compatible("zh", "yue") is True
+    assert lw._lang_codes_compatible("en", "en-US") is True
+    assert lw._lang_codes_compatible("en", "yue") is False
+    assert lw._lang_codes_compatible("zh", "ja") is False
+    assert lw._lang_codes_compatible("ko", "zh") is False
+    en_cc = [{"start": 1.0, "end": 4.0, "text": "Hold my hand tonight and never let go"}]
+    zh_cc = [{"start": 1.0, "end": 4.0, "text": "假使抱著你拳頭 難道要緊握不放手"}]
+    assert lw._sub_lang_matches_audio_lang("en", en_cc, "yue") is False
+    assert lw._sub_lang_matches_audio_lang("zh-HK", zh_cc, "en") is False
+    assert lw._sub_lang_matches_audio_lang("zh-HK", zh_cc, "yue") is True
+
+    # 2) P0-2 Divergent Cantonese vs Mandarin sibling scoring + expanded LIVE_KEYWORDS_RE & PARODY_OR_ALT_LANG_RE
+    canto_k = ["我以為要是唱得用心良苦", "你總會對我多點在乎", "我以為雖然愛情已成往事", "千言萬語說出來可以互相安撫"]
+    mando_k = ["我想唱一首歌給我們祝福", "唱完了我會一個人住", "我願意試著了解從此以後", "擁擠的房間一個人的心有多孤獨"]
+    probe_canto = [{"text": "我以為要是唱得用心良苦"}, {"text": "千言萬語說出來可以互相安撫"}]
+    ok_c, st_c = lw._probe_matches_official_lyrics(probe_canto, canto_k)
+    ok_m, st_m = lw._probe_matches_official_lyrics(probe_canto, mando_k)
+    assert ok_c and not ok_m and st_c["score"] > st_m["score"] + 0.3, f"Sibling disambiguation failed: {st_c} vs {st_m}"
+    for lv_t in ("Phil Lam / THE FIRST TAKE", "CHILL CLUB 現場", "夜曲 Sped Up", "孤勇者 改詞版", "結他彈唱"):
+        assert lt.LIVE_KEYWORDS_RE.search(lv_t), f"LIVE_KEYWORDS_RE missed: {lv_t}"
+    assert lt.PARODY_OR_ALT_LANG_RE.search("陳奕迅 十年 廣東話版")
+
+    # 3) P0-3 Japanese Kanji compound pykakasi Hepburn romanization (NEVER Mandarin pypinyin on Japanese songs!)
+    valid_fa = set("abcdefghijklmnopqrstuvwxyz'")
+    ja_pairs = lw._tokenize_and_romanize_line_for_ctc("今日の世界は大人", valid_fa, is_ja=True)
+    ja_roms = " ".join(r for _, r in ja_pairs)
+    assert "kyou" in ja_roms and "sekai" in ja_roms and "otona" in ja_roms, f"Japanese Kanji compound reading failed: {ja_pairs}"
+    assert "jin" not in ja_roms and "shi" not in ja_roms, f"Mandarin pypinyin leaked into Japanese CTC: {ja_pairs}"
+    zh_pairs = lw._tokenize_and_romanize_line_for_ctc("今日世界", valid_fa, is_ja=False)
+    assert [r for _, r in zh_pairs] == ["jin", "ri", "shi", "jie"], f"Chinese CTC romanization regressed: {zh_pairs}"
+
+    # 4) P0-4 General N-line bilingual cleaner (3-line Hangul+Romaji+EN, JA+ZH) & staggered LRC
+    assert lt._select_primary_bilingual_idx(["사랑해요", "saranghaeyo", "I love you"], is_ko=True) == 0
+    assert lt._select_primary_bilingual_idx(["I love you", "saranghaeyo", "사랑해요"], is_ko=True) == 2
+    assert lt._select_primary_bilingual_idx(["中文翻譯這世界", "この世界を抱きしめて"], is_ja=True) == 1
+    staggered_lrc = (
+        "[00:10.00]この世界を抱きしめて\n"
+        "[00:10.10]擁抱這個世界\n"
+        "[00:15.00]夜空に光る星\n"
+        "[00:15.09]夜空中閃耀的星\n"
+    )
+    parsed_stg = lt.parse_lrc(staggered_lrc)
+    assert len(parsed_stg) == 2 and all("擁抱" not in x["text"] and "閃耀" not in x["text"] for x in parsed_stg), parsed_stg
+
+    # 5) P2-6 Ratio-based _is_non_chinese_cjk: single loanword in 40-line Chinese song MUST NOT disable OpenCC s2hk!
+    zh_with_loan = ["我们一起走过风雨里说声再见"] * 20 + ["说一声ありがとう然后继续前行"] + ["回忆里都是你的笑容和温暖"] * 19
+    assert lt._is_non_chinese_cjk("\n".join(zh_with_loan)) is False
+    cleaned_loan = lt.clean_lyric_lines(zh_with_loan)
+    assert cleaned_loan[0].startswith("我們一起走過風雨") and "们" not in cleaned_loan[0] and "过" not in cleaned_loan[0], f"Single loanword disabled HK Traditional conversion: {cleaned_loan[0]}"
+    assert lt._is_non_chinese_cjk("夜に駆ける 沈むように溶けてゆくように") is True
+
+    # 6) P0-5 Single-segment cross-script rejection & unbiased probe contract
+    ok_1seg, _ = lw._probe_matches_official_lyrics(
+        [{"text": "假使抱著你拳頭難道要緊握不放手永遠有一個吻未嘗"}],
+        ["I light the fire you pour the wine", "You tell me you will always be mine"],
+    )
+    assert not ok_1seg, "Single-segment CJK vocal probe vs English official lyrics must reject!"
+
+    # 7) P1-2 Multi-singer collaboration title (3+ singers, +, 和/與, duo channel) & 3+ singer F0 resolution
+    assert lt._is_collab_duet_title("林家謙 x 鄧小巧 x 馮允謙 - 某種老朋友") is True
+    assert lt._is_collab_duet_title("陳奕迅+王菲 - 因為愛情") is True
+    assert lt._is_collab_duet_title("陳奕迅與王菲 - 因為愛情") is True
+    assert lt._is_collab_duet_title("《CHILL CLUB》小肥 / J.Arie《逼得寵物太緊》") is True
+    assert lt._is_collab_duet_title("某首歌", yt_channel="Serrini & Jan Curious") is True
+    assert lt._is_collab_duet_title("某首歌", yt_channel="Warner Music & Records") is False
+
+    sr = 16000
+    t_tri = np.arange(sr * 12, dtype=np.float32) / sr
+    y_tri = np.zeros_like(t_tri)
+    y_tri[sr * 1 : sr * 4] = 0.3 * np.sin(2.0 * np.pi * 155.0 * t_tri[sr * 1 : sr * 4])  # Male 1 (155 Hz)
+    y_tri[sr * 4 : sr * 7] = 0.3 * np.sin(2.0 * np.pi * 170.0 * t_tri[sr * 4 : sr * 7])  # Male 2 (170 Hz)
+    y_tri[sr * 7 : sr * 10] = 0.3 * np.sin(2.0 * np.pi * 330.0 * t_tri[sr * 7 : sr * 10])  # Female (330 Hz)
+    trio_lines = [
+        {"start": 1.0, "end": 4.0, "text": "Edan: 第一句男聲獨唱", "words": lt._even_words_for_line("第一句男聲獨唱", 1.0, 4.0)},
+        {"start": 4.0, "end": 7.0, "text": "Anson: 第二句男聲獨唱", "words": lt._even_words_for_line("第二句男聲獨唱", 4.0, 7.0)},
+        {"start": 7.0, "end": 10.0, "text": "Jace: 第三句女聲獨唱", "words": lt._even_words_for_line("第三句女聲獨唱", 7.0, 10.0)},
+    ]
+    trio_norm = ld._normalize_duet_speakers_and_clean_text(trio_lines, audio_16k=y_tri)
+    assert [x.get("speaker") for x in trio_norm] == ["male", "male", "female"], f"3-singer F0 resolution failed: {trio_norm}"
+
+    # 8) P1-1, P1-4, P2-1..P2-5 Source contracts across separator, gateway, and extension
+    sep_src = (ROOT / "backend" / "separator.py").read_text(encoding="utf-8")
+    gw_src = (ROOT / "gateway" / "main.py").read_text(encoding="utf-8")
+    ext_src = (ROOT / "extension" / "content.js").read_text(encoding="utf-8")
+    bg_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
+    pw_src = (ROOT / "extension" / "pitch-worklet.js").read_text(encoding="utf-8")
+    assert 'download_file(video_id, mode, "instrumental.mp3"' in sep_src, "Drive instrumental.mp3 parity missing!"
+    assert '"audio_ver": audio_ver' in sep_src and '"audio_ver": audio_ver' in gw_src, "audio_ver missing from status endpoints!"
+    assert "buildAudioPath" in ext_src and "pollFailCount >= 8" in ext_src, "Extension cache versioning / poll timeout missing!"
+    assert r"(?:\?v=[A-Za-z0-9_.-]{1,48})?" in bg_src, "background.js AUDIO_STREAM must allow versioned ?v= query!"
+    assert "minValue: -18" in pw_src and "maxValue: 18" in pw_src, "pitch-worklet headroom must be [-18, 18]!"
+    print("[PASS] Adversarial pipeline audit fixes (P0-1..P0-7, P1-1..P1-4, P2-1..P2-6)")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -3304,6 +3408,7 @@ def main() -> int:
     test_worker_error_classification_and_stderr_summary()
     test_full_catalog_audit_structural_invariants()
     test_zero_uncovered_singing_structural_invariants()
+    test_adversarial_pipeline_audit_fixes()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

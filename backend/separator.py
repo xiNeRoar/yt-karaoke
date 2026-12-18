@@ -176,7 +176,9 @@ class KaraokeSeparatorManager:
 
     def _put_lyrics_mem(self, video_id: str, data: dict) -> None:
         with self._lock:
-            self._lyrics_mem_cache[video_id] = data
+            stamped = dict(data)
+            stamped["_mem_cached_at"] = time.time()
+            self._lyrics_mem_cache[video_id] = stamped
             self._lyrics_mem_cache.move_to_end(video_id)
             while len(self._lyrics_mem_cache) > self._lyrics_mem_max:
                 self._lyrics_mem_cache.popitem(last=False)
@@ -637,6 +639,9 @@ class KaraokeSeparatorManager:
         cached_modes = self.get_cached_modes(video_id)
         if self.is_cached(video_id, mode):
             meta = self.get_meta(video_id, mode)
+            q_tier = meta.get("quality_tier") or "gpu_hq"
+            c_ts = int(float(meta.get("created_at") or 0))
+            audio_ver = f"{q_tier}_{c_ts}" if c_ts > 0 else q_tier
             return {
                 "video_id": video_id,
                 "mode": mode,
@@ -647,6 +652,8 @@ class KaraokeSeparatorManager:
                 "title": meta.get("title", ""),
                 "duration": meta.get("duration", 0),
                 "device_used": meta.get("device_used", ""),
+                "quality_tier": q_tier,
+                "audio_ver": audio_ver,
                 "cached": True,
                 "cached_modes": cached_modes,
             }
@@ -1296,8 +1303,14 @@ class KaraokeSeparatorManager:
             if not is_running:
                 mem = self._lyrics_mem_cache.get(video_id)
                 if mem and mem.get("lines"):
-                    self._lyrics_mem_cache.move_to_end(video_id)
-                    return {"status": "ready", "progress": 100, "stage_text": mem.get("source_label", "歌詞已就緒"), **mem}
+                    cached_at = float(mem.get("_mem_cached_at") or 0.0)
+                    # Soft 600s TTL in Drive mode so externally refreshed Drive lyrics propagate without restart!
+                    if self.storage_mode == "gdrive" and cached_at > 0.0 and (time.time() - cached_at) > 600.0:
+                        self._lyrics_mem_cache.pop(video_id, None)
+                    else:
+                        self._lyrics_mem_cache.move_to_end(video_id)
+                        clean_mem = {k: v for k, v in mem.items() if k != "_mem_cached_at"}
+                        return {"status": "ready", "progress": 100, "stage_text": clean_mem.get("source_label", "歌詞已就緒"), **clean_mem}
 
         # 2) If worker is currently running, return status immediately without hitting Google Drive!
         sf = self._lyrics_status_file(video_id)
@@ -1449,6 +1462,14 @@ class KaraokeSeparatorManager:
                         temp_inst = TEMP_DIR / f"inst_{video_id}_{int(time.time())}.mp3"
                         shutil.copy2(local_inst, temp_inst)
                         inst_path = temp_inst
+                    elif self.gdrive.is_configured() and self.gdrive.has_song(video_id, mode):
+                        # P1-1 Drive Parity: download instrumental.mp3 alongside vocals.mp3 so concert MC banter
+                        # filtering and full-mix Shazam work identically in Google Drive mode!
+                        temp_inst = TEMP_DIR / f"inst_{video_id}_{int(time.time())}.mp3"
+                        if self.gdrive.download_file(video_id, mode, "instrumental.mp3", temp_inst):
+                            inst_path = temp_inst
+                        else:
+                            inst_path = local_inst
                     else:
                         inst_path = local_inst
                 out_file = self._lyrics_file(video_id)
@@ -1589,7 +1610,17 @@ class KaraokeSeparatorManager:
                                             return
                                     if not self.gdrive.has_song(vid, m):
                                         return
-                                    if self.gdrive.upload_single_file(vid, m, snap, remote_name="lyrics.json"):
+                                    uploaded_ok = False
+                                    for _attempt in range(3):
+                                        with self._lock:
+                                            if self._lyrics_upload_epoch != epoch or self._lyrics_upload_gen.get(vid) != gen:
+                                                return
+                                        if self.gdrive.upload_single_file(vid, m, snap, remote_name="lyrics.json"):
+                                            uploaded_ok = True
+                                            break
+                                        if _attempt < 2:
+                                            time.sleep(3.0 * (2 ** _attempt))
+                                    if uploaded_ok:
                                         try:
                                             if path.exists() and path.stat().st_mtime_ns == mtime_ns:
                                                 path.unlink()
@@ -1598,6 +1629,8 @@ class KaraokeSeparatorManager:
                                                     parent.rmdir()
                                         except Exception:
                                             pass
+                                    else:
+                                        self.log.warning("Lyrics", f"Drive lyrics upload failed after 3 attempts ({vid}); local fallback preserved")
                                 finally:
                                     try:
                                         snap.unlink(missing_ok=True)

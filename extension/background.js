@@ -314,7 +314,7 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 
   port.onMessage.addListener(async (msg) => {
-    if (!msg || !isSafeApiPath(msg.path) || !/^\/api\/audio\/[A-Za-z0-9_-]{11}\/pure\/(instrumental|vocals)$/.test(msg.path)) return;
+    if (!msg || !isSafeApiPath(msg.path) || !/^\/api\/audio\/[A-Za-z0-9_-]{11}\/pure\/(instrumental|vocals)(?:\?v=[A-Za-z0-9_.-]{1,48})?$/.test(msg.path)) return;
     const st = await getAuthState();
     const ctrl = new AbortController();
     activeCtrl = ctrl;
