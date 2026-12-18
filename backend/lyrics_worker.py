@@ -3335,19 +3335,18 @@ def _select_monotonic_run_anchors(run_items: list[dict], pool_lines: list[str]) 
     if not run_items or not pool_lines:
         return [run_items] if run_items else []
 
-    exact_pos: dict[str, list[int]] = {}
+    # Speaker-tag-invariant position map: lines differing only by a speaker prefix (e.g. '勉強得168.5' vs
+    # 'MC： 勉強得168.5') are the EXACT SAME sung lyric and MUST expose all occurrences to monotonic DP!
     norm_pos: dict[str, list[int]] = {}
     for idx, txt in enumerate(pool_lines):
-        exact_pos.setdefault(txt, []).append(idx)
-        nk = _norm_lyrics_cmp(txt)
+        nk = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", txt))
         if nk:
             norm_pos.setdefault(nk, []).append(idx)
 
     cands_per_item: list[list[int]] = []
     for item in run_items:
-        txt = item["text"]
-        cs = exact_pos.get(txt) or norm_pos.get(_norm_lyrics_cmp(txt)) or []
-        cands_per_item.append(cs)
+        nk = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", item["text"]))
+        cands_per_item.append(norm_pos.get(nk, []) if nk else [])
 
     def _dp_longest_monotonic(item_indices: list[int]) -> list[tuple[int, int]]:
         nodes: list[tuple[int, int, float]] = []
@@ -3399,11 +3398,11 @@ def _select_monotonic_run_anchors(run_items: list[dict], pool_lines: list[str]) 
     ]
 
     # Iteratively preserve ALL genuine live encore / mid-song repeated-chorus blocks (>= 3 monotonically advancing
-    # unused anchors in any contiguous temporal span — before, between, OR after the primary backbone!)
-    # while rejecting isolated 1-2 line out-of-order ASR outliers!
+    # unused anchors) while strictly enforcing 1D temporal disjointness: a secondary chain may NEVER interleave
+    # with an existing run's anchors (which would cause overlapping duplicate sections!). If it fits cleanly inside
+    # an unanchored temporal gap of an existing run, split that run around the gap so sub_runs stays strictly ordered.
     unused = [i for i in all_idxs if i not in used_items]
     if len(unused) >= 3:
-        # Partition unused indices into contiguous temporal gaps separated by used_items
         gap_groups: list[list[int]] = []
         for ui in unused:
             if not gap_groups or (ui - gap_groups[-1][-1]) > 2:
@@ -3411,13 +3410,129 @@ def _select_monotonic_run_anchors(run_items: list[dict], pool_lines: list[str]) 
             else:
                 gap_groups[-1].append(ui)
         for grp in gap_groups:
-            if len(grp) >= 3:
-                repeat_chain = _dp_longest_monotonic(grp)
-                if len(repeat_chain) >= 3:
-                    sub_runs.append([{**run_items[ii], "_idx": pos} for ii, pos in repeat_chain])
+            if len(grp) < 3:
+                continue
+            repeat_chain = _dp_longest_monotonic(grp)
+            if len(repeat_chain) < 3:
+                continue
+            cand_run = [{**run_items[ii], "_idx": pos} for ii, pos in repeat_chain]
+            r_s = float(cand_run[0]["start"])
+            r_e = float(cand_run[-1]["end"])
+            # Verify strict temporal disjointness against every existing sub_run (allowing clean gap-splitting)
+            new_sub_runs: list[list[dict]] = []
+            can_insert = True
+            for sr in sub_runs:
+                sr_s = float(sr[0]["start"])
+                sr_e = float(sr[-1]["end"])
+                if r_e <= sr_s + 0.05 or r_s >= sr_e - 0.05:
+                    new_sub_runs.append(sr)
+                    continue
+                # Check if [r_s, r_e] fits strictly inside a single gap between consecutive anchors of sr
+                split_k = -1
+                for k_s in range(len(sr) - 1):
+                    if float(sr[k_s]["end"]) - 0.05 <= r_s and r_e <= float(sr[k_s + 1]["start"]) + 0.05:
+                        split_k = k_s
+                        break
+                if split_k >= 0:
+                    new_sub_runs.append(sr[: split_k + 1])
+                    new_sub_runs.append(sr[split_k + 1 :])
+                else:
+                    can_insert = False
+                    break
+            if can_insert:
+                new_sub_runs.append(cand_run)
+                sub_runs = new_sub_runs
 
     sub_runs.sort(key=lambda r: float(r[0]["start"]))
-    return sub_runs
+    merged_runs: list[list[dict]] = []
+    for sr in sub_runs:
+        if merged_runs and int(merged_runs[-1][-1]["_idx"]) < int(sr[0]["_idx"]):
+            merged_runs[-1].extend(sr)
+        else:
+            merged_runs.append(sr)
+    return merged_runs
+
+
+def _prune_superseded_song_pools(
+    song_pools: list[list[str]],
+    matched: list[dict],
+) -> list[list[str]]:
+    """First-principles Structural Pool Pruning for multi-song live sets, medleys & mashups:
+    1. Noise-pool filter: drops bogus title-bracket collisions with <3 distinct high-confidence matches
+       (sim >= 0.35) or <8% hit share when active pools have >=8 hits.
+    2. Version-collision dominance filter (e.g. Studio Original vs Remix sharing the same chorus):
+       when Pool J explains strictly more of the performance (`hits_J >= hits_I + 3`), contributes >=3
+       unique matched lines absent from Pool I, and Pool I contributes <=2 matched lines whose character
+       3-grams are not already contained in Pool J's text, Pool I is strictly superseded and pruned!
+    """
+    if len(song_pools) < 2 or not matched:
+        return song_pools
+
+    def _norm_sung(t: str) -> str:
+        return _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", t or ""))
+
+    pool_line_sets: list[set[str]] = [set(pl) for pl in song_pools]
+    pool_norm_sets: list[set[str]] = [{_norm_sung(ln) for ln in pl if _norm_sung(ln)} for pl in song_pools]
+    pool_blobs: list[str] = ["".join(_norm_sung(ln) for ln in pl) for pl in song_pools]
+    pool_3gs: list[set[str]] = [
+        {b[k : k + 3] for k in range(max(0, len(b) - 2))} if len(b) >= 3 else set()
+        for b in pool_blobs
+    ]
+
+    def _line_covered_by_pool(norm_t: str, pi: int) -> bool:
+        if not norm_t:
+            return True
+        if len(norm_t) < 4:
+            return norm_t in pool_blobs[pi]
+        l3 = {norm_t[k : k + 3] for k in range(len(norm_t) - 2)}
+        if not l3:
+            return norm_t in pool_blobs[pi]
+        return (len(l3 & pool_3gs[pi]) / len(l3)) >= 0.60
+
+    pool_distinct_hi: list[set[str]] = [set() for _ in song_pools]
+    pool_hits_norms: list[list[str]] = [[] for _ in song_pools]
+    for cur_m in matched:
+        m_txt = cur_m["text"]
+        m_norm = _norm_sung(m_txt)
+        m_sim = float(cur_m.get("sim") or 0.0)
+        for pi in range(len(song_pools)):
+            if m_txt in pool_line_sets[pi] or (m_norm and m_norm in pool_norm_sets[pi]):
+                pool_hits_norms[pi].append(m_norm)
+                if m_sim >= 0.35 and m_norm:
+                    pool_distinct_hi[pi].add(m_norm)
+
+    pool_total_hits = [len(h) for h in pool_hits_norms]
+    max_pool_hits = max(pool_total_hits) if pool_total_hits else 0
+    total_pool_hits = max(1, sum(pool_total_hits))
+
+    alive = [
+        pi for pi in range(len(song_pools))
+        if len(pool_distinct_hi[pi]) >= 3
+        and not (max_pool_hits >= 8 and (pool_total_hits[pi] / total_pool_hits) < 0.08)
+    ]
+    if not alive:
+        return song_pools
+
+    # Drop any pool strictly superseded by another surviving version of the same song
+    superseded: set[int] = set()
+    for pi in alive:
+        if pi in superseded:
+            continue
+        for pj in alive:
+            if pj == pi or pj in superseded:
+                continue
+            if pool_total_hits[pj] < pool_total_hits[pi] + 3:
+                continue
+            uncov_i = sum(1 for nt in set(pool_hits_norms[pi]) if not _line_covered_by_pool(nt, pj))
+            if uncov_i > 2:
+                continue
+            uncov_j = sum(1 for nt in set(pool_hits_norms[pj]) if not _line_covered_by_pool(nt, pi))
+            if uncov_j >= 3:
+                superseded.add(pi)
+                break
+
+    kept = [song_pools[pi] for pi in alive if pi not in superseded]
+    return kept if kept else song_pools
 
 
 def _alignment_needs_live_rematch(
@@ -4184,9 +4299,15 @@ def _live_section_anchored_align(
                 if off_pools and cur_pool not in off_pools:
                     cur_pool = min(off_pools)
                 # Preserve legitimate back-to-back identical lines (e.g. "Let it go" / "Let it go") when
-                # the official lyrics genuinely repeat that line consecutively!
-                is_true_repeat = off in n_map.get(off, set())
-                if m_out and m_out[-1]["text"] == off and (ts - m_out[-1]["end"]) < 7.5 and not is_true_repeat:
+                # the official lyrics genuinely repeat that line consecutively! Compare speaker-stripped text so
+                # '勉強得168.5' and 'MC： 勉強得168.5' collapse cleanly when split across adjacent ASR fragments.
+                off_n = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", off))
+                prev_m_n = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", m_out[-1]["text"])) if m_out else ""
+                is_true_repeat = any(
+                    _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", nxt_o)) == off_n
+                    for nxt_o in n_map.get(off, set())
+                )
+                if m_out and off_n and prev_m_n == off_n and (ts - m_out[-1]["end"]) < 7.5 and not is_true_repeat:
                     # Extend the existing line's end timestamp instead of discarding its second half!
                     m_out[-1]["end"] = max(m_out[-1]["end"], te)
                 else:
@@ -4243,31 +4364,12 @@ def _live_section_anchored_align(
     matched, unmatched_gaps = _match_against_pool(official_lines, song_pools)
     matched_asr_count = len(asr_segs) - len(unmatched_gaps)
 
-    # Structural Pool Pruning (zero-blacklist defense against TV-show/festival brackets that collide with unrelated DB songs):
-    # If >=2 pools exist, drop any bogus pool with <3 distinct high-confidence matches (sim >= 0.35) or <8% share
-    # when real sung pools have >=8 matches, then re-match cleanly strictly against the real sung songs!
+    # Structural Pool Pruning (noise bracket collisions + version-collision dominance):
     if len(song_pools) >= 2 and matched:
-        pool_distinct_hi: list[set[str]] = [set() for _ in song_pools]
-        pool_total_hits: list[int] = [0 for _ in song_pools]
-        for cur_m in matched:
-            m_txt = cur_m["text"]
-            m_sim = float(cur_m.get("sim") or 0.0)
-            for pi, pl in enumerate(song_pools):
-                if m_txt in pl:
-                    pool_total_hits[pi] += 1
-                    if m_sim >= 0.35:
-                        pool_distinct_hi[pi].add(_norm_lyrics_cmp(m_txt))
-        max_pool_hits = max(pool_total_hits) if pool_total_hits else 0
-        total_pool_hits = max(1, sum(pool_total_hits))
-        kept_pools = [
-            song_pools[pi]
-            for pi in range(len(song_pools))
-            if len(pool_distinct_hi[pi]) >= 3
-            and not (max_pool_hits >= 8 and (pool_total_hits[pi] / total_pool_hits) < 0.08)
-        ]
-        if kept_pools and len(kept_pools) < len(song_pools):
+        kept_pools = _prune_superseded_song_pools(song_pools, matched)
+        if len(kept_pools) < len(song_pools):
             print(
-                f"[Lyrics] Pruned {len(song_pools) - len(kept_pools)} non-sung/noise pool(s); kept {len(kept_pools)} active song pool(s).",
+                f"[Lyrics] Pruned {len(song_pools) - len(kept_pools)} non-sung/superseded pool(s); kept {len(kept_pools)} active song pool(s).",
                 flush=True,
             )
             song_pools = kept_pools
@@ -4357,6 +4459,18 @@ def _live_section_anchored_align(
                     added_pool = True
         if added_pool:
             matched, unmatched_gaps = _match_against_pool(official_lines, song_pools)
+            # Re-run Structural Pool Pruning AFTER Phrase Rescue so a rescued true version (e.g. Remix)
+            # immediately supersedes a partial-chorus wrong version fetched from the title!
+            if len(song_pools) >= 2 and matched:
+                kept_after_rescue = _prune_superseded_song_pools(song_pools, matched)
+                if len(kept_after_rescue) < len(song_pools):
+                    print(
+                        f"[Lyrics] Post-rescue pruned {len(song_pools) - len(kept_after_rescue)} superseded pool(s); kept {len(kept_after_rescue)} active song pool(s).",
+                        flush=True,
+                    )
+                    song_pools = kept_after_rescue
+                    official_lines = [ln for p in song_pools for ln in p]
+                    matched, unmatched_gaps = _match_against_pool(official_lines, song_pools)
             matched_asr_count = len(asr_segs) - len(unmatched_gaps)
 
     if not matched:
@@ -5006,10 +5120,21 @@ def _live_section_anchored_align(
             matched.append({"start": g["start"], "end": g["end"], "text": g["text"], "sim": 0.5})
     matched.sort(key=lambda x: x["start"])
 
-    # Group into contiguous singing blocks (split on gaps > 4.5s) and align each block on its own audio slice!
+    # Group into bounded contiguous singing blocks (split on gaps > 4.5s OR when a continuous block exceeds
+    # 55s / 28 lines at a verified anchor boundary) so unconstrained forced alignment never drifts +40s on dense rap!
     blocks: list[list[dict]] = []
     for item in matched:
-        if not blocks or (item["start"] - blocks[-1][-1]["end"]) > 4.5:
+        if not blocks:
+            blocks.append([item])
+            continue
+        gap_b = float(item["start"]) - float(blocks[-1][-1]["end"])
+        blk_span = float(item["end"]) - float(blocks[-1][0]["start"])
+        hit_span_cap = (
+            (blk_span > 55.0 or len(blocks[-1]) >= 28)
+            and float(item.get("sim") or 0.0) > 0.0
+            and float(blocks[-1][-1].get("sim") or 0.0) > 0.0
+        )
+        if gap_b > 4.5 or hit_span_cap:
             blocks.append([item])
         else:
             blocks[-1].append(item)
@@ -5053,7 +5178,25 @@ def _live_section_anchored_align(
             al_segs = []
             blk_time_map = []
 
-        if len(al_segs) == len(blk):
+        # Block-level anchor-drift rejection: if model.align drifted >4.5s or collapsed >=2 verified anchors
+        # (or >=25% of anchors), discard the drifted pass and keep the strictly-monotonic anchor scaffold!
+        use_al_segs = (len(al_segs) == len(blk))
+        if use_al_segs:
+            n_anch_b = 0
+            n_bad_anch = 0
+            for seg_c, ref_c in zip(al_segs, blk):
+                if float(ref_c.get("sim") or 0.0) <= 0.0:
+                    continue
+                n_anch_b += 1
+                cs_l = _map_comp_to_real(float(seg_c.start), blk_time_map, is_end=False) if blk_time_map else float(seg_c.start)
+                ce_l = _map_comp_to_real(float(seg_c.end), blk_time_map, is_end=True) if blk_time_map else float(seg_c.end)
+                if abs((b_start + cs_l) - float(ref_c["start"])) > 4.5 or (ce_l - cs_l) <= 0.15:
+                    n_bad_anch += 1
+            if n_anch_b >= 2 and (n_bad_anch >= 2 or (n_bad_anch / n_anch_b) >= 0.25):
+                use_al_segs = False
+
+        if use_al_segs:
+            blk_out: list[tuple[bool, dict, dict]] = []
             for seg, ref in zip(al_segs, blk):
                 seg_s = _map_comp_to_real(float(seg.start), blk_time_map, is_end=False) if blk_time_map else float(seg.start)
                 seg_e = _map_comp_to_real(float(seg.end), blk_time_map, is_end=True) if blk_time_map else float(seg.end)
@@ -5063,22 +5206,21 @@ def _live_section_anchored_align(
                 n_syl = estimate_syllable_units(ref["text"])
                 is_real_anchor = float(ref.get("sim") or 0.0) > 0.0
                 # Only drop a collapsed recovered line when its reference span ALSO lacks vocal energy!
-                # If the singer IS singing inside [ref.start, ref.end], keep the bounded scaffold for Qwen3 refinement!
                 if (not is_real_anchor) and (raw_dur <= 0.12 or (n_syl >= 4.0 and (raw_dur / n_syl) < 0.035)):
                     if not segment_has_vocal_energy(db_profile, step_sec, float(ref["start"]), float(ref["end"])):
                         continue
                     s_abs = round(max(first_onset, float(ref["start"])), 2)
                     e_abs = round(max(s_abs + 0.5, float(ref["end"])), 2)
-                    final_lines.append({
+                    blk_out.append((False, ref, {
                         "start": s_abs,
                         "end": e_abs,
                         "text": ref["text"],
                         "words": _even_words_for_line(ref["text"], s_abs, e_abs),
-                    })
+                    }))
                     continue
                 s_abs = round(max(first_onset, raw_s), 2)
                 e_abs = round(max(s_abs + 0.35, raw_e), 2)
-                anchor_drifted = is_real_anchor and abs(s_abs - ref["start"]) > 6.0
+                anchor_drifted = is_real_anchor and abs(s_abs - ref["start"]) > 4.5
                 totally_collapsed = raw_dur <= 0.05
                 if anchor_drifted or (is_real_anchor and totally_collapsed):
                     s_abs = round(max(first_onset, ref["start"]), 2)
@@ -5095,7 +5237,29 @@ def _live_section_anchored_align(
                         ws = round(max(s_abs, b_start + ws_l), 3)
                         we = round(max(ws, b_start + we_l), 3)
                         words_out.append({"start": ws, "end": we, "word": wt})
-                final_lines.append({"start": s_abs, "end": e_abs, "text": ref["text"], "words": words_out})
+                blk_out.append((is_real_anchor, ref, {"start": s_abs, "end": e_abs, "text": ref["text"], "words": words_out}))
+
+            # Strict non-anchor clamping: a recovered non-anchor line may NEVER overrun a surrounding verified
+            # anchor and trigger a domino crush in the monotonic pass below!
+            for bi_k, (is_anch_k, ref_k, ln_k) in enumerate(blk_out):
+                if is_anch_k:
+                    continue
+                lo_c = max(
+                    (float(blk_out[j][2]["end"]) for j in range(bi_k) if blk_out[j][0]),
+                    default=first_onset,
+                )
+                hi_c = min(
+                    (float(blk_out[j][2]["start"]) for j in range(bi_k + 1, len(blk_out)) if blk_out[j][0]),
+                    default=(total_sec if total_sec > 0 else float(ln_k["end"]) + 5.0),
+                )
+                if float(ln_k["start"]) < lo_c - 0.10 or float(ln_k["end"]) > hi_c + 0.10:
+                    s_c = round(max(lo_c, min(hi_c - 0.25, float(ref_k["start"]))), 2)
+                    e_c = round(max(s_c + 0.25, min(hi_c, float(ref_k["end"]))), 2)
+                    ln_k["start"] = s_c
+                    ln_k["end"] = e_c
+                    ln_k["words"] = _even_words_for_line(ln_k["text"], s_c, e_c)
+            for _, _, ln_k in blk_out:
+                final_lines.append(ln_k)
         else:
             for ref in blk:
                 s_abs = round(max(first_onset, ref["start"]), 2)

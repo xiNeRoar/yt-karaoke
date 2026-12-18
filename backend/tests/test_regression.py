@@ -3414,6 +3414,52 @@ def test_adversarial_pipeline_audit_fixes() -> None:
     res_a, cnt_a = lw._rescue_uncovered_voiced_holes(hole_lines, 34.0, db_h, -40.0, v_applause, _mock_align_hole)
     assert cnt_v == 2 and res_v[4]["start"] < 21.0, f"Voiced-hole recovery failed: cnt={cnt_v} L4={res_v[4]}"
     assert cnt_a == 0, f"Unvoiced applause must NEVER trigger voiced-hole recovery: cnt={cnt_a}"
+
+    # Speaker-tag-invariant monotonic anchors + strict 1D temporal disjointness (eliminates duplicated live choruses!)
+    tag_pool = [
+        "MC： 理得你點睇", "無視社會套標準", "勉強得168.5", "卻有一堆獨有天賦", "自問膽識直覺兼顧",
+        "Billy： 自細全班排第一", "帶隊衝出課室",
+        "MC： 勉強得168.5", "卻有一堆獨有天賦", "Billy： 自問膽識直覺兼顧", "抗拒被世俗眼光擺佈",
+    ]
+    tag_run = [
+        {"start": 10.0, "end": 12.0, "text": "MC： 理得你點睇", "sim": 0.8},
+        {"start": 50.0, "end": 52.0, "text": "Billy： 自細全班排第一", "sim": 0.8},
+        {"start": 125.0, "end": 127.0, "text": "勉強得168.5", "sim": 0.6},
+        {"start": 128.0, "end": 130.0, "text": "卻有一堆獨有天賦", "sim": 0.8},
+        {"start": 131.0, "end": 133.0, "text": "自問膽識直覺兼顧", "sim": 0.7},
+        {"start": 140.0, "end": 142.0, "text": "抗拒被世俗眼光擺佈", "sim": 0.8},
+    ]
+    mono_out = lw._select_monotonic_run_anchors(tag_run, tag_pool)
+    assert len(mono_out) == 1 and [x["_idx"] for x in mono_out[0]] == [0, 5, 7, 8, 9, 10], (
+        f"Speaker-tag-invariant monotonic anchors failed (would duplicate chorus!): {mono_out}"
+    )
+
+    # Superseded version-collision pool pruning (e.g. Original vs Remix sharing chorus in multi-song live set!)
+    pool_song1 = [f"第一首歌獨有歌詞句第{k}句" for k in range(10)]
+    pool_orig = [
+        "原版獨有主歌甲乙丙丁", "原版獨有主歌戊己庚辛", "原版獨有主歌壬癸子丑",
+        "我怕心軟先用", "WhatsApp", "迫你死心再分手", "試過擁有就足夠", "避免再花心機深究", "但始終不捨得對你開口",
+    ]
+    pool_remix = [
+        "我怕心軟", "先用whatsapp迫你死心再分手", "試過擁有 就足夠", "避免再花心機深究",
+        "未玩夠 但始終 不捨得", "對你開口 內疚",
+        "回憶越深刻分手果一刻越痛", "感情問題一律建議分手", "朋友問起你嘅近況我唔識答",
+        "知道自己未放得低需要慢慢學習", "一直以來只有你同我同一個緯度", "無論等幾耐都無人可以將你取代",
+    ]
+    mixed_matched = (
+        [{"start": float(k * 3), "end": float(k * 3 + 2), "text": pool_song1[k], "sim": 0.85} for k in range(8)]
+        + [
+            {"start": 152.0, "end": 154.0, "text": "迫你死心再分手", "sim": 0.65},
+            {"start": 155.0, "end": 157.0, "text": "試過擁有就足夠", "sim": 0.90},
+            {"start": 158.0, "end": 160.0, "text": "避免再花心機深究", "sim": 0.80},
+            {"start": 161.0, "end": 163.0, "text": "但始終不捨得對你開口", "sim": 0.85},
+        ]
+        + [{"start": float(170 + k * 3), "end": float(172 + k * 3), "text": pool_remix[k], "sim": 0.85} for k in range(len(pool_remix))]
+    )
+    pruned_ps = lw._prune_superseded_song_pools([pool_song1, pool_orig, pool_remix], mixed_matched)
+    assert len(pruned_ps) == 2 and pruned_ps[0] is pool_song1 and pruned_ps[1] is pool_remix, (
+        f"Superseded version-collision pool pruning failed: kept {len(pruned_ps)} pools"
+    )
     assert lt._is_collab_duet_title("陳奕迅與王菲 - 因為愛情") is True
     assert lt._is_collab_duet_title("《CHILL CLUB》小肥 / J.Arie《逼得寵物太緊》") is True
     assert lt._is_collab_duet_title("某首歌", yt_channel="Serrini & Jan Curious") is True
