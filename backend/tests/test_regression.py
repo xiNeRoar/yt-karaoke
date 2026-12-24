@@ -4286,9 +4286,20 @@ def test_live_activity_telemetry_and_tray_dashboard() -> None:
             bmain._gw_telemetry.update(orig_gw_snap)
         bmain.clients.remove("local_test_tab_1")
 
-    # 3) Byte-identical parity checks & TrayApp revamped Studio Dashboard structural invariants
-    assert (ROOT / "backend" / "ktv_rooms.py").read_bytes() == (ROOT / "gateway" / "ktv_rooms.py").read_bytes()
-    assert (ROOT / "backend" / "static" / "app.js").read_bytes() == (ROOT / "gateway" / "static" / "app.js").read_bytes()
+    # 3) Byte-identical parity checks & TrayApp + Web App production invariants
+    for rel in ("ktv_rooms.py", "static/index.html", "static/app.css", "static/app.js"):
+        assert (ROOT / "backend" / rel).read_bytes() == (ROOT / "gateway" / rel).read_bytes(), f"Parity mismatch: {rel}"
+
+    app_js = (ROOT / "gateway" / "static" / "app.js").read_text(encoding="utf-8")
+    pw_js = (ROOT / "gateway" / "static" / "pitch-worklet.js").read_text(encoding="utf-8")
+    assert 'registerProcessor("karaoke-pitch-processor"' in pw_js
+    assert '"karaoke-pitch-processor"' in app_js and '"karaoke-pitch-shifter"' not in app_js
+    assert "player.current" not in app_js and "audio.playing" not in app_js
+    assert 'if (appState.role === "guest") return;' in app_js
+    assert "function setHidden(node, hide)" in app_js
+    for svg_id in ("ic-play", "ic-pause", "mini-ic-play", "mini-ic-pause", "rm-ic-play", "rm-ic-pause", "ic-vol-on", "ic-vol-off", "rm-ic-vol-on", "rm-ic-vol-off"):
+        assert f'$("{svg_id}").hidden' not in app_js, f"SVGElement .hidden bug regression on #{svg_id}!"
+
     tray_src = (ROOT / "tray-app" / "TrayApp.cs").read_text(encoding="utf-8")
     for marker in (
         "DwmSetWindowAttribute",

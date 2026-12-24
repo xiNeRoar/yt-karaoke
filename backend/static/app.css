@@ -1203,11 +1203,21 @@ body.tv-mode .app-shell {
 body.tv-mode .top-bar,
 body.tv-mode .bottom-nav,
 body.tv-mode .mini-player,
-body.tv-mode .stage-head,
+body.tv-mode .stage-tools,
 body.tv-mode .tune-bar,
 body.tv-mode .scrubber-row,
 body.tv-mode .stage-dock {
   display: none !important;
+}
+
+body.tv-mode .stage-head {
+  padding: 20px 28px 0;
+  max-width: calc(100vw - 320px);
+}
+
+body.tv-mode .stage-title {
+  font-size: 20px;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85);
 }
 
 body.tv-mode .stage-canvas {
@@ -1332,4 +1342,51 @@ body.tv-mode .lyrics-stage {
 @keyframes ktvFly {
   from { transform: translate3d(0, 0, 0); }
   to { transform: translate3d(-135vw, 0, 0); }
+}
+
+/* Remote live status & Queue now-playing header */
+.now-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.status-pill.live {
+  background: rgba(52, 211, 153, 0.14);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: #4ade80;
+}
+
+.status-pill.warn {
+  background: rgba(251, 191, 36, 0.14);
+  border-color: rgba(251, 191, 36, 0.45);
+  color: #fbbf24;
+}
+
+.queue-section-lbl {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+  padding: 4px 2px 2px;
+  letter-spacing: 0.02em;
+}
+
+.song-row.now-playing {
+  border-color: rgba(52, 211, 153, 0.42);
+  background: rgba(52, 211, 153, 0.07);
 }

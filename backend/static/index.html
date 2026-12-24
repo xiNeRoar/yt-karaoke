@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/icon.svg" />
-  <link rel="stylesheet" href="/static/app.css?v=2.0.0" />
+  <link rel="stylesheet" href="/static/app.css?v=2.1.0" />
 </head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -211,6 +211,10 @@
       <div class="surface-card now-card">
         <img id="rm-thumb" class="now-thumb" alt="" hidden />
         <div class="now-meta">
+          <div class="now-status-row">
+            <span id="rm-status-pill" class="status-pill">待機中</span>
+            <span id="rm-time-text" class="time-num"></span>
+          </div>
           <div id="rm-title" class="now-title">未播放</div>
           <div id="rm-artist" class="now-sub"></div>
           <div class="thin-bar"><div id="rm-prog" class="thin-bar-fill"></div></div>
@@ -228,6 +232,14 @@
           <button class="seg-btn" type="button" data-rmix="25">導唱</button>
           <button class="seg-btn" type="button" data-rmix="100">原唱</button>
         </div>
+        <div class="dock-row">
+          <button id="rm-btn-mute" class="mute-btn" type="button" aria-label="電視靜音">
+            <svg id="rm-ic-vol-on" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+            <svg id="rm-ic-vol-off" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+          </button>
+          <input id="rm-master-slider" class="slider" type="range" min="0" max="100" step="1" value="100" aria-label="電視音量" />
+          <span id="rm-master-pct" class="dock-val">100%</span>
+        </div>
       </div>
 
       <div class="surface-card dock-bottom">
@@ -241,8 +253,8 @@
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
           </button>
           <button id="rm-pause" class="circle-btn primary" type="button" aria-label="播放／暫停">
-            <svg id="rm-ic-play" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" hidden><polygon points="6 4 20 12 6 20 6 4"/></svg>
-            <svg id="rm-ic-pause" viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+            <svg id="rm-ic-play" viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            <svg id="rm-ic-pause" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" hidden><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
           </button>
           <button id="rm-skip" class="circle-btn" type="button" aria-label="切歌">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
@@ -349,7 +361,7 @@
     </div>
   </div>
 
-  <script src="/static/qr.js?v=2.0.0"></script>
-  <script src="/static/app.js?v=2.0.0"></script>
+  <script src="/static/qr.js?v=2.1.0"></script>
+  <script src="/static/app.js?v=2.1.0"></script>
 </body>
 </html>

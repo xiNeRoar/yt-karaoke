@@ -606,12 +606,16 @@ class RoomState:
     queue: list[dict] = field(default_factory=list)
     player: dict = field(default_factory=lambda: {
         "vocal_volume": 0,
+        "master_volume": 100,
+        "muted": False,
         "semitones": 0,
-        "paused": False,
+        "paused": True,
         "lyrics_enabled": True,
         "lyrics_offset": 0.0,
         "current_time": 0.0,
         "duration": 0.0,
+        "loading_text": "",
+        "autoplay_blocked": False,
     })
     peers: dict[str, PeerConn] = field(default_factory=dict)
 
@@ -1163,22 +1167,54 @@ class PartyRoomManager:
                 peer.name,
                 peer.peer_id,
             )
+            auto_started = False
             with self._lock:
-                if len(rm.queue) >= MAX_QUEUE_LEN:
-                    return
-                if play_next:
-                    rm.queue.insert(0, entry)
+                if rm.current is None and rm.has_host_online():
+                    rm.current = {
+                        "video_id": entry["video_id"],
+                        "title": entry["title"],
+                        "artist": entry.get("artist", ""),
+                        "duration": entry.get("duration", 0),
+                        "thumbnail": entry.get("thumbnail", ""),
+                        "added_by": entry.get("added_by", peer.name),
+                    }
+                    rm.player["paused"] = False
+                    rm.player["current_time"] = 0.0
+                    rm.player["duration"] = float(entry.get("duration") or 0.0)
+                    rm.player["semitones"] = 0
+                    rm.player["loading_text"] = "準備伴奏..."
+                    rm.player["autoplay_blocked"] = False
+                    auto_started = True
                 else:
-                    rm.queue.append(entry)
-            toast = (
-                f"⬆️ {peer.name} 插播了《{entry['title']}》"
-                if play_next
-                else f"🎵 {peer.name} 點了《{entry['title']}》"
-            )
-            await self.broadcast_state(code, toast=toast)
-            changed = await asyncio.to_thread(self.refresh_queue_statuses, code, True)
-            if changed:
-                await self.broadcast_state(code)
+                    if len(rm.queue) >= MAX_QUEUE_LEN:
+                        return
+                    if play_next:
+                        rm.queue.insert(0, entry)
+                    else:
+                        rm.queue.append(entry)
+            if auto_started:
+                await self.send_to_hosts(
+                    code,
+                    {
+                        "type": "cmd",
+                        "action": "play_video",
+                        "video_id": entry["video_id"],
+                        "title": entry["title"],
+                        "artist": entry.get("artist", ""),
+                        "by": peer.name,
+                    },
+                )
+                await self.broadcast_state(code, toast=f"▶ {peer.name} 點唱《{entry['title']}》")
+            else:
+                toast = (
+                    f"⬆️ {peer.name} 插播了《{entry['title']}》"
+                    if play_next
+                    else f"🎵 {peer.name} 點了《{entry['title']}》"
+                )
+                await self.broadcast_state(code, toast=toast)
+                changed = await asyncio.to_thread(self.refresh_queue_statuses, code, True)
+                if changed:
+                    await self.broadcast_state(code)
             return
 
         if mtype == "queue_promote":
@@ -1217,6 +1253,19 @@ class PartyRoomManager:
             lbl = "純伴奏 0%" if val == 0 else (f"導唱 {val}%" if val < 95 else "原唱 100%")
             await self.send_to_hosts(code, {"type": "cmd", "action": "set_vocal_volume", "value": val, "by": peer.name})
             await self.broadcast_state(code, toast=f"🎛️ {peer.name} 切換至：{lbl}")
+            return
+
+        if mtype == "set_master_volume":
+            val = int(round(_finite_float(msg.get("value"), 0.0, 100.0, 100.0)))
+            muted = bool(msg.get("muted")) if "muted" in msg else (val <= 0)
+            with self._lock:
+                rm.player["master_volume"] = val
+                rm.player["muted"] = muted
+            await self.send_to_hosts(
+                code,
+                {"type": "cmd", "action": "set_master_volume", "value": val, "muted": muted, "by": peer.name},
+            )
+            await self.broadcast_state(code)
             return
 
         if mtype == "set_semitones":
@@ -1300,6 +1349,15 @@ class PartyRoomManager:
                 changed = await asyncio.to_thread(self.refresh_queue_statuses, code, False)
                 if changed:
                     await self.broadcast_state(code)
+            elif mtype == "host_song_ended":
+                with self._lock:
+                    rm.current = None
+                    rm.player["paused"] = True
+                    rm.player["current_time"] = 0.0
+                    rm.player["duration"] = 0.0
+                    rm.player["loading_text"] = ""
+                    rm.player["autoplay_blocked"] = False
+                await self.broadcast_state(code, toast="歌單已播完")
             elif mtype == "skip_next":
                 await self.broadcast_state(code, toast="歌單已經冇歌啦，快啲搜歌點歌！")
             return
@@ -1343,6 +1401,10 @@ class PartyRoomManager:
                         rm.current["title"] = sanitize_short_text(msg.get("title"), 120)
                 if "vocal_volume" in msg:
                     rm.player["vocal_volume"] = int(round(_finite_float(msg.get("vocal_volume"), 0.0, 100.0, 0.0)))
+                if "master_volume" in msg:
+                    rm.player["master_volume"] = int(round(_finite_float(msg.get("master_volume"), 0.0, 100.0, 100.0)))
+                if "muted" in msg:
+                    rm.player["muted"] = bool(msg.get("muted"))
                 if "semitones" in msg:
                     rm.player["semitones"] = int(round(_finite_float(msg.get("semitones"), -6.0, 6.0, 0.0)))
                 if "paused" in msg:
@@ -1355,6 +1417,10 @@ class PartyRoomManager:
                     rm.player["current_time"] = round(_finite_float(msg.get("current_time"), 0.0, 86400.0, 0.0), 1)
                 if "duration" in msg:
                     rm.player["duration"] = round(_finite_float(msg.get("duration"), 0.0, 86400.0, 0.0), 1)
+                if "loading_text" in msg:
+                    rm.player["loading_text"] = sanitize_short_text(msg.get("loading_text"), 48)
+                if "autoplay_blocked" in msg:
+                    rm.player["autoplay_blocked"] = bool(msg.get("autoplay_blocked"))
             await self.broadcast_state(code)
             return
 
