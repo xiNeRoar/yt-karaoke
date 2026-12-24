@@ -4095,6 +4095,30 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
         assert gw_client.get("/api/search?q=test&youtube=0", headers=hdr_guest).status_code == 200
         assert gw_client.get("/api/audio/aaaaaaaaaaa/pure/instrumental", headers=hdr_guest).status_code == 401
         assert gw_client.post("/api/separate", json={"video_id": "aaaaaaaaaaa"}, headers=hdr_guest).status_code == 401
+
+        # Verify GatewayManager.probe_gpu_once() actually executes cleanly and sends telemetry headers!
+        gw_mod.gw.touch_client("test_probe_client_1", "1.2.3.4", video_id="aaaaaaaaaaa", singing=True)
+        captured_hdrs = {}
+        class _FakeResp:
+            status_code = 200
+            def json(self):
+                return {"status": "ok", "queue_count": 0, "pause_new_jobs": False}
+        orig_gpu_url = gw_mod.GPU_NODE_URL
+        orig_http_get = gw_mod.gw._http.get
+        try:
+            gw_mod.GPU_NODE_URL = "http://192.168.1.11:18765"
+            def _fake_get(url, headers=None, timeout=None):
+                captured_hdrs.update(headers or {})
+                return _FakeResp()
+            gw_mod.gw._http.get = _fake_get
+            assert gw_mod.gw.probe_gpu_once() is True
+            assert gw_mod.gw.gpu_online is True
+            assert captured_hdrs.get("X-Gateway-Active-Clients") == "1"
+            assert captured_hdrs.get("X-Gateway-Active-Singing") == "1"
+        finally:
+            gw_mod.GPU_NODE_URL = orig_gpu_url
+            gw_mod.gw._http.get = orig_http_get
+            gw_mod.gw.remove_client("test_probe_client_1")
     finally:
         if orig_req_auth is None:
             os.environ.pop("REQUIRE_AUTH", None)

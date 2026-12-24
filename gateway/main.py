@@ -459,7 +459,7 @@ class GatewayState:
             return False
         try:
             hdrs = dict(self._worker_headers())
-            cs = self.client_snapshot()
+            cs = self.client_counts()
             hdrs["X-Gateway-Active-Clients"] = str(cs["active_clients"])
             hdrs["X-Gateway-Active-Singing"] = str(cs["active_singing"])
             r = self._http.get(f"{GPU_NODE_URL}/api/health", headers=hdrs, timeout=2.5)
