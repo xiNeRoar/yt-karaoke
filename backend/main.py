@@ -18,6 +18,7 @@ from ktv_rooms import (
     BoundedRateLimiter,
     PartyRoomManager,
     ROOM_CODE_RE,
+    _fetch_youtube_oembed,
     build_safe_room_base_url,
     extract_client_ip,
     is_allowed_origin,
@@ -619,23 +620,65 @@ def get_recent_logs(lines: int = 120, x_admin_token: Optional[str] = Header(defa
     return {"status": "ok", "log": manager.log.tail(max(10, min(500, lines)))}
 
 
+_title_cache_lock = threading.Lock()
+_title_cache: dict[str, tuple[float, str]] = {}
+_title_inflight: set[str] = set()
+
+
+def _resolve_video_title_nonblocking(video_id: str) -> str:
+    """Resolve song title from local/GDrive catalog first, else bounded non-blocking YouTube oEmbed cache."""
+    if not video_id or not VIDEO_ID_RE.match(video_id):
+        return ""
+    try:
+        m = manager.get_meta(video_id, "pure") or {}
+        t = str(m.get("title") or "").strip()
+        if t and t != video_id:
+            return t[:120]
+    except Exception:
+        pass
+    now = time.time()
+    with _title_cache_lock:
+        hit = _title_cache.get(video_id)
+        if hit and (now - hit[0]) < 3600.0:
+            return hit[1]
+        if video_id in _title_inflight:
+            return ""
+        _title_inflight.add(video_id)
+
+    def _bg_fetch(vid: str = video_id) -> None:
+        title = ""
+        try:
+            oe = _fetch_youtube_oembed(vid)
+            if oe and oe.get("title"):
+                title = str(oe["title"])[:120]
+        except Exception:
+            title = ""
+        finally:
+            with _title_cache_lock:
+                if len(_title_cache) >= 256:
+                    _title_cache.pop(next(iter(_title_cache)))
+                _title_cache[vid] = (time.time(), title)
+                _title_inflight.discard(vid)
+
+    threading.Thread(target=_bg_fetch, daemon=True, name=f"oembed-{video_id}").start()
+    return ""
+
+
 @app.get("/api/admin/activity")
 def get_live_activity(x_admin_token: Optional[str] = Header(default=None)):
     """Admin-only real-time activity feed: who is singing what, active AI jobs, and live Party Rooms."""
     _require_admin(x_admin_token)
-    local_act = clients.activity_snapshot(lambda vid: manager.get_meta(vid, "pure"))
+    local_act = clients.activity_snapshot(lambda vid: {"title": _resolve_video_title_nonblocking(vid)})
     gw_full = _get_gateway_telemetry_full()
 
     sessions = list(local_act["sessions"])
     for gs in gw_full["sessions"]:
         item = dict(gs)
         vid = item.get("video_id") or ""
-        if vid and not item.get("title"):
-            try:
-                m = manager.get_meta(vid, "pure") or {}
-                item["title"] = str(m.get("title") or vid)[:120]
-            except Exception:
-                item["title"] = vid
+        if vid and (not item.get("title") or item.get("title") == vid):
+            resolved = _resolve_video_title_nonblocking(vid)
+            if resolved:
+                item["title"] = resolved
         sessions.append(item)
     sessions.sort(key=lambda s: (not bool(s.get("singing")), s.get("source") != "公網", int(s.get("idle_sec") or 0)))
 

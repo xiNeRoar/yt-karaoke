@@ -84,6 +84,21 @@ namespace YtKaraokeTray
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        private static extern int SetWindowTheme(IntPtr hwnd, string pszSubAppName, string pszSubIdList);
+
+        public static void ApplyDarkScrollbars(Control ctrl)
+        {
+            if (ctrl == null) return;
+            Action apply = () =>
+            {
+                try { if (ctrl.IsHandleCreated) SetWindowTheme(ctrl.Handle, "DarkMode_Explorer", null); }
+                catch { }
+            };
+            if (ctrl.IsHandleCreated) apply();
+            else ctrl.HandleCreated += (s, e) => apply();
+        }
+
         public static void ApplyDarkTitleBar(IntPtr handle)
         {
             if (handle == IntPtr.Zero) return;
@@ -121,6 +136,7 @@ namespace YtKaraokeTray
             lv.BackColor = SurfaceBg;
             lv.ForeColor = TextPrimary;
             EnableDoubleBuffer(lv);
+            ApplyDarkScrollbars(lv);
 
             lv.DrawColumnHeader += (s, e) =>
             {
@@ -171,6 +187,38 @@ namespace YtKaraokeTray
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix
                 );
             };
+        }
+    }
+
+    internal sealed class StudioButton : Button
+    {
+        public StudioButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            FlatStyle = FlatStyle.Flat;
+            Cursor = Cursors.Hand;
+            TabStop = false;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Color bg = Enabled ? BackColor : Color.FromArgb(24, 24, 30);
+            Color fg = Enabled ? ForeColor : Color.FromArgb(98, 100, 114);
+            Color bd = Enabled ? FlatAppearance.BorderColor : Color.FromArgb(34, 34, 42);
+            using (var br = new SolidBrush(bg))
+            using (var pen = new Pen(bd, 1))
+            {
+                e.Graphics.FillRectangle(br, ClientRectangle);
+                e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+            }
+            TextRenderer.DrawText(
+                e.Graphics,
+                Text,
+                Font,
+                ClientRectangle,
+                fg,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix
+            );
         }
     }
 
@@ -563,15 +611,12 @@ namespace YtKaraokeTray
 
         private Button MakeButton(string text, Color bg, Color fg, bool bold = false)
         {
-            var btn = new Button
+            var btn = new StudioButton
             {
                 Text = text,
-                FlatStyle = FlatStyle.Flat,
                 BackColor = bg,
                 ForeColor = fg,
-                Font = bold ? _fontBtnBold : _fontBtn,
-                Cursor = Cursors.Hand,
-                TabStop = false
+                Font = bold ? _fontBtnBold : _fontBtn
             };
             btn.FlatAppearance.BorderSize = 1;
             btn.FlatAppearance.BorderColor = StudioTheme.BorderSubtle;
@@ -876,6 +921,7 @@ namespace YtKaraokeTray
                 Font = _fontMono,
                 BorderStyle = BorderStyle.FixedSingle
             };
+            StudioTheme.ApplyDarkScrollbars(_txtLogs);
             _cardLogs.Controls.AddRange(new Control[] { _lblLogsTitle, _btnClearLogs, _txtLogs });
             Controls.Add(_cardLogs);
 
@@ -973,10 +1019,10 @@ namespace YtKaraokeTray
                 _lblActivityTitle.Location = new Point(cPad, S(12));
                 _lblActivityBadge.SetBounds(leftW - cPad - S(116), S(10), S(116), S(24));
                 _lvActivityHost.SetBounds(cPad, S(42), leftW - cPad * 2, Math.Max(S(80), actH - S(56)));
-                int actListW = Math.Max(S(240), _lvActivityHost.ClientSize.Width - S(22));
-                int colStatus = S(102);
-                int colSrc = S(64);
-                int colInfo = S(136);
+                int actListW = Math.Max(S(240), _lvActivity.ClientSize.Width);
+                int colStatus = S(104);
+                int colSrc = S(68);
+                int colInfo = S(142);
                 int colSong = Math.Max(S(140), actListW - colStatus - colSrc - colInfo);
                 _lvActivity.Columns[0].Width = colStatus;
                 _lvActivity.Columns[1].Width = colSong;
@@ -992,10 +1038,10 @@ namespace YtKaraokeTray
                 int songBtnH = S(34);
                 int songBtnY = songsH - cPad - songBtnH;
                 _lvSongsHost.SetBounds(cPad, S(44), leftW - cPad * 2, Math.Max(S(80), songBtnY - S(10) - S(44)));
-                int songListW = Math.Max(S(240), _lvSongsHost.ClientSize.Width - S(22));
-                int scLoc = S(72);
-                int scSize = S(76);
-                int scId = S(112);
+                int songListW = Math.Max(S(240), _lvSongs.ClientSize.Width);
+                int scLoc = S(74);
+                int scSize = S(78);
+                int scId = S(116);
                 int scTitle = Math.Max(S(150), songListW - scLoc - scSize - scId);
                 _lvSongs.Columns[0].Width = scTitle;
                 _lvSongs.Columns[1].Width = scLoc;
@@ -1154,6 +1200,14 @@ namespace YtKaraokeTray
         private void AppendLog(string line)
         {
             if (string.IsNullOrEmpty(line) || IsDisposed || !IsHandleCreated) return;
+            // Filter high-frequency 200 OK polling noise so real AI/GDrive/Security logs stay clearly visible
+            if ((line.IndexOf("\"GET /api/health", StringComparison.Ordinal) >= 0
+                 || line.IndexOf("\"GET /api/admin/activity", StringComparison.Ordinal) >= 0
+                 || line.IndexOf("\"POST /api/internal/gateway-telemetry", StringComparison.Ordinal) >= 0)
+                && line.IndexOf(" 200 ", StringComparison.Ordinal) >= 0)
+            {
+                return;
+            }
             try
             {
                 BeginInvoke((Action)(() =>
