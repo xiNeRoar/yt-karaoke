@@ -335,7 +335,7 @@
     const params = new URLSearchParams({
       q,
       youtube: roomState.filterCachedOnly ? "0" : "1",
-      limit: "20",
+      limit: (!q || roomState.filterCachedOnly) ? "500" : "24",
     });
     const res = await apiJson(`/api/search?${params.toString()}`);
     const list = $("room-search-list");
@@ -347,7 +347,7 @@
     const items = (res.data && res.data.items) || [];
     statusEl.textContent = q
       ? `搵到 ${items.length} 首相關歌曲（點選後自動加入歌單並背景預拆軌）`
-      : `歌庫共 ${items.length} 首即唱精選（打字可搜全個 YouTube）`;
+      : `歌庫共 ${items.length} 首即唱歌曲（打字可搜全個 YouTube）`;
 
     if (items.length === 0) {
       list.appendChild(el("div", { className: "empty-state", textContent: "搵唔到相關歌曲，試下輸入其他關鍵字或貼 YouTube 網址" }));
@@ -882,7 +882,7 @@
     const params = new URLSearchParams({
       q,
       youtube: soloState.filterCachedOnly ? "0" : "1",
-      limit: "24",
+      limit: (!q || soloState.filterCachedOnly) ? "500" : "24",
     });
     const res = await apiJson(`/api/search?${params.toString()}`);
     const list = $("solo-search-list");
@@ -894,7 +894,7 @@
     const items = (res.data && res.data.items) || [];
     statusEl.textContent = q
       ? `搵到 ${items.length} 首歌曲（⚡ 歌庫已有歌曲 0 秒開唱）`
-      : `精選 ${items.length} 首即唱歌庫（可直接打歌名搜全個 YouTube）`;
+      : `歌庫共 ${items.length} 首即唱歌曲（可直接打歌名搜全個 YouTube）`;
 
     if (items.length === 0) {
       list.appendChild(el("div", { className: "empty-state", textContent: "未找到相關歌曲，試下其他關鍵字或貼 YouTube 連結" }));

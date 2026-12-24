@@ -270,9 +270,10 @@ def search_songs_unified(
             "cached": True,
         }
 
-    # Empty query: return most recent cached songs for instant browsing
+    # Empty query: return all cached songs sorted newest-first for instant full-library browsing
     if not q_raw:
-        return [_fmt_cached(it) for it in catalog_items[:limit]]
+        ordered = sorted(catalog_items, key=lambda it: float(it.get("created_at") or 0), reverse=True)
+        return [_fmt_cached(it) for it in ordered[:limit]]
 
     # Direct pasted YouTube URL or 11-char video ID
     direct_vid = extract_youtube_video_id(q_raw)

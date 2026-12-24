@@ -1423,7 +1423,8 @@ def serve_pwa_manifest():
 
 @app.get("/api/search")
 def search_songs(q: str = "", youtube: int = 1, limit: int = 16):
-    safe_limit = max(1, min(30, int(limit or 16)))
+    max_lim = 500 if (not (q or "").strip() or not youtube) else 30
+    safe_limit = max(1, min(max_lim, int(limit or 16)))
     items = search_songs_unified(
         q,
         gw.list_songs(),
