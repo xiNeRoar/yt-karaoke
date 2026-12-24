@@ -146,6 +146,7 @@ class GatewayState:
         self._lyrics_limiter = BoundedRateLimiter(max_keys=4096)
         self._activate_limiter = BoundedRateLimiter(max_keys=4096)
         self._rooms_limiter = BoundedRateLimiter(max_keys=4096)
+        self._join_limiter = BoundedRateLimiter(max_keys=4096)
         self._search_limiter = BoundedRateLimiter(max_keys=4096)
         self._internal_limiter = BoundedRateLimiter(max_keys=256)
         self._rclone_sem = threading.BoundedSemaphore(8)
@@ -917,6 +918,9 @@ class GatewayState:
     def check_room_create_rate_limit(self, ip: str) -> bool:
         return self._rooms_limiter.allow(ip, limit=6, window_sec=600.0)
 
+    def check_room_join_rate_limit(self, ip: str) -> bool:
+        return self._join_limiter.allow(ip, limit=8, window_sec=600.0)
+
     def check_search_rate_limit(self, ip: str, live_yt: bool) -> bool:
         return self._search_limiter.allow(ip, limit=(25 if live_yt else 90), window_sec=60.0)
 
@@ -1035,7 +1039,7 @@ async def cors_and_security(request: Request, call_next):
         ok, auth_info, err_msg = gw.verify_device_token(token)
         if ok:
             request.state.auth_info = auth_info
-        elif path not in ("/api/health", "/api/auth/activate", "/api/auth/verify", "/api/internal/sync-auth"):
+        elif path not in ("/api/health", "/api/auth/activate", "/api/auth/verify", "/api/internal/sync-auth", "/api/rooms/join"):
             rc = (request.headers.get("x-room-code") or "").strip()
             rk = (request.headers.get("x-room-key") or "").strip()
             guest_allowed = (
@@ -1471,8 +1475,13 @@ class CloseRoomRequest(BaseModel):
     host_secret: str
 
 
+class JoinRoomRequest(BaseModel):
+    code: str
+
+
 @app.get("/")
 @app.get("/m")
+@app.get("/tv")
 def serve_mobile_pwa():
     idx = STATIC_DIR / "index.html"
     if not idx.exists():
@@ -1534,6 +1543,17 @@ def create_party_room(req: CreateRoomRequest, request: Request):
     pub_base = build_safe_room_base_url(PUBLIC_BASE_URL, request.headers, url_scheme=request.url.scheme or "https")
     created["room_url"] = f"{pub_base}/r/{created['code']}?k={created['guest_key']}"
     return {"status": "ok", **created}
+
+
+@app.post("/api/rooms/join")
+def join_party_room(req: JoinRoomRequest, request: Request):
+    ip = _client_ip(request)
+    if not gw.check_room_join_rate_limit(ip):
+        raise HTTPException(status_code=429, detail="嘗試次數過多，請稍後再試")
+    joined = rooms.join_by_code(req.code)
+    if not joined:
+        raise HTTPException(status_code=404, detail="找不到此房號")
+    return {"status": "ok", **joined}
 
 
 @app.get("/api/rooms/{room_code}")

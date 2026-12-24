@@ -2,54 +2,69 @@
   "use strict";
 
   const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
-  const ROOM_PATH_RE = /^\/r\/([0-9]{4,6})\/?$/;
-
+  const ROOM_PATH_RE = /^\/r\/([0-9]{4,6})(?:\/.*)?$/;
+  const ROOM_CODE_RE = /^[0-9]{4,6}$/;
   const $ = (id) => document.getElementById(id);
 
   function el(tag, attrs = {}, children = []) {
-    const node = document.createElement(tag);
+    const n = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) {
-      if (k === "className") node.className = v;
-      else if (k === "textContent") node.textContent = v;
-      else if (k.startsWith("on") && typeof v === "function") {
-        node.addEventListener(k.slice(2).toLowerCase(), v);
-      } else if (v !== undefined && v !== null) {
-        node.setAttribute(k, String(v));
-      }
+      if (k === "className") n.className = v;
+      else if (k === "textContent") n.textContent = v;
+      else if (k.startsWith("on") && typeof v === "function") n.addEventListener(k.slice(2).toLowerCase(), v);
+      else if (v !== undefined && v !== null) n.setAttribute(k, String(v));
     }
-    for (const ch of children) {
-      if (typeof ch === "string") node.appendChild(document.createTextNode(ch));
-      else if (ch) node.appendChild(ch);
+    for (const c of children) {
+      if (typeof c === "string") n.appendChild(document.createTextNode(c));
+      else if (c) n.appendChild(c);
     }
-    return node;
+    return n;
+  }
+
+  function svgEl(paths, size = 14, cls = "") {
+    const ns = "http://www.w3.org/2000/svg";
+    const s = document.createElementNS(ns, "svg");
+    s.setAttribute("viewBox", "0 0 24 24");
+    s.setAttribute("width", String(size));
+    s.setAttribute("height", String(size));
+    s.setAttribute("fill", "none");
+    s.setAttribute("stroke", "currentColor");
+    s.setAttribute("stroke-width", "2");
+    s.setAttribute("stroke-linecap", "round");
+    s.setAttribute("stroke-linejoin", "round");
+    if (cls) s.setAttribute("class", cls);
+    for (const d of paths) {
+      const p = document.createElementNS(ns, "path");
+      p.setAttribute("d", d);
+      s.appendChild(p);
+    }
+    return s;
   }
 
   function fmtTime(sec) {
-    const s = Math.max(0, Math.floor(Number(sec) || 0));
-    const m = Math.floor(s / 60);
-    const r = s % 60;
-    return `${m}:${String(r).padStart(2, "0")}`;
+    const t = Math.max(0, Math.floor(Number(sec) || 0));
+    const m = Math.floor(t / 60);
+    const s = t % 60;
+    return `${m}:${s < 10 ? "0" : ""}${s}`;
   }
 
-  function fmtKey(semi) {
-    const n = Math.round(Number(semi) || 0);
-    if (n === 0) return "原調";
-    return n > 0 ? `+${n} Key` : `${n} Key`;
+  function fmtRoomCode(code) {
+    const s = String(code || "").replace(/\s+/g, "");
+    return s.length === 6 ? `${s.slice(0, 3)} ${s.slice(3)}` : s;
   }
 
-  // -------------------- Toast --------------------
   let toastTimer = null;
-  function showToast(msg, isError = false) {
+  function showToast(msg, isErr = false) {
     const t = $("toast");
     if (!t || !msg) return;
     t.textContent = msg;
-    t.classList.toggle("error", !!isError);
+    t.classList.toggle("err", !!isErr);
     t.classList.add("show");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => t.classList.remove("show"), 2600);
   }
 
-  // -------------------- Auth & API Helpers --------------------
+  // -------------------- Auth & Session Context --------------------
   const auth = {
     required: false,
     authenticated: true,
@@ -68,34 +83,40 @@
 
   const routeMatch = ROOM_PATH_RE.exec(location.pathname);
   const urlParams = new URLSearchParams(location.search);
-  const roomCode = routeMatch ? routeMatch[1] : "";
-  let roomKey = urlParams.get("k") || "";
-  if (roomCode) {
-    const skey = `ktv_room_key_${roomCode}`;
-    if (roomKey) {
+  const initRoomCode = routeMatch ? routeMatch[1] : "";
+  let initRoomKey = urlParams.get("k") || "";
+  if (initRoomCode) {
+    const skey = `ktv_room_key_${initRoomCode}`;
+    if (initRoomKey) {
       try {
-        sessionStorage.setItem(skey, roomKey);
-        if (window.history && history.replaceState) {
-          history.replaceState(null, "", location.pathname);
-        }
+        sessionStorage.setItem(skey, initRoomKey);
+        if (window.history && history.replaceState) history.replaceState(null, "", location.pathname);
       } catch (_e) {}
     } else {
-      try { roomKey = sessionStorage.getItem(skey) || ""; } catch (_e) {}
+      try { initRoomKey = sessionStorage.getItem(skey) || ""; } catch (_e) {}
     }
   }
-  const ctx = {
-    mode: routeMatch ? "room" : "solo",
-    roomCode,
-    roomKey,
+
+  const appState = {
+    role: initRoomCode ? "guest" : (location.pathname === "/tv" ? "host" : "solo"), // "solo" | "host" | "guest"
+    tvFullscreen: location.pathname === "/tv",
+    activeTab: "search", // "search" | "stage" | "queue"
+    roomCode: initRoomCode,
+    roomKey: initRoomKey,
+    hostSecret: "",
+    roomUrl: "",
     nickname: localStorage.getItem("ktv_nickname") || "朋友",
+    filterCachedOnly: false,
+    catalogTotal: 0,
+    searchTimer: null,
   };
 
   function apiHeaders(extra = {}) {
     const h = { ...extra };
     if (auth.token) h["X-Karaoke-Token"] = auth.token;
-    if (ctx.mode === "room" && ctx.roomCode && ctx.roomKey) {
-      h["X-Room-Code"] = ctx.roomCode;
-      h["X-Room-Key"] = ctx.roomKey;
+    if (appState.role === "guest" && appState.roomCode && appState.roomKey) {
+      h["X-Room-Code"] = appState.roomCode;
+      h["X-Room-Key"] = appState.roomKey;
     }
     return h;
   }
@@ -108,7 +129,7 @@
     }
     const res = await fetch(path, { ...opts, headers });
     const data = await res.json().catch(() => ({}));
-    if (res.status === 401 && data && data.auth_required && ctx.mode === "solo") {
+    if (res.status === 401 && data && data.auth_required && appState.role !== "guest") {
       auth.required = true;
       auth.authenticated = false;
       auth.token = "";
@@ -120,19 +141,18 @@
 
   function showAuthGate(errText = "") {
     $("auth-gate").hidden = false;
-    $("solo-view").hidden = true;
-    $("room-view").hidden = true;
+    $("app-shell").hidden = true;
     $("auth-error").textContent = errText;
   }
 
   async function submitInviteCode() {
     const code = ($("auth-code-input").value || "").trim();
     if (!code) {
-      $("auth-error").textContent = "請先輸入邀請碼";
+      $("auth-error").textContent = "請輸入邀請碼";
       return;
     }
     $("auth-submit-btn").disabled = true;
-    $("auth-error").textContent = "驗證中...";
+    $("auth-error").textContent = "";
     try {
       const r = await apiJson("/api/auth/activate", {
         method: "POST",
@@ -143,317 +163,42 @@
         auth.authenticated = true;
         localStorage.setItem("ktv_access_token", auth.token);
         $("auth-gate").hidden = true;
-        showToast("邀請碼啟用成功！");
-        startActiveMode();
+        $("app-shell").hidden = false;
+        await bootApp();
       } else {
-        $("auth-error").textContent = (r.data && r.data.detail) || "邀請碼無效或已達裝置上限";
+        $("auth-error").textContent = (r.data && r.data.detail) || "邀請碼無效";
       }
     } finally {
       $("auth-submit-btn").disabled = false;
     }
   }
 
-  // ==================== PARTY ROOM REMOTE CLIENT ====================
-  const roomState = {
-    ws: null,
-    connected: false,
-    reconnectTimer: null,
-    reconnectDelay: 1000,
-    pingTimer: null,
-    snapshot: null,
-    filterCachedOnly: false,
-    searchTimer: null,
-  };
-
-  function sendRoomMsg(payload) {
-    if (!roomState.ws || roomState.ws.readyState !== WebSocket.OPEN) {
-      showToast("正在重新連線 K 房...", true);
-      return false;
-    }
-    try {
-      roomState.ws.send(JSON.stringify(payload));
-      return true;
-    } catch (_e) {
-      return false;
-    }
-  }
-
-  function connectRoomWs() {
-    if (!ctx.roomCode || !ctx.roomKey) {
-      showToast("K 房連結缺少驗證金鑰，請重新掃描電視 QR Code", true);
-      return;
-    }
-    if (roomState.ws) {
-      try { roomState.ws.close(); } catch (_e) {}
-    }
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    // Zero guest_key in WS URL — authenticate cleanly via first-frame JSON auth message!
-    const url = `${proto}//${location.host}/ws/room/${ctx.roomCode}`;
-    const ws = new WebSocket(url);
-    roomState.ws = ws;
-
-    ws.onopen = () => {
-      try {
-        ws.send(JSON.stringify({ type: "auth", role: "guest", key: ctx.roomKey, name: ctx.nickname }));
-      } catch (_e) {}
-      roomState.connected = true;
-      roomState.reconnectDelay = 1000;
-      $("header-sub").textContent = `房號 ${ctx.roomCode} · 已連線`;
-      clearInterval(roomState.pingTimer);
-      roomState.pingTimer = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          try { ws.send('{"type":"ping"}'); } catch (_e) {}
-        }
-      }, 25000);
-    };
-
-    ws.onmessage = (ev) => {
-      let msg;
-      try { msg = JSON.parse(ev.data); } catch (_e) { return; }
-      if (!msg || !msg.type) return;
-      if (msg.type === "state" && msg.state) {
-        roomState.snapshot = msg.state;
-        renderRoomState();
-        if (msg.toast) showToast(msg.toast);
-      } else if (msg.type === "danmaku" && msg.text) {
-        showToast(`💬 ${msg.by || "朋友"}：${msg.text}`);
-      } else if (msg.type === "room_closed") {
-        showToast(msg.reason || "K 房已關閉", true);
-        clearTimeout(roomState.reconnectTimer);
-        roomState.connected = false;
-        $("room-host-pill").textContent = "已關閉";
-        $("room-host-pill").className = "status-pill offline";
-      }
-    };
-
-    ws.onclose = (ev) => {
-      roomState.connected = false;
-      clearInterval(roomState.pingTimer);
-      if (ev.code === 4404 || ev.code === 4403) {
-        $("header-sub").textContent = `房號 ${ctx.roomCode} · 已失效`;
-        showToast(ev.code === 4404 ? "此 K 房已關閉或不存在" : "房間金鑰無效，請重新掃描 QR Code", true);
-        return;
-      }
-      $("header-sub").textContent = `房號 ${ctx.roomCode} · 重新連線中...`;
-      clearTimeout(roomState.reconnectTimer);
-      roomState.reconnectTimer = setTimeout(() => {
-        if (ctx.mode === "room") connectRoomWs();
-      }, roomState.reconnectDelay);
-      roomState.reconnectDelay = Math.min(8000, roomState.reconnectDelay * 1.6);
-    };
-  }
-
-  function renderRoomState() {
-    const snap = roomState.snapshot;
-    if (!snap) return;
-
-    const hostPill = $("room-host-pill");
-    if (snap.host_online) {
-      hostPill.textContent = "📺 電視主機在線";
-      hostPill.className = "status-pill online";
-    } else {
-      hostPill.textContent = "⏳ 等待電視主機連線";
-      hostPill.className = "status-pill offline";
-    }
-    $("room-peers-pill").textContent = `${snap.guest_count || 0} 位朋友 · 房號 ${snap.code}`;
-
-    const cur = snap.current;
-    const thumb = $("room-now-thumb");
-    if (cur && cur.video_id) {
-      $("room-now-title").textContent = cur.title || cur.video_id;
-      $("room-now-artist").textContent = cur.artist ? `${cur.artist} · ${cur.added_by || "房主"}點歌` : `${cur.added_by || "房主"}點歌`;
-      thumb.src = cur.thumbnail || `https://i.ytimg.com/vi/${cur.video_id}/hqdefault.jpg`;
-      thumb.hidden = false;
-    } else {
-      $("room-now-title").textContent = "等待播放歌曲...";
-      $("room-now-artist").textContent = "撳「🔍 搜歌點歌」揀歌即刻喺電視開唱";
-      thumb.hidden = true;
-    }
-
-    const p = snap.player || {};
-    const pct = p.duration > 0 ? Math.min(100, Math.max(0, (p.current_time / p.duration) * 100)) : 0;
-    $("room-progress-fill").style.width = `${pct.toFixed(1)}%`;
-
-    const vv = Number(p.vocal_volume || 0);
-    $("room-vocal-slider").value = String(vv);
-    $("room-vocal-val").textContent = vv === 0 ? "純伴奏 0%" : (vv >= 95 ? "原唱 100%" : `導唱 ${vv}%`);
-    [0, 25, 100].forEach((m) => {
-      const btn = $(`rmix-${m}`);
-      if (btn) btn.classList.toggle("active", Math.abs(vv - m) <= 4);
-    });
-
-    $("room-key-val").textContent = fmtKey(p.semitones || 0);
-    $("room-pause-icon").textContent = p.paused ? "▶" : "⏸";
-    $("room-pause-txt").textContent = p.paused ? "繼續" : "暫停";
-    const lyrBtn = $("room-btn-lyrics");
-    lyrBtn.textContent = p.lyrics_enabled !== false ? "KTV 歌詞：開" : "KTV 歌詞：關";
-    lyrBtn.classList.toggle("active", p.lyrics_enabled !== false);
-
-    // Render queue
-    const q = Array.isArray(snap.queue) ? snap.queue : [];
-    $("room-q-count").textContent = String(q.length);
-    const qList = $("room-queue-list");
-    qList.textContent = "";
-    if (q.length === 0) {
-      qList.appendChild(el("div", { className: "empty-state", textContent: "未有排隊歌曲，撳右上角「+ 去點歌」加入！" }));
-      return;
-    }
-    q.forEach((item, idx) => {
-      let badgeEl;
-      if (item.sep_status === "ready" || item.cached) {
-        badgeEl = el("span", { className: "badge-ready", textContent: "⚡ 已就緒" });
-      } else if (item.sep_status === "running" || item.sep_status === "queued") {
-        badgeEl = el("span", { className: "badge-proc", textContent: `🔄 背景拆軌 ${item.sep_progress || 5}%` });
-      } else if (item.sep_status === "error") {
-        badgeEl = el("span", { className: "badge-yt", textContent: "⚠️ 處理失敗" });
-      } else {
-        badgeEl = el("span", { textContent: "⏳ 等待拆軌" });
-      }
-      const acts = [];
-      if (idx > 0) {
-        acts.push(el("button", {
-          className: "act-btn primary",
-          type: "button",
-          textContent: "插播",
-          onClick: () => sendRoomMsg({ type: "queue_promote", uid: item.uid }),
-        }));
-      } else {
-        acts.push(el("span", { className: "badge-ready", textContent: "下首" }));
-      }
-      acts.push(el("button", {
-        className: "act-btn",
-        type: "button",
-        textContent: "✕",
-        onClick: () => sendRoomMsg({ type: "queue_remove", uid: item.uid }),
-      }));
-
-      qList.appendChild(el("div", { className: "song-item" }, [
-        el("img", { className: "song-thumb", src: item.thumbnail || `https://i.ytimg.com/vi/${item.video_id}/hqdefault.jpg`, alt: "", loading: "lazy" }),
-        el("div", { className: "song-info" }, [
-          el("div", { className: "song-title", textContent: `${idx + 1}. ${item.title}` }),
-          el("div", { className: "song-sub" }, [
-            el("span", { textContent: item.added_by || "朋友" }),
-            "·",
-            badgeEl,
-          ]),
-        ]),
-        el("div", { className: "song-actions" }, acts),
-      ]));
-    });
-  }
-
-  async function runRoomSearch() {
-    const q = ($("room-search-input").value || "").trim();
-    const statusEl = $("room-search-status");
-    statusEl.textContent = q ? "搜尋歌庫及 YouTube 中..." : "載入現有歌庫...";
-    const params = new URLSearchParams({
-      q,
-      youtube: roomState.filterCachedOnly ? "0" : "1",
-      limit: (!q || roomState.filterCachedOnly) ? "500" : "24",
-    });
-    const res = await apiJson(`/api/search?${params.toString()}`);
-    const list = $("room-search-list");
-    list.textContent = "";
-    if (!res.ok) {
-      statusEl.textContent = (res.data && res.data.detail) || "搜尋失敗，請重試";
-      return;
-    }
-    const items = (res.data && res.data.items) || [];
-    statusEl.textContent = q
-      ? `搵到 ${items.length} 首相關歌曲（點選後自動加入歌單並背景預拆軌）`
-      : `歌庫共 ${items.length} 首即唱歌曲（打字可搜全個 YouTube）`;
-
-    if (items.length === 0) {
-      list.appendChild(el("div", { className: "empty-state", textContent: "搵唔到相關歌曲，試下輸入其他關鍵字或貼 YouTube 網址" }));
-      return;
-    }
-    for (const it of items) {
-      const badge = it.cached
-        ? el("span", { className: "badge-ready", textContent: "⚡ 歌庫即唱" })
-        : el("span", { className: "badge-yt", textContent: "▶ YouTube 新歌" });
-      const subParts = [];
-      if (it.artist) subParts.push(el("span", { textContent: it.artist }));
-      if (it.duration_text) subParts.push(el("span", { textContent: it.duration_text }));
-      subParts.push(badge);
-
-      list.appendChild(el("div", { className: "song-item" }, [
-        el("img", { className: "song-thumb", src: it.thumbnail, alt: "", loading: "lazy" }),
-        el("div", { className: "song-info" }, [
-          el("div", { className: "song-title", textContent: it.title }),
-          el("div", { className: "song-sub" }, subParts),
-        ]),
-        el("div", { className: "song-actions" }, [
-          el("button", {
-            className: "act-btn",
-            type: "button",
-            textContent: "插播",
-            onClick: () => {
-              if (sendRoomMsg({
-                type: "queue_add",
-                video_id: it.video_id,
-                title: it.title,
-                artist: it.artist,
-                duration: it.duration || 0,
-                play_next: true,
-              })) {
-                switchRoomSubTab("remote");
-              }
-            },
-          }),
-          el("button", {
-            className: "act-btn primary",
-            type: "button",
-            textContent: "+ 點歌",
-            onClick: () => {
-              if (sendRoomMsg({
-                type: "queue_add",
-                video_id: it.video_id,
-                title: it.title,
-                artist: it.artist,
-                duration: it.duration || 0,
-                play_next: false,
-              })) {
-                switchRoomSubTab("remote");
-              }
-            },
-          }),
-        ]),
-      ]));
-    }
-  }
-
-  function switchRoomSubTab(tab) {
-    const isRemote = tab === "remote";
-    $("rpanel-remote").hidden = !isRemote;
-    $("rpanel-search").hidden = isRemote;
-    $("rtab-remote").classList.toggle("active", isRemote);
-    $("rtab-search").classList.toggle("active", !isRemote);
-    if (!isRemote && $("room-search-list").children.length === 0) {
-      runRoomSearch();
-    }
-  }
-
-  // ==================== SOLO MOBILE KARAOKE ENGINE (iOS Safari Safe) ====================
-  class SoloAudioEngine {
+  // ==================== WEB AUDIO ENGINE (SOLO + HOST) ====================
+  class KaraokeAudioEngine {
     constructor() {
       this.ctx = null;
-      this.workletReady = false;
-      this.pitchNode = null;
       this.instGain = null;
-      this.vocalGain = null;
-      this.instSource = null;
-      this.vocalSource = null;
+      this.vocGain = null;
+      this.masterGain = null;
+      this.pitchNode = null;
+      this.workletLoaded = false;
+      this.instSrc = null;
+      this.vocSrc = null;
       this.instBuf = null;
-      this.vocalBuf = null;
-      this.bufCache = new Map(); // videoId -> { instBuf, vocalBuf }
+      this.vocBuf = null;
+      this.vocLoading = false;
+      this.loadedVid = "";
+      this.loadedVer = "";
+      this.vocalVolume = 0.0;
+      this.masterVolume = 1.0;
+      this.muted = false;
+      this.semitones = 0;
       this.playing = false;
       this.startCtxTime = 0;
       this.offsetSec = 0;
       this.duration = 0;
-      this.vocalVolume = 0;
-      this.semitones = 0;
       this.onEnded = null;
-      this._endGuard = 0;
+      this._bufCache = new Map();
     }
 
     async ensureContext() {
@@ -461,160 +206,147 @@
         const AC = window.AudioContext || window.webkitAudioContext;
         this.ctx = new AC();
         this.instGain = this.ctx.createGain();
-        this.vocalGain = this.ctx.createGain();
+        this.vocGain = this.ctx.createGain();
+        this.masterGain = this.ctx.createGain();
         this.instGain.gain.value = 1.0;
-        this.vocalGain.gain.value = this.vocalVolume / 100;
+        this.vocGain.gain.value = this.vocalVolume;
+        this.masterGain.gain.value = this.muted ? 0.0 : this.masterVolume;
 
-        try {
-          if (this.ctx.audioWorklet) {
+        if (this.ctx.audioWorklet) {
+          try {
             await this.ctx.audioWorklet.addModule("/static/pitch-worklet.js");
-            this.pitchNode = new AudioWorkletNode(this.ctx, "karaoke-pitch-processor", {
+            this.pitchNode = new AudioWorkletNode(this.ctx, "karaoke-pitch-shifter", {
               numberOfInputs: 1,
               numberOfOutputs: 1,
               outputChannelCount: [2],
             });
+            this.workletLoaded = true;
             this.instGain.connect(this.pitchNode);
-            this.vocalGain.connect(this.pitchNode);
-            this.pitchNode.connect(this.ctx.destination);
-            this.workletReady = true;
+            this.vocGain.connect(this.pitchNode);
+            this.pitchNode.connect(this.masterGain);
+          } catch (_e) {
+            this.instGain.connect(this.masterGain);
+            this.vocGain.connect(this.masterGain);
           }
-        } catch (_e) {
-          this.pitchNode = null;
-          this.workletReady = false;
+        } else {
+          this.instGain.connect(this.masterGain);
+          this.vocGain.connect(this.masterGain);
         }
-        if (!this.workletReady) {
-          this.instGain.connect(this.ctx.destination);
-          this.vocalGain.connect(this.ctx.destination);
-        }
+        this.masterGain.connect(this.ctx.destination);
       }
       if (this.ctx.state === "suspended") {
-        await this.ctx.resume();
+        await this.ctx.resume().catch(() => {});
       }
+      return this.ctx.state === "running";
+    }
+
+    async fetchDecode(path) {
+      if (this._bufCache.has(path)) {
+        const v = this._bufCache.get(path);
+        this._bufCache.delete(path);
+        this._bufCache.set(path, v);
+        return v;
+      }
+      const res = await fetch(path, { headers: apiHeaders() });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const raw = await res.arrayBuffer();
+      const decoded = await this.ctx.decodeAudioData(raw.slice(0));
+      this._bufCache.set(path, decoded);
+      while (this._bufCache.size > 4) {
+        this._bufCache.delete(this._bufCache.keys().next().value);
+      }
+      return decoded;
     }
 
     stopSources() {
-      this._endGuard += 1;
-      for (const s of [this.instSource, this.vocalSource]) {
+      for (const s of [this.instSrc, this.vocSrc]) {
         if (s) {
-          try { s.onended = null; s.stop(); } catch (_e) {}
-          try { s.disconnect(); } catch (_e) {}
+          try { s.onended = null; s.stop(); s.disconnect(); } catch (_e) {}
         }
       }
-      this.instSource = null;
-      this.vocalSource = null;
+      this.instSrc = null;
+      this.vocSrc = null;
       this.playing = false;
     }
 
     getCurrentTime() {
-      if (!this.ctx) return this.offsetSec;
-      if (!this.playing) return this.offsetSec;
-      const t = (this.ctx.currentTime - this.startCtxTime) + this.offsetSec;
-      return Math.max(0, Math.min(this.duration || t, t));
-    }
-
-    setVocalVolume(pct) {
-      this.vocalVolume = Math.max(0, Math.min(100, Number(pct) || 0));
-      if (this.vocalGain && this.ctx) {
-        this.vocalGain.gain.setTargetAtTime(this.vocalVolume / 100, this.ctx.currentTime, 0.02);
-      }
-    }
-
-    setSemitones(semi) {
-      this.semitones = Math.max(-6, Math.min(6, Math.round(Number(semi) || 0)));
-      if (this.pitchNode && this.ctx) {
-        const param = this.pitchNode.parameters.get("semitones");
-        if (param) param.setValueAtTime(this.semitones, this.ctx.currentTime);
-      }
-    }
-
-    async fetchDecodeStem(url) {
-      const res = await fetch(url, { headers: apiHeaders() });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const ab = await res.arrayBuffer();
-      if (!ab || ab.byteLength < 8192) throw new Error("Empty audio");
-      return await this.ctx.decodeAudioData(ab);
+      if (!this.instBuf) return 0;
+      if (!this.playing || !this.ctx) return this.offsetSec;
+      return Math.max(0, Math.min(this.duration, this.offsetSec + (this.ctx.currentTime - this.startCtxTime)));
     }
 
     async loadAndPlay(videoId, audioVer = "") {
-      await this.ensureContext();
+      const running = await this.ensureContext();
       this.stopSources();
+      const qv = audioVer ? `?v=${encodeURIComponent(audioVer)}` : "";
+      const instPath = `/api/audio/${videoId}/pure/instrumental${qv}`;
+      this.loadedVid = videoId;
+      this.loadedVer = audioVer;
+      this.vocBuf = null;
+      this.instBuf = await this.fetchDecode(instPath);
+      this.duration = this.instBuf.duration || 0;
       this.offsetSec = 0;
-      const vq = audioVer ? `?v=${encodeURIComponent(audioVer)}` : "";
-
-      let cached = this.bufCache.get(videoId);
-      if (!cached) {
-        const instBuf = await this.fetchDecodeStem(`/api/audio/${videoId}/pure/instrumental${vq}`);
-        cached = { instBuf, vocalBuf: null };
-        this.bufCache.set(videoId, cached);
-        if (this.bufCache.size > 4) {
-          const oldestKey = this.bufCache.keys().next().value;
-          if (oldestKey !== videoId) this.bufCache.delete(oldestKey);
-        }
+      if (this.vocalVolume > 0.001) await this.ensureVocalsLoaded();
+      if (running) {
+        this.startAt(0);
       }
-      this.instBuf = cached.instBuf;
-      this.vocalBuf = cached.vocalBuf;
-      this.duration = this.instBuf.duration;
-      this.playFrom(0);
+      if (!this.vocBuf) this.ensureVocalsLoaded();
+      return running;
+    }
 
-      // Hot-attach vocals stem in background without delaying start!
-      if (!cached.vocalBuf) {
-        const curVid = videoId;
-        this.fetchDecodeStem(`/api/audio/${curVid}/pure/vocals${vq}`)
-          .then((vBuf) => {
-            cached.vocalBuf = vBuf;
-            if (soloState.current && soloState.current.video_id === curVid) {
-              this.vocalBuf = vBuf;
-              if (this.playing && !this.vocalSource && this.ctx) {
-                const pos = this.getCurrentTime();
-                if (pos < vBuf.duration - 0.1) {
-                  const vs = this.ctx.createBufferSource();
-                  vs.buffer = vBuf;
-                  vs.connect(this.vocalGain);
-                  vs.start(this.ctx.currentTime, pos);
-                  this.vocalSource = vs;
-                }
-              }
-            }
-          })
-          .catch(() => {});
+    async ensureVocalsLoaded() {
+      if (this.vocBuf || this.vocLoading || !this.loadedVid) return;
+      this.vocLoading = true;
+      const vid = this.loadedVid;
+      const qv = this.loadedVer ? `?v=${encodeURIComponent(this.loadedVer)}` : "";
+      try {
+        const buf = await this.fetchDecode(`/api/audio/${vid}/pure/vocals${qv}`);
+        if (this.loadedVid !== vid) return;
+        this.vocBuf = buf;
+        if (this.playing && !this.vocSrc && this.ctx) {
+          const pos = this.getCurrentTime();
+          const vs = this.ctx.createBufferSource();
+          vs.buffer = this.vocBuf;
+          vs.connect(this.vocGain);
+          vs.start(this.ctx.currentTime + 0.02, Math.min(pos + 0.02, Math.max(0, this.vocBuf.duration - 0.05)));
+          this.vocSrc = vs;
+        }
+      } catch (_e) {
+      } finally {
+        this.vocLoading = false;
       }
     }
 
-    playFrom(sec) {
-      if (!this.ctx || !this.instBuf) return;
+    startAt(sec) {
+      if (!this.instBuf || !this.ctx) return;
       this.stopSources();
-      const pos = Math.max(0, Math.min(Math.max(0, this.duration - 0.05), Number(sec) || 0));
-      const guard = ++this._endGuard;
-
-      if (this.pitchNode) {
-        try { this.pitchNode.port.postMessage({ type: "reset", semitones: this.semitones }); } catch (_e) {}
-      }
-
-      const t0 = this.ctx.currentTime + 0.02;
+      const pos = Math.max(0, Math.min(sec, Math.max(0, this.duration - 0.05)));
+      const when = this.ctx.currentTime + 0.03;
       const isrc = this.ctx.createBufferSource();
       isrc.buffer = this.instBuf;
       isrc.connect(this.instGain);
       isrc.onended = () => {
-        if (guard === this._endGuard && this.playing) {
+        if (this.instSrc === isrc && this.playing) {
           this.playing = false;
           this.offsetSec = this.duration;
           if (typeof this.onEnded === "function") this.onEnded();
         }
       };
-      isrc.start(t0, pos);
-      this.instSource = isrc;
+      isrc.start(when, pos);
+      this.instSrc = isrc;
 
-      if (this.vocalBuf && pos < this.vocalBuf.duration - 0.05) {
+      if (this.vocBuf) {
         const vsrc = this.ctx.createBufferSource();
-        vsrc.buffer = this.vocalBuf;
-        vsrc.connect(this.vocalGain);
-        vsrc.start(t0, pos);
-        this.vocalSource = vsrc;
+        vsrc.buffer = this.vocBuf;
+        vsrc.connect(this.vocGain);
+        vsrc.start(when, Math.min(pos, Math.max(0, this.vocBuf.duration - 0.05)));
+        this.vocSrc = vsrc;
       }
-
-      this.startCtxTime = t0;
       this.offsetSec = pos;
+      this.startCtxTime = when;
       this.playing = true;
+      this.applyPitch();
+      this.applyGains();
     }
 
     pause() {
@@ -623,346 +355,964 @@
       this.stopSources();
     }
 
-    togglePlay() {
-      if (!this.instBuf) return false;
-      if (this.playing) {
-        this.pause();
-      } else {
-        this.playFrom(this.offsetSec >= this.duration - 0.2 ? 0 : this.offsetSec);
+    async resume() {
+      if (!this.instBuf || this.playing) return;
+      await this.ensureContext();
+      this.startAt(this.offsetSec >= this.duration - 0.2 ? 0 : this.offsetSec);
+    }
+
+    setVocalVolume(v) {
+      this.vocalVolume = Math.max(0, Math.min(1, Number(v) || 0));
+      if (this.vocalVolume > 0.001 && !this.vocBuf) this.ensureVocalsLoaded();
+      this.applyGains();
+    }
+
+    setMasterVolume(v) {
+      this.masterVolume = Math.max(0, Math.min(1, Number(v) || 0));
+      if (this.masterVolume > 0) this.muted = false;
+      this.applyGains();
+    }
+
+    toggleMute() {
+      this.muted = !this.muted;
+      this.applyGains();
+    }
+
+    applyGains() {
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+      if (this.vocGain) this.vocGain.gain.setTargetAtTime(this.vocalVolume, now, 0.02);
+      if (this.masterGain) this.masterGain.gain.setTargetAtTime(this.muted ? 0.0 : this.masterVolume, now, 0.02);
+    }
+
+    setSemitones(s) {
+      this.semitones = Math.max(-6, Math.min(6, Math.round(Number(s) || 0)));
+      this.applyPitch();
+    }
+
+    applyPitch() {
+      if (this.pitchNode && this.workletLoaded && this.ctx) {
+        const p = this.pitchNode.parameters.get("semitones");
+        if (p) p.setTargetAtTime(this.semitones, this.ctx.currentTime, 0.02);
       }
-      return this.playing;
     }
   }
 
-  const soloEngine = new SoloAudioEngine();
-  const soloState = {
+  const engine = new KaraokeAudioEngine();
+
+  // ==================== STAGE & QUEUE STATE ====================
+  const stage = {
     current: null,
-    queue: [],
+    queue: [], // used in solo mode (in host/guest mode roomState.snapshot.queue is source of truth)
     lyrics: [],
+    lyricsVisible: true,
     lyricsOffset: 0.0,
     mvOn: false,
     mvIframe: null,
     lastMvSyncAt: 0,
-    filterCachedOnly: false,
-    searchTimer: null,
-    sepPollTimer: null,
-    lyricsPollTimer: null,
     renderedTopIdx: -1,
     renderedBotIdx: -1,
     scrubberDragging: false,
+    sepPollTimer: null,
+    lyricsPollTimer: null,
+    danmakuLane: 0,
   };
 
-  soloEngine.onEnded = () => {
-    $("solo-btn-play").textContent = "▶";
-    syncMvCommand("pauseVideo");
-    if (soloState.queue.length > 0) {
-      soloPlayNext();
-    }
+  // ==================== ROOM WEBSOCKET CLIENT (BOTH HOST & GUEST) ====================
+  const room = {
+    ws: null,
+    connected: false,
+    reconnectTimer: null,
+    reconnectDelay: 1000,
+    pingTimer: null,
+    syncTimer: null,
+    snapshot: null,
   };
 
-  function syncMvCommand(func, args = []) {
-    if (!soloState.mvOn || !soloState.mvIframe || !soloState.mvIframe.contentWindow) return;
+  function sendWs(payload) {
+    if (!room.ws || room.ws.readyState !== WebSocket.OPEN) return false;
     try {
-      soloState.mvIframe.contentWindow.postMessage(
+      room.ws.send(JSON.stringify(payload));
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function disconnectRoomWs() {
+    clearTimeout(room.reconnectTimer);
+    clearInterval(room.pingTimer);
+    clearInterval(room.syncTimer);
+    room.reconnectTimer = null;
+    room.pingTimer = null;
+    room.syncTimer = null;
+    room.connected = false;
+    if (room.ws) {
+      try { room.ws.onclose = null; room.ws.onmessage = null; room.ws.close(); } catch (_e) {}
+      room.ws = null;
+    }
+  }
+
+  function connectRoomWs() {
+    if (appState.role === "solo" || !appState.roomCode) return;
+    const key = appState.role === "host" ? appState.hostSecret : appState.roomKey;
+    if (!key) return;
+    disconnectRoomWs();
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${location.host}/ws/room/${appState.roomCode}`);
+    room.ws = ws;
+
+    ws.onopen = () => {
+      if (room.ws !== ws) return;
+      room.connected = true;
+      room.reconnectDelay = 1000;
+      const role = appState.role === "host" ? "host" : "guest";
+      const name = role === "host" ? "電視主機" : appState.nickname;
+      try {
+        ws.send(JSON.stringify({ type: "auth", role, key, name }));
+      } catch (_e) {}
+      room.pingTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          try { ws.send('{"type":"ping"}'); } catch (_e) {}
+        }
+      }, 25000);
+      if (role === "host") {
+        sendHostSync();
+        room.syncTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) sendHostSync();
+        }, 2500);
+      }
+      updateChrome();
+    };
+
+    ws.onmessage = (ev) => {
+      if (room.ws !== ws) return;
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (_e) { return; }
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "state" && msg.state) {
+        room.snapshot = msg.state;
+        onRoomStateUpdated();
+        if (msg.toast) showToast(msg.toast);
+      } else if (msg.type === "cmd" && appState.role === "host") {
+        handleHostCmd(msg);
+      } else if (msg.type === "danmaku" && appState.role === "host") {
+        spawnDanmaku(msg.text, msg.by, msg.color);
+      } else if (msg.type === "room_closed") {
+        showToast("K 房已關閉");
+        leaveOrCloseRoom(false);
+      }
+    };
+
+    ws.onclose = (ev) => {
+      if (room.ws !== ws) return;
+      room.ws = null;
+      room.connected = false;
+      clearInterval(room.pingTimer);
+      clearInterval(room.syncTimer);
+      if (ev && (ev.code === 4404 || ev.code === 4403 || ev.code === 4401)) {
+        showToast(ev.code === 4404 ? "K 房已結束" : "房號驗證失效", true);
+        leaveOrCloseRoom(false);
+        return;
+      }
+      if (appState.role !== "solo") {
+        room.reconnectTimer = setTimeout(() => {
+          room.reconnectDelay = Math.min(8000, room.reconnectDelay * 1.6);
+          connectRoomWs();
+        }, room.reconnectDelay);
+      }
+      updateChrome();
+    };
+  }
+
+  function sendHostSync() {
+    if (appState.role !== "host" || !room.connected) return;
+    sendWs({
+      type: "host_sync",
+      video_id: stage.current ? stage.current.video_id : "",
+      title: stage.current ? stage.current.title : "",
+      artist: stage.current ? (stage.current.artist || "") : "",
+      current_time: engine.getCurrentTime(),
+      duration: engine.duration || 0,
+      paused: !engine.playing,
+      vocal_volume: Math.round(engine.vocalVolume * 100),
+      semitones: engine.semitones,
+      lyrics_enabled: stage.lyricsVisible,
+      lyrics_offset: stage.lyricsOffset,
+    });
+  }
+
+  function handleHostCmd(msg) {
+    const a = String(msg.action || "");
+    if (a === "set_vocal_volume") {
+      setVocalPct(Number(msg.value) || 0);
+      sendHostSync();
+    } else if (a === "set_semitones") {
+      engine.setSemitones(Number(msg.value) || 0);
+      updateStageControls();
+      sendHostSync();
+    } else if (a === "set_paused") {
+      if (msg.paused) {
+        engine.pause();
+        syncMv("pauseVideo");
+      } else {
+        engine.resume().then(() => syncMv("playVideo"));
+      }
+      updatePlayButtons();
+      sendHostSync();
+    } else if (a === "replay") {
+      if (engine.instBuf) {
+        engine.startAt(0);
+        syncMv("seekTo", [0, true]);
+        syncMv("playVideo");
+        updatePlayButtons();
+      }
+      sendHostSync();
+    } else if (a === "set_lyrics_enabled") {
+      stage.lyricsVisible = !!msg.enabled;
+      updateStageControls();
+      sendHostSync();
+    } else if (a === "set_lyrics_offset") {
+      stage.lyricsOffset = Math.max(-5, Math.min(5, Math.round((Number(msg.value) || 0) * 10) / 10));
+      updateStageControls();
+      sendHostSync();
+    } else if (a === "play_video" && msg.video_id) {
+      startSong({
+        video_id: String(msg.video_id),
+        title: String(msg.title || msg.video_id),
+        artist: String(msg.artist || ""),
+      });
+    }
+  }
+
+  function onRoomStateUpdated() {
+    const st = room.snapshot;
+    if (!st) return;
+    // Host auto-play first queued song when idle!
+    if (appState.role === "host" && !stage.current && Array.isArray(st.queue) && st.queue.length > 0) {
+      sendWs({ type: "skip_next" });
+    }
+    updateChrome();
+    renderQueueView();
+    if (appState.role === "guest") renderGuestRemote();
+    if (appState.role === "host") updateTvOverlays();
+  }
+
+  // ==================== PHONE-FIRST ROOM ACTIONS ====================
+  async function createHostRoom(enterTv = false) {
+    $("sheet-err").textContent = "";
+    const btn = $("btn-create-room");
+    if (btn) btn.disabled = true;
+    try {
+      const r = await apiJson("/api/rooms", {
+        method: "POST",
+        body: {
+          video_id: stage.current ? stage.current.video_id : "",
+          title: stage.current ? stage.current.title : "",
+          artist: stage.current ? (stage.current.artist || "") : "",
+          duration: engine.duration || 0,
+        },
+      });
+      if (!r.ok || !r.data || !r.data.code) {
+        $("sheet-err").textContent = (r.data && r.data.detail) || "無法建立房間";
+        return false;
+      }
+      appState.role = "host";
+      appState.roomCode = String(r.data.code);
+      appState.hostSecret = String(r.data.host_secret || "");
+      appState.roomKey = String(r.data.guest_key || "");
+      appState.roomUrl = String(r.data.room_url || `${location.origin}/r/${appState.roomCode}?k=${appState.roomKey}`);
+      room.snapshot = r.data.state || null;
+      try {
+        sessionStorage.setItem("ktv_web_host_v1", JSON.stringify({
+          code: appState.roomCode,
+          hostSecret: appState.hostSecret,
+          roomKey: appState.roomKey,
+          roomUrl: appState.roomUrl,
+        }));
+      } catch (_e) {}
+      connectRoomWs();
+      renderRoomSheet();
+      updateTvOverlays();
+      updateChrome();
+      if (enterTv) {
+        closeRoomSheet();
+        setTvFullscreen(true);
+      }
+      return true;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function joinRoomByPin(rawCode) {
+    const clean = String(rawCode || "").replace(/\s+/g, "");
+    if (!ROOM_CODE_RE.test(clean)) {
+      $("sheet-err").textContent = "請輸入 6 位數字房號";
+      return;
+    }
+    $("sheet-err").textContent = "";
+    $("btn-join-code").disabled = true;
+    try {
+      const r = await apiJson("/api/rooms/join", { method: "POST", body: { code: clean } });
+      if (!r.ok || !r.data || !r.data.guest_key) {
+        $("sheet-err").textContent = (r.data && r.data.detail) || "找不到此房號";
+        return;
+      }
+      engine.stopSources();
+      appState.role = "guest";
+      appState.roomCode = String(r.data.code);
+      appState.roomKey = String(r.data.guest_key);
+      appState.hostSecret = "";
+      room.snapshot = r.data.state || null;
+      try {
+        sessionStorage.setItem(`ktv_room_key_${appState.roomCode}`, appState.roomKey);
+        if (window.history && history.replaceState) history.replaceState(null, "", `/r/${appState.roomCode}`);
+      } catch (_e) {}
+      closeRoomSheet();
+      connectRoomWs();
+      updateChrome();
+      switchTab("search");
+      showToast(`已加入 ${fmtRoomCode(appState.roomCode)}`);
+    } finally {
+      $("btn-join-code").disabled = false;
+    }
+  }
+
+  async function leaveOrCloseRoom(sendClose = true) {
+    const wasHost = appState.role === "host";
+    const oldCode = appState.roomCode;
+    const oldSec = appState.hostSecret;
+    if (sendClose && wasHost && oldCode && oldSec) {
+      sendWs({ type: "close_room" });
+      apiJson(`/api/rooms/${oldCode}/close`, { method: "POST", body: { host_secret: oldSec } });
+    }
+    disconnectRoomWs();
+    setTvFullscreen(false);
+    appState.role = "solo";
+    appState.roomCode = "";
+    appState.roomKey = "";
+    appState.hostSecret = "";
+    appState.roomUrl = "";
+    room.snapshot = null;
+    try {
+      sessionStorage.removeItem("ktv_web_host_v1");
+      if (location.pathname !== "/m" && location.pathname !== "/") {
+        history.replaceState(null, "", "/m");
+      }
+    } catch (_e) {}
+    closeRoomSheet();
+    updateChrome();
+    renderQueueView();
+  }
+
+  function renderQrInto(container, url, sizePx) {
+    if (!container) return;
+    container.textContent = "";
+    const fn = window.__ktvRenderQrSvg;
+    if (typeof fn === "function" && url) {
+      try {
+        container.appendChild(fn(url, sizePx));
+      } catch (_e) {}
+    }
+  }
+
+  function setTvFullscreen(on) {
+    appState.tvFullscreen = !!on;
+    document.body.classList.toggle("tv-mode", appState.tvFullscreen);
+    if (appState.tvFullscreen) {
+      switchTab("stage");
+      updateTvOverlays();
+      const docEl = document.documentElement;
+      if (docEl && docEl.requestFullscreen && !document.fullscreenElement) {
+        docEl.requestFullscreen().catch(() => {});
+      }
+    } else if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    }
+    updateStageEmptyAndStandby();
+  }
+
+  function updateTvOverlays() {
+    const isHost = appState.role === "host";
+    const st = room.snapshot;
+    const gc = st ? Number(st.guest_count || 0) : 0;
+    const q = st && Array.isArray(st.queue) ? st.queue : [];
+    const codeFmt = fmtRoomCode(appState.roomCode);
+
+    // Fullscreen TV standby QR
+    if (isHost && appState.roomUrl) {
+      renderQrInto($("tv-standby-qr"), appState.roomUrl, 210);
+      $("tv-standby-code").textContent = codeFmt;
+      $("tv-standby-peers").textContent = gc > 0 ? `${gc} 部手機已連線` : "掃碼或輸入房號點歌";
+
+      // Corner QR when playing in TV fullscreen
+      renderQrInto($("tv-corner-qr"), appState.roomUrl, 62);
+      $("tv-corner-code").textContent = codeFmt;
+      $("tv-corner-next").textContent = q.length > 0 ? `下一首 · ${q[0].title}` : (gc > 0 ? `${gc} 人已連線` : "");
+    }
+    $("tv-corner").hidden = !(appState.tvFullscreen && isHost && stage.current);
+    updateStageEmptyAndStandby();
+  }
+
+  function updateStageEmptyAndStandby() {
+    const hasSong = !!stage.current;
+    const showStandby = appState.tvFullscreen && appState.role === "host" && !hasSong;
+    $("tv-standby").hidden = !showStandby;
+    $("stage-empty").hidden = hasSong || showStandby;
+    $("lyrics-dual").hidden = !hasSong || !stage.lyricsVisible;
+    $("tv-corner").hidden = !(appState.tvFullscreen && appState.role === "host" && hasSong);
+  }
+
+  function openRoomSheet() {
+    $("sheet-err").textContent = "";
+    renderRoomSheet();
+    $("room-modal").hidden = false;
+  }
+
+  function closeRoomSheet() {
+    $("room-modal").hidden = true;
+  }
+
+  function renderRoomSheet() {
+    const role = appState.role;
+    $("sheet-idle").hidden = role !== "solo";
+    $("sheet-host").hidden = role !== "host";
+    $("sheet-guest").hidden = role !== "guest";
+    const gc = room.snapshot ? Number(room.snapshot.guest_count || 0) : 0;
+    if (role === "host") {
+      renderQrInto($("sheet-qr-box"), appState.roomUrl, 176);
+      $("sheet-code").textContent = fmtRoomCode(appState.roomCode);
+      $("sheet-peers").textContent = `${gc} 人已連線`;
+    } else if (role === "guest") {
+      $("sheet-guest-code").textContent = fmtRoomCode(appState.roomCode);
+      $("sheet-guest-peers").textContent = `${gc} 人已連線`;
+      $("sheet-name-input").value = appState.nickname;
+    }
+  }
+
+  // ==================== CHROME & NAVIGATION ====================
+  function updateChrome() {
+    const isGuest = appState.role === "guest";
+    const isHost = appState.role === "host";
+    const gc = room.snapshot ? Number(room.snapshot.guest_count || 0) : 0;
+
+    $("room-live-dot").hidden = !(isHost || isGuest);
+    $("btn-room-sheet").classList.toggle("live", isHost || isGuest);
+    if (isHost) {
+      $("room-btn-text").textContent = gc > 0 ? `${fmtRoomCode(appState.roomCode)} · ${gc}` : fmtRoomCode(appState.roomCode);
+    } else if (isGuest) {
+      $("room-btn-text").textContent = fmtRoomCode(appState.roomCode);
+    } else {
+      $("room-btn-text").textContent = "K 房";
+    }
+
+    $("remote-banner").hidden = !isGuest;
+    if (isGuest) {
+      const hostOn = !!(room.snapshot && room.snapshot.host_online);
+      $("remote-host-dot").classList.toggle("off", !hostOn);
+      $("remote-banner-label").textContent = `K 房 ${fmtRoomCode(appState.roomCode)}`;
+      $("remote-peers-label").textContent = gc > 0 ? `${gc} 人` : "";
+      $("btn-edit-name").textContent = appState.nickname;
+    }
+
+    $("nav-stage-lbl").textContent = isGuest ? "遙控" : "唱K";
+
+    const qLen = (isHost || isGuest)
+      ? (room.snapshot && Array.isArray(room.snapshot.queue) ? room.snapshot.queue.length : 0)
+      : stage.queue.length;
+    const badge = $("nav-q-badge");
+    badge.textContent = String(qLen);
+    badge.hidden = qLen === 0;
+
+    // Mini player shown only on Search / Queue when audio is loaded in solo/host mode
+    const showMini = !isGuest && !!stage.current && appState.activeTab !== "stage" && !appState.tvFullscreen;
+    $("mini-player").hidden = !showMini;
+    if (showMini) {
+      $("mini-thumb").src = `https://i.ytimg.com/vi/${stage.current.video_id}/hqdefault.jpg`;
+      $("mini-title").textContent = stage.current.title || stage.current.video_id;
+      $("mini-sub").textContent = stage.current.artist || "";
+    }
+
+    renderRoomSheet();
+  }
+
+  function switchTab(tab) {
+    appState.activeTab = tab;
+    const isGuest = appState.role === "guest";
+    $("view-search").hidden = tab !== "search";
+    $("view-stage").hidden = !(tab === "stage" && !isGuest);
+    $("view-remote").hidden = !(tab === "stage" && isGuest);
+    $("view-queue").hidden = tab !== "queue";
+
+    $("nav-search").classList.toggle("active", tab === "search");
+    $("nav-stage").classList.toggle("active", tab === "stage");
+    $("nav-queue").classList.toggle("active", tab === "queue");
+
+    if (tab === "queue") renderQueueView();
+    if (tab === "stage" && isGuest) renderGuestRemote();
+    updateChrome();
+  }
+
+  // ==================== SEARCH & SONG LIST ====================
+  async function runSearch() {
+    const q = ($("search-input").value || "").trim();
+    $("search-clear").hidden = !q;
+    const params = new URLSearchParams({
+      q,
+      youtube: appState.filterCachedOnly ? "0" : "1",
+      limit: (!q || appState.filterCachedOnly) ? "500" : "24",
+    });
+    const res = await apiJson(`/api/search?${params.toString()}`);
+    const list = $("search-list");
+    list.textContent = "";
+    if (!res.ok) {
+      list.appendChild(el("div", { className: "empty-msg", textContent: (res.data && res.data.detail) || "搜尋失敗" }));
+      return;
+    }
+    const items = (res.data && res.data.items) || [];
+    if (!q) {
+      appState.catalogTotal = items.length;
+      $("catalog-count").textContent = items.length > 0 ? String(items.length) : "";
+    }
+    if (items.length === 0) {
+      list.appendChild(el("div", { className: "empty-msg", textContent: "沒有結果" }));
+      return;
+    }
+
+    const isGuest = appState.role === "guest";
+    const isHost = appState.role === "host";
+    const frag = document.createDocumentFragment();
+    for (const it of items) {
+      const subNodes = [];
+      if (it.cached) subNodes.push(svgEl(["M13 2L3 14h9l-1 8 10-12h-9l1-8z"], 12, "bolt-ic"));
+      const subText = [it.artist, it.duration_text].filter(Boolean).join(" · ");
+      if (subText) subNodes.push(el("span", { textContent: subText }));
+
+      const acts = [];
+      if (isGuest) {
+        acts.push(el("button", {
+          className: "row-icon-btn",
+          type: "button",
+          "aria-label": "插播",
+          onClick: () => {
+            if (sendWs({ type: "queue_add", video_id: it.video_id, title: it.title, artist: it.artist, duration: it.duration, play_next: true })) {
+              showToast(`已插播：${it.title}`);
+            }
+          },
+        }, [svgEl(["M12 19V5", "m5 12 7-7 7 7"], 15)]));
+        acts.push(el("button", {
+          className: "row-play-btn",
+          type: "button",
+          textContent: "點歌",
+          onClick: () => {
+            if (sendWs({ type: "queue_add", video_id: it.video_id, title: it.title, artist: it.artist, duration: it.duration, play_next: false })) {
+              showToast(`已點歌：${it.title}`);
+            }
+          },
+        }));
+      } else {
+        acts.push(el("button", {
+          className: "row-icon-btn",
+          type: "button",
+          "aria-label": "排隊",
+          onClick: () => {
+            if (isHost) {
+              sendWs({ type: "queue_add", video_id: it.video_id, title: it.title, artist: it.artist, duration: it.duration, play_next: false });
+            } else {
+              stage.queue.push({ ...it, presepStarted: false });
+              triggerSoloLookahead();
+              updateChrome();
+            }
+            showToast(`已加入歌單：${it.title}`);
+          },
+        }, [svgEl(["M12 5v14", "M5 12h14"], 16)]));
+        acts.push(el("button", {
+          className: "row-play-btn",
+          type: "button",
+          textContent: "唱",
+          onClick: () => startSong(it),
+        }));
+      }
+
+      frag.appendChild(el("div", { className: "song-row" }, [
+        el("img", { className: "song-thumb", src: it.thumbnail || `https://i.ytimg.com/vi/${it.video_id}/hqdefault.jpg`, alt: "", loading: "lazy" }),
+        el("div", { className: "song-meta" }, [
+          el("div", { className: "song-title", textContent: it.title }),
+          el("div", { className: "song-sub" }, subNodes),
+        ]),
+        el("div", { className: "song-acts" }, acts),
+      ]));
+    }
+    list.appendChild(frag);
+  }
+
+  // ==================== QUEUE VIEW ====================
+  function renderQueueView() {
+    const list = $("queue-list");
+    list.textContent = "";
+    const isRoom = appState.role === "host" || appState.role === "guest";
+    const items = isRoom
+      ? (room.snapshot && Array.isArray(room.snapshot.queue) ? room.snapshot.queue : [])
+      : stage.queue;
+
+    if (items.length === 0) {
+      list.appendChild(el("div", { className: "empty-msg", textContent: "歌單空白" }));
+      return;
+    }
+
+    items.forEach((it, idx) => {
+      const subNodes = [];
+      if (it.cached || it.sep_status === "ready") {
+        subNodes.push(svgEl(["M13 2L3 14h9l-1 8 10-12h-9l1-8z"], 12, "bolt-ic"));
+      } else if (it.sep_status === "running" || it.sep_status === "queued" || it.presepStarted) {
+        subNodes.push(el("span", { className: "proc-tag", textContent: `準備中 ${it.sep_progress || ""}%`.replace(" %", "") }));
+      }
+      const metaStr = [it.added_by, it.artist].filter(Boolean).join(" · ");
+      if (metaStr) subNodes.push(el("span", { textContent: metaStr }));
+
+      const acts = [];
+      if (isRoom) {
+        if (idx > 0) {
+          acts.push(el("button", {
+            className: "row-icon-btn",
+            type: "button",
+            "aria-label": "插播",
+            onClick: () => sendWs({ type: "queue_promote", uid: it.uid }),
+          }, [svgEl(["M12 19V5", "m5 12 7-7 7 7"], 15)]));
+        }
+        acts.push(el("button", {
+          className: "row-icon-btn",
+          type: "button",
+          "aria-label": "移除",
+          onClick: () => sendWs({ type: "queue_remove", uid: it.uid }),
+        }, [svgEl(["M18 6 6 18", "m6 6 12 12"], 14)]));
+      } else {
+        acts.push(el("button", {
+          className: "row-play-btn",
+          type: "button",
+          textContent: "唱",
+          onClick: () => {
+            const picked = stage.queue.splice(idx, 1)[0];
+            updateChrome();
+            renderQueueView();
+            startSong(picked);
+          },
+        }));
+        acts.push(el("button", {
+          className: "row-icon-btn",
+          type: "button",
+          "aria-label": "移除",
+          onClick: () => {
+            stage.queue.splice(idx, 1);
+            updateChrome();
+            renderQueueView();
+          },
+        }, [svgEl(["M18 6 6 18", "m6 6 12 12"], 14)]));
+      }
+
+      list.appendChild(el("div", { className: "song-row" }, [
+        el("img", { className: "song-thumb", src: it.thumbnail || `https://i.ytimg.com/vi/${it.video_id}/hqdefault.jpg`, alt: "", loading: "lazy" }),
+        el("div", { className: "song-meta" }, [
+          el("div", { className: "song-title", textContent: `${idx + 1}. ${it.title}` }),
+          el("div", { className: "song-sub" }, subNodes),
+        ]),
+        el("div", { className: "song-acts" }, acts),
+      ]));
+    });
+  }
+
+  // ==================== GUEST REMOTE VIEW ====================
+  function renderGuestRemote() {
+    const st = room.snapshot;
+    if (!st) return;
+    if (st.current) {
+      $("rm-thumb").hidden = false;
+      $("rm-thumb").src = st.current.thumbnail || `https://i.ytimg.com/vi/${st.current.video_id}/hqdefault.jpg`;
+      $("rm-title").textContent = st.current.title || st.current.video_id;
+      $("rm-artist").textContent = st.current.artist || "";
+    } else {
+      $("rm-thumb").hidden = true;
+      $("rm-title").textContent = "未播放";
+      $("rm-artist").textContent = "";
+    }
+    const p = st.player || {};
+    const pct = p.duration > 0 ? Math.min(100, (Number(p.current_time || 0) / Number(p.duration)) * 100) : 0;
+    $("rm-prog").style.width = `${pct.toFixed(1)}%`;
+
+    const vv = Math.round(Number(p.vocal_volume || 0));
+    $("rm-vocal-slider").value = String(vv);
+    $("rm-vocal-pct").textContent = `${vv}%`;
+    document.querySelectorAll("[data-rmix]").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.rmix) === vv);
+    });
+
+    const semi = Number(p.semitones || 0);
+    $("rm-key-val").textContent = semi === 0 ? "原調" : (semi > 0 ? `+${semi}` : `${semi}`);
+    const paused = !!p.paused;
+    $("rm-ic-play").hidden = !paused;
+    $("rm-ic-pause").hidden = paused;
+
+    const lyrOn = p.lyrics_enabled !== false;
+    $("rm-lyrics-toggle").textContent = lyrOn ? "歌詞 開" : "歌詞 關";
+    $("rm-lyrics-toggle").classList.toggle("active", lyrOn);
+  }
+
+  // ==================== STAGE PLAYBACK (SOLO + HOST) ====================
+  function syncMv(func, args = []) {
+    if (!stage.mvOn || !stage.mvIframe || !stage.mvIframe.contentWindow) return;
+    try {
+      stage.mvIframe.contentWindow.postMessage(
         JSON.stringify({ event: "command", func, args }),
         "https://www.youtube.com"
       );
     } catch (_e) {}
   }
 
-  function mountSoloMvIframe() {
-    const host = $("solo-mv-frame-host");
+  function mountMv() {
+    const host = $("mv-host");
     host.textContent = "";
-    soloState.mvIframe = null;
-    if (!soloState.mvOn || !soloState.current) return;
-    const vid = soloState.current.video_id;
+    stage.mvIframe = null;
+    $("mv-wrap").hidden = !stage.mvOn || !stage.current;
+    if (!stage.mvOn || !stage.current) return;
     const ifr = el("iframe", {
-      src: `https://www.youtube.com/embed/${vid}?enablejsapi=1&autoplay=1&mute=1&playsinline=1&controls=0&rel=0`,
+      src: `https://www.youtube.com/embed/${stage.current.video_id}?enablejsapi=1&autoplay=1&mute=1&playsinline=1&controls=0&rel=0`,
       allow: "autoplay; encrypted-media",
       referrerpolicy: "strict-origin-when-cross-origin",
     });
     host.appendChild(ifr);
-    soloState.mvIframe = ifr;
-  }
-
-  function switchSoloSubTab(tab) {
-    $("spanel-stage").hidden = tab !== "stage";
-    $("spanel-search").hidden = tab !== "search";
-    $("spanel-queue").hidden = tab !== "queue";
-    $("stab-stage").classList.toggle("active", tab === "stage");
-    $("stab-search").classList.toggle("active", tab === "search");
-    $("stab-queue").classList.toggle("active", tab === "queue");
-    if (tab === "search" && $("solo-search-list").children.length === 0) {
-      runSoloSearch();
-    }
-    if (tab === "queue") renderSoloQueue();
-  }
-
-  function renderSoloQueue() {
-    $("solo-q-count").textContent = String(soloState.queue.length);
-    const list = $("solo-queue-list");
-    list.textContent = "";
-    if (soloState.queue.length === 0) {
-      list.appendChild(el("div", { className: "empty-state", textContent: "待唱清單空白，去「🔍 搜歌點歌」揀幾首排隊啦！" }));
-      return;
-    }
-    soloState.queue.forEach((it, idx) => {
-      const badge = it.cached
-        ? el("span", { className: "badge-ready", textContent: "⚡ 已就緒" })
-        : el("span", { className: "badge-proc", textContent: it.presepStarted ? "🔄 背景準備中" : "⏳ 待處理" });
-      list.appendChild(el("div", { className: "song-item" }, [
-        el("img", { className: "song-thumb", src: it.thumbnail || `https://i.ytimg.com/vi/${it.video_id}/hqdefault.jpg`, alt: "", loading: "lazy" }),
-        el("div", { className: "song-info" }, [
-          el("div", { className: "song-title", textContent: `${idx + 1}. ${it.title}` }),
-          el("div", { className: "song-sub" }, [el("span", { textContent: it.artist || "" }), badge]),
-        ]),
-        el("div", { className: "song-actions" }, [
-          el("button", {
-            className: "act-btn primary",
-            type: "button",
-            textContent: "即唱",
-            onClick: () => {
-              const picked = soloState.queue.splice(idx, 1)[0];
-              renderSoloQueue();
-              soloStartSong(picked);
-            },
-          }),
-          el("button", {
-            className: "act-btn",
-            type: "button",
-            textContent: "✕",
-            onClick: () => {
-              soloState.queue.splice(idx, 1);
-              renderSoloQueue();
-            },
-          }),
-        ]),
-      ]));
-    });
+    stage.mvIframe = ifr;
   }
 
   function triggerSoloLookahead() {
-    const nextUnready = soloState.queue.find((q) => !q.cached && !q.presepStarted);
+    const nextUnready = stage.queue.find((q) => !q.cached && !q.presepStarted);
     if (!nextUnready) return;
     nextUnready.presepStarted = true;
     apiJson("/api/separate", { method: "POST", body: { video_id: nextUnready.video_id, mode: "pure" } })
       .then((r) => {
         if (r.ok && r.data && r.data.status === "ready") {
           nextUnready.cached = true;
-          renderSoloQueue();
+          renderQueueView();
         }
       })
       .catch(() => {});
   }
 
-  async function soloStartSong(song) {
+  async function startSong(song) {
     if (!song || !VIDEO_ID_RE.test(song.video_id)) return;
-    // Unlock iOS AudioContext synchronously inside user gesture chain!
-    try { await soloEngine.ensureContext(); } catch (_e) {}
+    try { await engine.ensureContext(); } catch (_e) {}
 
-    clearInterval(soloState.sepPollTimer);
-    clearInterval(soloState.lyricsPollTimer);
-    soloState.current = song;
-    soloState.lyrics = [];
-    soloState.lyricsOffset = 0.0;
-    soloState.renderedTopIdx = -1;
-    soloState.renderedBotIdx = -1;
-    $("solo-off-val").textContent = "0.0s";
-    $("solo-title").textContent = song.title || song.video_id;
-    $("solo-artist").textContent = song.artist || "YouTube AI 伴奏";
-    $("solo-ambient-bg").style.backgroundImage = `url("https://i.ytimg.com/vi/${song.video_id}/hqdefault.jpg")`;
-    $("solo-lyrics-lines").hidden = true;
-    $("solo-lyrics-hint").hidden = false;
-    $("solo-lyrics-hint").textContent = "載入歌詞與伴奏中...";
-    switchSoloSubTab("stage");
+    clearInterval(stage.sepPollTimer);
+    clearInterval(stage.lyricsPollTimer);
+    stage.current = song;
+    stage.lyrics = [];
+    stage.lyricsOffset = 0.0;
+    stage.renderedTopIdx = -1;
+    stage.renderedBotIdx = -1;
+    $("line-top").textContent = "";
+    $("line-bot").textContent = "";
+    $("stage-title").textContent = song.title || song.video_id;
+    $("stage-artist").textContent = song.artist || "";
+    $("stage-ambient").style.backgroundImage = `url("https://i.ytimg.com/vi/${song.video_id}/hqdefault.jpg")`;
+    $("btn-unlock-audio").hidden = true;
+    updateStageControls();
+    updateStageEmptyAndStandby();
+    if (!appState.tvFullscreen) switchTab("stage");
+    updateChrome();
 
-    const showLoad = (txt, pct) => {
-      $("solo-loading-bar").hidden = false;
-      $("solo-loading-text").textContent = txt;
-      $("solo-loading-fill").style.width = `${Math.max(5, Math.min(100, pct))}%`;
+    const setLoad = (txt, pct) => {
+      $("stage-loading").hidden = false;
+      $("stage-loading-text").textContent = txt;
+      $("stage-loading-fill").style.width = `${Math.max(5, Math.min(100, pct))}%`;
     };
-    const hideLoad = () => { $("solo-loading-bar").hidden = true; };
+    const hideLoad = () => { $("stage-loading").hidden = true; };
 
-    showLoad("檢查伴奏快取中...", 15);
+    setLoad("準備伴奏", 15);
     const sepRes = await apiJson("/api/separate", {
       method: "POST",
       body: { video_id: song.video_id, mode: "pure" },
     });
     if (!sepRes.ok) {
       hideLoad();
-      showToast((sepRes.data && sepRes.data.detail) || "無法啟動 AI 分軌，請稍後再試", true);
+      showToast((sepRes.data && sepRes.data.detail) || "無法開始分軌", true);
       return;
     }
 
-    const waitReadyAndPlay = async (statusData) => {
-      if (soloState.current?.video_id !== song.video_id) return;
-      if (statusData.status === "ready") {
-        clearInterval(soloState.sepPollTimer);
-        showLoad("串流載入純伴奏中...", 88);
+    const handleStatus = async (sd) => {
+      if (!stage.current || stage.current.video_id !== song.video_id) return;
+      if (sd.status === "ready") {
+        clearInterval(stage.sepPollTimer);
+        setLoad("載入音軌", 88);
         try {
-          await soloEngine.loadAndPlay(song.video_id, statusData.audio_ver || "");
+          const running = await engine.loadAndPlay(song.video_id, sd.audio_ver || "");
           hideLoad();
-          $("solo-btn-play").textContent = "⏸";
-          $("solo-scrubber").max = String(Math.max(1, soloEngine.duration));
-          $("solo-time-dur").textContent = fmtTime(soloEngine.duration);
-          mountSoloMvIframe();
-          soloLoadLyrics(song.video_id, false);
-          triggerSoloLookahead();
+          $("btn-unlock-audio").hidden = running;
+          $("scrubber").max = String(Math.max(1, engine.duration));
+          $("time-dur").textContent = fmtTime(engine.duration);
+          updatePlayButtons();
+          mountMv();
+          loadLyrics(song.video_id, false);
+          if (appState.role === "solo") triggerSoloLookahead();
+          if (appState.role === "host") sendHostSync();
+          updateTvOverlays();
         } catch (err) {
           hideLoad();
-          showToast(`音軌載入失敗：${err.message || err}`, true);
+          showToast(`音軌載入失敗`, true);
         }
-      } else if (statusData.status === "error") {
-        clearInterval(soloState.sepPollTimer);
+      } else if (sd.status === "error") {
+        clearInterval(stage.sepPollTimer);
         hideLoad();
-        showToast(statusData.error || statusData.stage_text || "伴奏生成失敗", true);
+        showToast(sd.error || sd.stage_text || "分軌失敗", true);
       } else {
-        showLoad(statusData.stage_text || "AI 分離純伴奏中...", statusData.progress || 25);
+        setLoad(sd.stage_text || "去人聲中", sd.progress || 25);
       }
     };
 
     if (sepRes.data && sepRes.data.status === "ready") {
-      await waitReadyAndPlay(sepRes.data);
+      await handleStatus(sepRes.data);
       return;
     }
-    await waitReadyAndPlay(sepRes.data || { status: "running", progress: 15, stage_text: "AI 分離純伴奏中..." });
-    soloState.sepPollTimer = setInterval(async () => {
-      if (soloState.current?.video_id !== song.video_id) {
-        clearInterval(soloState.sepPollTimer);
+    await handleStatus(sepRes.data || { status: "running", progress: 15, stage_text: "去人聲中" });
+    stage.sepPollTimer = setInterval(async () => {
+      if (!stage.current || stage.current.video_id !== song.video_id) {
+        clearInterval(stage.sepPollTimer);
         return;
       }
       const st = await apiJson(`/api/status/${song.video_id}?mode=pure`);
-      if (st.ok && st.data) await waitReadyAndPlay(st.data);
+      if (st.ok && st.data) await handleStatus(st.data);
     }, 2200);
   }
 
-  async function soloLoadLyrics(videoId, forceAi = false) {
-    clearInterval(soloState.lyricsPollTimer);
+  async function loadLyrics(videoId, forceAi = false) {
+    clearInterval(stage.lyricsPollTimer);
     if (forceAi) {
-      soloState.lyrics = [];
-      soloState.renderedTopIdx = -1;
-      soloState.renderedBotIdx = -1;
-      $("solo-lyrics-lines").hidden = true;
-      $("solo-lyrics-hint").hidden = false;
-      $("solo-lyrics-hint").textContent = "AI 重新對齊歌詞中...";
+      stage.lyrics = [];
+      stage.renderedTopIdx = -1;
+      stage.renderedBotIdx = -1;
+      $("line-top").textContent = "";
+      $("line-bot").textContent = "";
     }
     const r = await apiJson("/api/lyrics", {
       method: "POST",
       body: { video_id: videoId, mode: "pure", force_ai: !!forceAi },
     });
     const apply = (d) => {
-      if (soloState.current?.video_id !== videoId) return;
+      if (!stage.current || stage.current.video_id !== videoId) return;
       if (d && d.status === "ready" && Array.isArray(d.lines) && d.lines.length > 0) {
-        clearInterval(soloState.lyricsPollTimer);
-        soloState.lyrics = d.lines;
-        soloState.renderedTopIdx = -1;
-        soloState.renderedBotIdx = -1;
-        $("solo-lyrics-hint").hidden = true;
-        $("solo-lyrics-lines").hidden = false;
+        clearInterval(stage.lyricsPollTimer);
+        stage.lyrics = d.lines;
+        stage.renderedTopIdx = -1;
+        stage.renderedBotIdx = -1;
+        updateStageEmptyAndStandby();
       } else if (d && d.status === "error") {
-        clearInterval(soloState.lyricsPollTimer);
-        $("solo-lyrics-hint").textContent = d.stage_text || "暫未找到此曲同步歌詞";
-      } else if (d) {
-        $("solo-lyrics-hint").textContent = d.stage_text || "對齊歌詞中...";
+        clearInterval(stage.lyricsPollTimer);
       }
     };
     if (r.ok && r.data) apply(r.data);
-    if (soloState.lyrics.length === 0) {
-      soloState.lyricsPollTimer = setInterval(async () => {
-        if (soloState.current?.video_id !== videoId) {
-          clearInterval(soloState.lyricsPollTimer);
+    if (stage.lyrics.length === 0) {
+      stage.lyricsPollTimer = setInterval(async () => {
+        if (!stage.current || stage.current.video_id !== videoId) {
+          clearInterval(stage.lyricsPollTimer);
           return;
         }
-        const g = await apiJson(`/api/lyrics/${videoId}?mode=pure`);
-        if (g.ok && g.data) apply(g.data);
+        const st = await apiJson(`/api/lyrics/${videoId}?mode=pure`);
+        if (st.ok && st.data) apply(st.data);
       }, 2500);
     }
   }
 
-  function soloPlayNext() {
-    if (soloState.queue.length === 0) {
-      showToast("待唱清單已播完，去搜歌加多幾首啦！");
+  function playNext() {
+    if (appState.role === "host") {
+      sendWs({ type: "skip_next" });
       return;
     }
-    const nxt = soloState.queue.shift();
-    renderSoloQueue();
-    soloStartSong(nxt);
+    if (stage.queue.length > 0) {
+      const nxt = stage.queue.shift();
+      updateChrome();
+      renderQueueView();
+      startSong(nxt);
+    } else {
+      showToast("歌單已播完");
+    }
   }
 
-  async function runSoloSearch() {
-    const q = ($("solo-search-input").value || "").trim();
-    const statusEl = $("solo-search-status");
-    statusEl.textContent = q ? "搜尋歌庫及 YouTube 中..." : "載入現有歌庫...";
-    const params = new URLSearchParams({
-      q,
-      youtube: soloState.filterCachedOnly ? "0" : "1",
-      limit: (!q || soloState.filterCachedOnly) ? "500" : "24",
+  engine.onEnded = () => {
+    updatePlayButtons();
+    if (appState.role === "host") {
+      sendWs({ type: "host_song_ended", video_id: stage.current ? stage.current.video_id : "" });
+    } else if (stage.queue.length > 0) {
+      playNext();
+    }
+  };
+
+  function setVocalPct(pct) {
+    const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+    engine.setVocalVolume(clamped / 100);
+    $("vocal-slider").value = String(clamped);
+    $("vocal-pct").textContent = `${clamped}%`;
+    document.querySelectorAll("[data-vp]").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.vp) === clamped);
     });
-    const res = await apiJson(`/api/search?${params.toString()}`);
-    const list = $("solo-search-list");
-    list.textContent = "";
-    if (!res.ok) {
-      statusEl.textContent = (res.data && res.data.detail) || "搜尋失敗";
-      return;
-    }
-    const items = (res.data && res.data.items) || [];
-    statusEl.textContent = q
-      ? `搵到 ${items.length} 首歌曲（⚡ 歌庫已有歌曲 0 秒開唱）`
-      : `歌庫共 ${items.length} 首即唱歌曲（可直接打歌名搜全個 YouTube）`;
-
-    if (items.length === 0) {
-      list.appendChild(el("div", { className: "empty-state", textContent: "未找到相關歌曲，試下其他關鍵字或貼 YouTube 連結" }));
-      return;
-    }
-    for (const it of items) {
-      const badge = it.cached
-        ? el("span", { className: "badge-ready", textContent: "⚡ 歌庫即唱" })
-        : el("span", { className: "badge-yt", textContent: "▶ YouTube 新歌" });
-      const subParts = [];
-      if (it.artist) subParts.push(el("span", { textContent: it.artist }));
-      if (it.duration_text) subParts.push(el("span", { textContent: it.duration_text }));
-      subParts.push(badge);
-
-      list.appendChild(el("div", { className: "song-item" }, [
-        el("img", { className: "song-thumb", src: it.thumbnail, alt: "", loading: "lazy" }),
-        el("div", { className: "song-info" }, [
-          el("div", { className: "song-title", textContent: it.title }),
-          el("div", { className: "song-sub" }, subParts),
-        ]),
-        el("div", { className: "song-actions" }, [
-          el("button", {
-            className: "act-btn",
-            type: "button",
-            textContent: "+ 排隊",
-            onClick: () => {
-              soloState.queue.push({ ...it, presepStarted: false });
-              renderSoloQueue();
-              triggerSoloLookahead();
-              showToast(`已加入清單：《${it.title}》`);
-            },
-          }),
-          el("button", {
-            className: "act-btn primary",
-            type: "button",
-            textContent: "▶ 即唱",
-            onClick: () => soloStartSong(it),
-          }),
-        ]),
-      ]));
-    }
   }
 
-  // -------------------- 60fps HK KTV Lyrics Renderer (2-Layer clip-path Engine) --------------------
-  function computeSoloLineProgress(line, now) {
+  function setMasterPct(pct) {
+    const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+    engine.setMasterVolume(clamped / 100);
+    updateVolumeUI();
+  }
+
+  function updateVolumeUI() {
+    const eff = engine.muted ? 0 : Math.round(engine.masterVolume * 100);
+    $("master-slider").value = String(eff);
+    $("master-pct").textContent = `${eff}%`;
+    $("btn-mute").classList.toggle("muted-on", engine.muted || eff === 0);
+    $("ic-vol-on").hidden = engine.muted || eff === 0;
+    $("ic-vol-off").hidden = !(engine.muted || eff === 0);
+  }
+
+  function updatePlayButtons() {
+    const playing = engine.playing;
+    $("ic-play").hidden = playing;
+    $("ic-pause").hidden = !playing;
+    $("mini-ic-play").hidden = playing;
+    $("mini-ic-pause").hidden = !playing;
+  }
+
+  function updateStageControls() {
+    const s = engine.semitones;
+    $("key-val").textContent = s === 0 ? "原調" : (s > 0 ? `+${s}` : `${s}`);
+    const off = stage.lyricsOffset;
+    $("off-val").textContent = off === 0 ? "0.0s" : (off > 0 ? `+${off.toFixed(1)}s` : `${off.toFixed(1)}s`);
+    $("btn-lyrics-vis").classList.toggle("active", stage.lyricsVisible);
+    $("btn-mv").classList.toggle("active", stage.mvOn);
+    updateStageEmptyAndStandby();
+  }
+
+  function spawnDanmaku(text, by = "", color = "#ffffff") {
+    if (!text) return;
+    const layer = $("stage-danmaku");
+    if (!layer) return;
+    while (layer.childElementCount >= 16) layer.firstElementChild.remove();
+    const lane = stage.danmakuLane % 4;
+    stage.danmakuLane++;
+    const item = el("div", { className: "danmaku-item", textContent: by ? `${by}：${text}` : String(text) });
+    item.style.top = `${8 + lane * 23}%`;
+    if (/^#[0-9a-fA-F]{3,6}$/.test(String(color))) item.style.color = color;
+    layer.appendChild(item);
+    setTimeout(() => { if (item.isConnected) item.remove(); }, 7400);
+  }
+
+  // ==================== 60FPS 2-LAYER CLIP-PATH HK KTV LYRICS ====================
+  function computeLineProgress(line, now) {
     if (!line) return 0;
     const start = Number(line.start || 0);
     const end = Math.max(start + 0.2, Number(line.end || start + 3));
     if (now <= start) return 0;
     if (now >= end) return 1;
-
     const words = Array.isArray(line.words) ? line.words : [];
     if (words.length > 0) {
-      const visualW = (s) => {
+      const vw = (s) => {
         let u = 0;
         for (const ch of String(s || "")) {
           if (/\s/.test(ch)) u += 0.35;
@@ -976,7 +1326,7 @@
       const weights = [];
       const gaps = [];
       for (let i = 0; i < words.length; i++) {
-        const wt = visualW(words[i].word || "");
+        const wt = vw(words[i].word || "");
         let gw = 0;
         if (hasSpaces && i + 1 < words.length) {
           const a = String(words[i].word || "").trim();
@@ -1008,9 +1358,25 @@
     return Math.max(0, Math.min(1, (now - start) / Math.max(0.2, end - start)));
   }
 
+  function fitLineToStage(container) {
+    if (!container || !container._baseEl) return;
+    const stageEl = $("lyrics-stage");
+    const availW = stageEl ? Math.max(0, stageEl.clientWidth - 32) : 0;
+    if (availW < 60) return;
+    if (container._fittedW === availW) return;
+    container.style.transform = "";
+    const natW = container._baseEl.getBoundingClientRect().width || container.scrollWidth;
+    if (natW > availW) {
+      const scale = Math.max(0.48, (availW - 4) / natW);
+      container.style.transform = `scale(${scale.toFixed(3)})`;
+    }
+    container._fittedW = availW;
+  }
+
   function buildLineDom(container, line) {
     container.textContent = "";
     container.style.transform = "";
+    container._fittedW = 0;
     const spk = line.speaker || "male";
     container.className = `ktv-line spk-${spk}`;
     const txt = String(line.text || "").trim();
@@ -1021,19 +1387,13 @@
     container._baseEl = baseEl;
     container._fillEl = fillEl;
     container._line = line;
-
-    // Auto-fit single-row KTV line cleanly within mobile viewport width (zero overflow/clipping)
-    const slotW = container.parentElement ? container.parentElement.clientWidth : 0;
-    const natW = container.scrollWidth;
-    if (slotW > 40 && natW > slotW) {
-      const scale = Math.max(0.58, (slotW - 4) / natW);
-      container.style.transform = `scale(${scale.toFixed(3)})`;
-    }
+    fitLineToStage(container);
   }
 
   function paintLineProgress(container, t) {
     if (!container._baseEl || !container._fillEl || !container._line) return;
-    const p = computeSoloLineProgress(container._line, t);
+    fitLineToStage(container);
+    const p = computeLineProgress(container._line, t);
     let baseClip;
     let fillClip;
     if (p <= 0) {
@@ -1043,62 +1403,56 @@
       baseClip = "inset(-24px -24px -24px 100%)";
       fillClip = "inset(-24px 0% -24px -24px)";
     } else {
-      const leftPct = (p * 100).toFixed(2);
-      const rightPct = (100 - Number(leftPct)).toFixed(2);
-      baseClip = `inset(-24px -24px -24px ${leftPct}%)`;
-      fillClip = `inset(-24px ${rightPct}% -24px -24px)`;
+      const lp = (p * 100).toFixed(2);
+      const rp = (100 - Number(lp)).toFixed(2);
+      baseClip = `inset(-24px -24px -24px ${lp}%)`;
+      fillClip = `inset(-24px ${rp}% -24px -24px)`;
     }
     container._baseEl.style.clipPath = baseClip;
     container._fillEl.style.clipPath = fillClip;
   }
 
-  function renderSoloFrame() {
-    if (ctx.mode === "solo" && soloState.current && soloEngine.instBuf) {
-      const t = soloEngine.getCurrentTime();
-      if (!soloState.scrubberDragging) {
-        $("solo-scrubber").value = String(t);
-        $("solo-time-cur").textContent = fmtTime(t);
+  function renderFrame() {
+    if (appState.role !== "guest" && stage.current && engine.instBuf) {
+      const t = engine.getCurrentTime();
+      if (!stage.scrubberDragging) {
+        $("scrubber").value = String(t);
+        $("time-cur").textContent = fmtTime(t);
       }
-
-      // Gentle MV sync every 2.5s if optional MV mode is enabled
-      if (soloState.mvOn && soloEngine.playing && performance.now() - soloState.lastMvSyncAt > 2500) {
-        soloState.lastMvSyncAt = performance.now();
-        syncMvCommand("seekTo", [t, true]);
+      if (stage.mvOn && engine.playing && performance.now() - stage.lastMvSyncAt > 2500) {
+        stage.lastMvSyncAt = performance.now();
+        syncMv("seekTo", [t, true]);
       }
-
-      const lines = soloState.lyrics;
-      if (lines.length > 0) {
-        const lt = t + soloState.lyricsOffset;
-        // Find active or upcoming line index
+      const lines = stage.lyrics;
+      if (stage.lyricsVisible && lines.length > 0) {
+        const lt = t + stage.lyricsOffset;
         let idx = 0;
         for (let i = 0; i < lines.length; i++) {
           if (lt >= lines[i].start - 0.15) idx = i;
           else break;
         }
-        const curLine = lines[idx];
+        const cur = lines[idx];
         let topIdx, botIdx;
-        // Support simultaneous duet_track pairs cleanly (lead on top, counter on bottom)
-        if (curLine.duet_track === "lead" && idx + 1 < lines.length && lines[idx + 1].duet_track === "counter") {
+        if (cur.duet_track === "lead" && idx + 1 < lines.length && lines[idx + 1].duet_track === "counter") {
           topIdx = idx;
           botIdx = idx + 1;
-        } else if (curLine.duet_track === "counter" && idx > 0 && lines[idx - 1].duet_track === "lead") {
+        } else if (cur.duet_track === "counter" && idx > 0 && lines[idx - 1].duet_track === "lead") {
           topIdx = idx - 1;
           botIdx = idx;
         } else {
-          const evenSlot = (idx % 2 === 0);
-          topIdx = evenSlot ? idx : (idx + 1 < lines.length ? idx + 1 : idx - 1);
-          botIdx = evenSlot ? (idx + 1 < lines.length ? idx + 1 : -1) : idx;
+          const even = (idx % 2 === 0);
+          topIdx = even ? idx : (idx + 1 < lines.length ? idx + 1 : idx - 1);
+          botIdx = even ? (idx + 1 < lines.length ? idx + 1 : -1) : idx;
         }
-
-        const topEl = $("solo-line-top");
-        const botEl = $("solo-line-bot");
-        if (topIdx !== soloState.renderedTopIdx) {
-          soloState.renderedTopIdx = topIdx;
+        const topEl = $("line-top");
+        const botEl = $("line-bot");
+        if (topIdx !== stage.renderedTopIdx) {
+          stage.renderedTopIdx = topIdx;
           if (topIdx >= 0 && topIdx < lines.length) buildLineDom(topEl, lines[topIdx]);
           else topEl.textContent = "";
         }
-        if (botIdx !== soloState.renderedBotIdx) {
-          soloState.renderedBotIdx = botIdx;
+        if (botIdx !== stage.renderedBotIdx) {
+          stage.renderedBotIdx = botIdx;
           if (botIdx >= 0 && botIdx < lines.length) buildLineDom(botEl, lines[botIdx]);
           else botEl.textContent = "";
         }
@@ -1106,228 +1460,329 @@
         if (botIdx >= 0) paintLineProgress(botEl, lt);
       }
     }
-    requestAnimationFrame(renderSoloFrame);
+    requestAnimationFrame(renderFrame);
   }
 
-  // -------------------- Wire Events --------------------
+  // ==================== EVENT BINDING ====================
   function bindEvents() {
     $("auth-submit-btn").addEventListener("click", submitInviteCode);
     $("auth-code-input").addEventListener("keydown", (e) => { if (e.key === "Enter") submitInviteCode(); });
 
-    $("btn-nickname").addEventListener("click", () => {
-      const nxt = prompt("設定你喺 K 房顯示嘅稱呼：", ctx.nickname);
-      if (nxt && nxt.trim()) {
-        ctx.nickname = nxt.trim().slice(0, 20);
-        localStorage.setItem("ktv_nickname", ctx.nickname);
-        $("btn-nickname").textContent = ctx.nickname;
-        if (ctx.mode === "room") sendRoomMsg({ type: "set_name", name: ctx.nickname });
-      }
+    // Bottom nav
+    $("nav-search").addEventListener("click", () => switchTab("search"));
+    $("nav-stage").addEventListener("click", () => switchTab("stage"));
+    $("nav-queue").addEventListener("click", () => switchTab("queue"));
+    $("btn-pick-first").addEventListener("click", () => switchTab("search"));
+
+    // Mini player
+    $("mini-open-stage").addEventListener("click", () => switchTab("stage"));
+    $("mini-play").addEventListener("click", () => togglePlayPause());
+
+    // Search
+    $("search-input").addEventListener("input", () => {
+      $("search-clear").hidden = !$("search-input").value;
+      clearTimeout(appState.searchTimer);
+      appState.searchTimer = setTimeout(runSearch, 280);
+    });
+    $("search-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { clearTimeout(appState.searchTimer); runSearch(); }
+    });
+    $("search-clear").addEventListener("click", () => {
+      $("search-input").value = "";
+      $("search-clear").hidden = true;
+      runSearch();
+    });
+    $("filter-all").addEventListener("click", () => {
+      appState.filterCachedOnly = false;
+      $("filter-all").classList.add("active");
+      $("filter-cached").classList.remove("active");
+      runSearch();
+    });
+    $("filter-cached").addEventListener("click", () => {
+      appState.filterCachedOnly = true;
+      $("filter-cached").classList.add("active");
+      $("filter-all").classList.remove("active");
+      runSearch();
     });
 
-    $("btn-mode-switch").addEventListener("click", () => {
-      if (ctx.mode === "room") {
-        location.href = "/m";
+    // Stage tools
+    $("btn-mv").addEventListener("click", () => {
+      stage.mvOn = !stage.mvOn;
+      mountMv();
+      updateStageControls();
+    });
+    $("btn-lyrics-vis").addEventListener("click", () => {
+      stage.lyricsVisible = !stage.lyricsVisible;
+      updateStageControls();
+      if (appState.role === "host") sendHostSync();
+    });
+    $("btn-lyrics-tune").addEventListener("click", () => {
+      const tb = $("tune-bar");
+      tb.hidden = !tb.hidden;
+      $("btn-lyrics-tune").classList.toggle("active", !tb.hidden);
+    });
+    $("btn-tv-stage").addEventListener("click", () => {
+      if (appState.role === "solo") {
+        // Turn phone directly into TV fullscreen (and offer K room via sheet if desired)
+        setTvFullscreen(true);
       } else {
-        const code = prompt("輸入電視畫面嘅 4 位 K 房房號（或直接掃電視 QR Code）：");
-        if (code && /^[0-9]{4,6}$/.test(code.trim())) {
-          location.href = `/r/${code.trim()}`;
-        }
+        setTvFullscreen(!appState.tvFullscreen);
+      }
+    });
+    $("btn-tv-exit").addEventListener("click", () => setTvFullscreen(false));
+    document.addEventListener("fullscreenchange", () => {
+      if (!document.fullscreenElement && appState.tvFullscreen && location.pathname !== "/tv") {
+        appState.tvFullscreen = false;
+        document.body.classList.remove("tv-mode");
+        updateStageEmptyAndStandby();
       }
     });
 
-    // Room controls
-    $("rtab-remote").addEventListener("click", () => switchRoomSubTab("remote"));
-    $("rtab-search").addEventListener("click", () => switchRoomSubTab("search"));
-    $("room-goto-search").addEventListener("click", () => switchRoomSubTab("search"));
-
-    [0, 25, 100].forEach((m) => {
-      $(`rmix-${m}`).addEventListener("click", () => sendRoomMsg({ type: "set_vocal_volume", value: m }));
-    });
-    $("room-vocal-slider").addEventListener("change", (e) => {
-      sendRoomMsg({ type: "set_vocal_volume", value: Number(e.target.value) });
-    });
-    $("room-key-down").addEventListener("click", () => {
-      const cur = Number((roomState.snapshot?.player?.semitones) || 0);
-      sendRoomMsg({ type: "set_semitones", value: Math.max(-6, cur - 1) });
-    });
-    $("room-key-up").addEventListener("click", () => {
-      const cur = Number((roomState.snapshot?.player?.semitones) || 0);
-      sendRoomMsg({ type: "set_semitones", value: Math.min(6, cur + 1) });
-    });
-    $("room-key-val").addEventListener("click", () => sendRoomMsg({ type: "set_semitones", value: 0 }));
-    $("room-btn-replay").addEventListener("click", () => sendRoomMsg({ type: "replay" }));
-    $("room-btn-pause").addEventListener("click", () => sendRoomMsg({ type: "toggle_pause" }));
-    $("room-btn-skip").addEventListener("click", () => sendRoomMsg({ type: "skip_next" }));
-    $("room-btn-lyrics").addEventListener("click", () => {
-      const cur = roomState.snapshot?.player?.lyrics_enabled !== false;
-      sendRoomMsg({ type: "set_lyrics_enabled", enabled: !cur });
-    });
-
-    document.querySelectorAll(".cheer-btn").forEach((b) => {
-      b.addEventListener("click", () => sendRoomMsg({ type: "danmaku", text: b.dataset.cheer }));
-    });
-    const sendCustomDanmaku = () => {
-      const inp = $("danmaku-input");
-      const txt = (inp.value || "").trim();
-      if (!txt) return;
-      if (sendRoomMsg({ type: "danmaku", text: txt })) inp.value = "";
+    // Lyrics offset + AI align
+    const adjOff = (d) => {
+      stage.lyricsOffset = Math.max(-5, Math.min(5, Math.round((stage.lyricsOffset + d) * 10) / 10));
+      updateStageControls();
+      if (appState.role === "host") sendHostSync();
     };
-    $("danmaku-send").addEventListener("click", sendCustomDanmaku);
-    $("danmaku-input").addEventListener("keydown", (e) => { if (e.key === "Enter") sendCustomDanmaku(); });
-
-    $("room-search-input").addEventListener("input", () => {
-      clearTimeout(roomState.searchTimer);
-      roomState.searchTimer = setTimeout(runRoomSearch, 340);
-    });
-    $("rfilter-all").addEventListener("click", () => {
-      roomState.filterCachedOnly = false;
-      $("rfilter-all").classList.add("active");
-      $("rfilter-cached").classList.remove("active");
-      runRoomSearch();
-    });
-    $("rfilter-cached").addEventListener("click", () => {
-      roomState.filterCachedOnly = true;
-      $("rfilter-cached").classList.add("active");
-      $("rfilter-all").classList.remove("active");
-      runRoomSearch();
+    $("off-down").addEventListener("click", () => adjOff(-0.2));
+    $("off-up").addEventListener("click", () => adjOff(0.2));
+    $("off-val").addEventListener("click", () => { stage.lyricsOffset = 0; updateStageControls(); });
+    $("btn-ai-align").addEventListener("click", () => {
+      if (stage.current) loadLyrics(stage.current.video_id, true);
     });
 
-    // Solo controls
-    $("stab-stage").addEventListener("click", () => switchSoloSubTab("stage"));
-    $("stab-search").addEventListener("click", () => switchSoloSubTab("search"));
-    $("stab-queue").addEventListener("click", () => switchSoloSubTab("queue"));
-    $("solo-goto-search").addEventListener("click", () => switchSoloSubTab("search"));
-
-    $("solo-mv-toggle").addEventListener("click", () => {
-      soloState.mvOn = !soloState.mvOn;
-      $("solo-mv-wrap").hidden = !soloState.mvOn;
-      $("solo-mv-toggle").classList.toggle("active", soloState.mvOn);
-      $("solo-mv-toggle").textContent = soloState.mvOn ? "🎵 返去純詞" : "🎬 顯示 MV";
-      mountSoloMvIframe();
+    // Audio unlock button (TV autoplay policy fallback)
+    $("btn-unlock-audio").addEventListener("click", async () => {
+      await engine.ensureContext();
+      if (engine.instBuf && !engine.playing) engine.startAt(engine.offsetSec);
+      $("btn-unlock-audio").hidden = true;
+      updatePlayButtons();
     });
 
-    [0, 25, 100].forEach((m) => {
-      $(`smix-${m}`).addEventListener("click", () => {
-        soloEngine.setVocalVolume(m);
-        [0, 25, 100].forEach((x) => $(`smix-${x}`).classList.toggle("active", x === m));
+    // Scrubber
+    const scrub = $("scrubber");
+    scrub.addEventListener("pointerdown", () => { stage.scrubberDragging = true; });
+    scrub.addEventListener("input", () => { $("time-cur").textContent = fmtTime(Number(scrub.value)); });
+    const commitSeek = () => {
+      stage.scrubberDragging = false;
+      const t = Number(scrub.value);
+      if (engine.instBuf) {
+        if (engine.playing) engine.startAt(t);
+        else engine.offsetSec = t;
+        syncMv("seekTo", [t, true]);
+      }
+    };
+    scrub.addEventListener("change", commitSeek);
+    scrub.addEventListener("pointerup", commitSeek);
+
+    // Vocal mix slider + presets
+    $("vocal-slider").addEventListener("input", (e) => {
+      setVocalPct(Number(e.target.value));
+      if (appState.role === "host") sendHostSync();
+    });
+    document.querySelectorAll("[data-vp]").forEach((b) => {
+      b.addEventListener("click", () => {
+        setVocalPct(Number(b.dataset.vp));
+        if (appState.role === "host") sendHostSync();
       });
     });
 
-    const updateSoloKeyUi = () => { $("solo-key-val").textContent = fmtKey(soloEngine.semitones); };
-    $("solo-key-down").addEventListener("click", () => { soloEngine.setSemitones(soloEngine.semitones - 1); updateSoloKeyUi(); });
-    $("solo-key-up").addEventListener("click", () => { soloEngine.setSemitones(soloEngine.semitones + 1); updateSoloKeyUi(); });
-    $("solo-key-val").addEventListener("click", () => { soloEngine.setSemitones(0); updateSoloKeyUi(); });
+    // Master volume slider + mute
+    $("master-slider").addEventListener("input", (e) => setMasterPct(Number(e.target.value)));
+    $("btn-mute").addEventListener("click", () => {
+      engine.toggleMute();
+      updateVolumeUI();
+    });
 
-    $("solo-btn-play").addEventListener("click", async () => {
-      if (!soloState.current) {
-        switchSoloSubTab("search");
-        return;
+    // Pitch + Transport
+    $("key-down").addEventListener("click", () => { engine.setSemitones(engine.semitones - 1); updateStageControls(); if (appState.role === "host") sendHostSync(); });
+    $("key-up").addEventListener("click", () => { engine.setSemitones(engine.semitones + 1); updateStageControls(); if (appState.role === "host") sendHostSync(); });
+    $("key-val").addEventListener("click", () => { engine.setSemitones(0); updateStageControls(); if (appState.role === "host") sendHostSync(); });
+
+    async function togglePlayPause() {
+      if (!engine.instBuf) return;
+      if (engine.playing) {
+        engine.pause();
+        syncMv("pauseVideo");
+      } else {
+        await engine.resume();
+        syncMv("playVideo");
       }
-      await soloEngine.ensureContext();
-      const playing = soloEngine.togglePlay();
-      $("solo-btn-play").textContent = playing ? "⏸" : "▶";
-      syncMvCommand(playing ? "playVideo" : "pauseVideo");
+      updatePlayButtons();
+      if (appState.role === "host") sendHostSync();
+    }
+    $("btn-play").addEventListener("click", togglePlayPause);
+    $("btn-replay").addEventListener("click", async () => {
+      if (!engine.instBuf) return;
+      await engine.ensureContext();
+      engine.startAt(0);
+      syncMv("seekTo", [0, true]);
+      syncMv("playVideo");
+      updatePlayButtons();
+      if (appState.role === "host") sendHostSync();
     });
-    $("solo-btn-replay").addEventListener("click", async () => {
-      if (!soloEngine.instBuf) return;
-      await soloEngine.ensureContext();
-      soloEngine.playFrom(0);
-      $("solo-btn-play").textContent = "⏸";
-      syncMvCommand("seekTo", [0, true]);
-      syncMvCommand("playVideo");
-    });
-    $("solo-btn-next").addEventListener("click", soloPlayNext);
+    $("btn-next").addEventListener("click", playNext);
 
-    const scrub = $("solo-scrubber");
-    scrub.addEventListener("input", () => {
-      soloState.scrubberDragging = true;
-      $("solo-time-cur").textContent = fmtTime(scrub.value);
+    // Guest Remote controls
+    $("rm-vocal-slider").addEventListener("change", (e) => sendWs({ type: "set_vocal_volume", value: Number(e.target.value) }));
+    $("rm-vocal-slider").addEventListener("input", (e) => { $("rm-vocal-pct").textContent = `${e.target.value}%`; });
+    document.querySelectorAll("[data-rmix]").forEach((b) => {
+      b.addEventListener("click", () => sendWs({ type: "set_vocal_volume", value: Number(b.dataset.rmix) }));
     });
-    scrub.addEventListener("change", async () => {
-      soloState.scrubberDragging = false;
-      if (!soloEngine.instBuf) return;
-      await soloEngine.ensureContext();
-      const pos = Number(scrub.value) || 0;
-      if (soloEngine.playing) soloEngine.playFrom(pos);
-      else soloEngine.offsetSec = pos;
-      syncMvCommand("seekTo", [pos, true]);
+    $("rm-key-down").addEventListener("click", () => {
+      const cur = Number(room.snapshot?.player?.semitones || 0);
+      sendWs({ type: "set_semitones", value: Math.max(-6, cur - 1) });
     });
-
-    const setOff = (val) => {
-      soloState.lyricsOffset = Math.max(-5, Math.min(5, Math.round(val * 10) / 10));
-      $("solo-off-val").textContent = `${soloState.lyricsOffset >= 0 ? "+" : ""}${soloState.lyricsOffset.toFixed(1)}s`;
+    $("rm-key-up").addEventListener("click", () => {
+      const cur = Number(room.snapshot?.player?.semitones || 0);
+      sendWs({ type: "set_semitones", value: Math.min(6, cur + 1) });
+    });
+    $("rm-key-val").addEventListener("click", () => sendWs({ type: "set_semitones", value: 0 }));
+    $("rm-replay").addEventListener("click", () => sendWs({ type: "replay" }));
+    $("rm-pause").addEventListener("click", () => sendWs({ type: "toggle_pause" }));
+    $("rm-skip").addEventListener("click", () => sendWs({ type: "skip_next" }));
+    $("rm-lyrics-toggle").addEventListener("click", () => {
+      const cur = room.snapshot?.player?.lyrics_enabled !== false;
+      sendWs({ type: "set_lyrics_enabled", enabled: !cur });
+    });
+    document.querySelectorAll("[data-cheer]").forEach((b) => {
+      b.addEventListener("click", () => sendWs({ type: "danmaku", text: b.dataset.cheer }));
+    });
+    const sendDm = () => {
+      const inp = $("rm-danmaku-in");
+      const txt = (inp.value || "").trim();
+      if (!txt) return;
+      sendWs({ type: "danmaku", text: txt });
+      inp.value = "";
     };
-    $("solo-off-down").addEventListener("click", () => setOff(soloState.lyricsOffset - 0.2));
-    $("solo-off-up").addEventListener("click", () => setOff(soloState.lyricsOffset + 0.2));
-    $("solo-off-val").addEventListener("click", () => setOff(0));
-    $("solo-ai-align").addEventListener("click", () => {
-      if (soloState.current) soloLoadLyrics(soloState.current.video_id, true);
+    $("rm-danmaku-send").addEventListener("click", sendDm);
+    $("rm-danmaku-in").addEventListener("keydown", (e) => { if (e.key === "Enter") sendDm(); });
+
+    // K 房 Modal Sheet (Phone-First Create / Join / Share / Fullscreen TV)
+    $("btn-room-sheet").addEventListener("click", openRoomSheet);
+    $("btn-close-sheet").addEventListener("click", closeRoomSheet);
+    $("room-modal").addEventListener("click", (e) => { if (e.target === $("room-modal")) closeRoomSheet(); });
+    $("btn-create-room").addEventListener("click", () => createHostRoom(false));
+    $("btn-join-code").addEventListener("click", () => joinRoomByPin($("join-code-input").value));
+    $("join-code-input").addEventListener("keydown", (e) => { if (e.key === "Enter") joinRoomByPin($("join-code-input").value); });
+    $("btn-enter-tv").addEventListener("click", () => {
+      closeRoomSheet();
+      setTvFullscreen(true);
+    });
+    $("btn-share-room").addEventListener("click", async () => {
+      if (!appState.roomUrl) return;
+      if (navigator.share) {
+        try {
+          await navigator.share({ title: `K 房 ${fmtRoomCode(appState.roomCode)}`, url: appState.roomUrl });
+          return;
+        } catch (_e) {}
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(appState.roomUrl).then(() => showToast("已複製連結")).catch(() => {});
+      }
+    });
+    $("btn-end-room").addEventListener("click", () => leaveOrCloseRoom(true));
+    $("btn-sheet-leave").addEventListener("click", () => leaveOrCloseRoom(false));
+    $("btn-leave-room").addEventListener("click", () => leaveOrCloseRoom(false));
+    $("btn-edit-name").addEventListener("click", openRoomSheet);
+    $("btn-save-name").addEventListener("click", () => {
+      const v = ($("sheet-name-input").value || "").trim().slice(0, 20);
+      if (!v) return;
+      appState.nickname = v;
+      localStorage.setItem("ktv_nickname", v);
+      sendWs({ type: "set_name", name: v });
+      updateChrome();
+      closeRoomSheet();
     });
 
-    $("solo-search-input").addEventListener("input", () => {
-      clearTimeout(soloState.searchTimer);
-      soloState.searchTimer = setTimeout(runSoloSearch, 340);
-    });
-    $("sfilter-all").addEventListener("click", () => {
-      soloState.filterCachedOnly = false;
-      $("sfilter-all").classList.add("active");
-      $("sfilter-cached").classList.remove("active");
-      runSoloSearch();
-    });
-    $("sfilter-cached").addEventListener("click", () => {
-      soloState.filterCachedOnly = true;
-      $("sfilter-cached").classList.add("active");
-      $("sfilter-all").classList.remove("active");
-      runSoloSearch();
-    });
-
-    // Recover room WebSocket immediately when phone wakes from sleep
+    // Resume WS cleanly on phone wake
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && ctx.mode === "room" && !roomState.connected) {
+      if (!document.hidden && appState.role !== "solo" && !room.connected) {
         connectRoomWs();
       }
     });
   }
 
-  function startActiveMode() {
-    if (ctx.mode === "room") {
-      $("header-title").textContent = `客廳 K 房 · ${ctx.roomCode}`;
-      $("header-sub").textContent = "連線電視主機中...";
-      $("btn-nickname").textContent = ctx.nickname;
-      $("btn-nickname").hidden = false;
-      $("btn-mode-switch").textContent = "🎧 單人唱K";
-      $("btn-mode-switch").hidden = false;
-      $("room-view").hidden = false;
-      $("solo-view").hidden = true;
-      connectRoomWs();
-    } else {
-      $("header-title").textContent = "YouTube AI 唱K";
-      $("header-sub").textContent = "隨身唱 K 模式 · 純伴奏＋逐字歌詞";
-      $("btn-mode-switch").textContent = "📺 入 K 房";
-      $("btn-mode-switch").hidden = false;
-      $("btn-nickname").hidden = true;
-      $("solo-view").hidden = false;
-      $("room-view").hidden = true;
-      // Start on search tab immediately so user sees the 128+ instant songs right away!
-      switchSoloSubTab("search");
-    }
-  }
+  // ==================== BOOT ====================
+  async function bootApp() {
+    updateChrome();
+    updateVolumeUI();
+    updateStageControls();
+    runSearch();
 
-  async function boot() {
-    bindEvents();
-    requestAnimationFrame(renderSoloFrame);
-
-    if (ctx.mode === "solo") {
-      const v = await apiJson("/api/auth/verify");
-      if (v.ok && v.data && v.data.auth_required && !v.data.authenticated) {
-        auth.required = true;
-        auth.authenticated = false;
-        showAuthGate("");
-        return;
+    if (appState.role === "guest") {
+      if (!appState.roomKey) {
+        // Attempt PIN exchange if user opened /r/XXXXXX directly
+        await joinRoomByPin(appState.roomCode);
+      } else {
+        connectRoomWs();
       }
+      switchTab("search");
+    } else if (location.pathname === "/tv") {
+      // Pure-Web TV Host auto-create room & enter fullscreen TV stage
+      let resumed = false;
+      try {
+        const raw = sessionStorage.getItem("ktv_web_host_v1");
+        if (raw) {
+          const p = JSON.parse(raw);
+          if (p && p.code && p.hostSecret && p.roomKey) {
+            const chk = await apiJson(`/api/rooms/${p.code}`, { headers: { "X-Room-Key": p.roomKey } });
+            if (chk.ok) {
+              appState.role = "host";
+              appState.roomCode = p.code;
+              appState.hostSecret = p.hostSecret;
+              appState.roomKey = p.roomKey;
+              appState.roomUrl = p.roomUrl;
+              room.snapshot = chk.data.state || null;
+              connectRoomWs();
+              resumed = true;
+            }
+          }
+        }
+      } catch (_e) {}
+      if (!resumed) await createHostRoom(true);
+      else setTvFullscreen(true);
+    } else {
+      // Resume phone-hosted K room if still open in session
+      try {
+        const raw = sessionStorage.getItem("ktv_web_host_v1");
+        if (raw) {
+          const p = JSON.parse(raw);
+          if (p && p.code && p.hostSecret && p.roomKey) {
+            const chk = await apiJson(`/api/rooms/${p.code}`, { headers: { "X-Room-Key": p.roomKey } });
+            if (chk.ok) {
+              appState.role = "host";
+              appState.roomCode = p.code;
+              appState.hostSecret = p.hostSecret;
+              appState.roomKey = p.roomKey;
+              appState.roomUrl = p.roomUrl;
+              room.snapshot = chk.data.state || null;
+              connectRoomWs();
+              updateChrome();
+            } else {
+              sessionStorage.removeItem("ktv_web_host_v1");
+            }
+          }
+        }
+      } catch (_e) {}
+      switchTab("search");
     }
-    startActiveMode();
   }
 
-  boot();
+  async function init() {
+    bindEvents();
+    requestAnimationFrame(renderFrame);
+    const vr = await apiJson("/api/auth/verify");
+    if (vr.ok && vr.data) {
+      auth.required = !!vr.data.auth_required;
+      auth.authenticated = vr.data.authenticated !== false;
+    }
+    if (auth.required && !auth.authenticated && appState.role !== "guest") {
+      showAuthGate("");
+      return;
+    }
+    await bootApp();
+  }
+
+  init();
 })();

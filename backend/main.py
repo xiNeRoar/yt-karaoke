@@ -127,6 +127,7 @@ class ClientTracker:
 clients = ClientTracker()
 invites = InviteManager(BASE_DIR, manager.gdrive, manager.log, worker_secret=WORKER_SECRET)
 _rooms_limiter = BoundedRateLimiter(max_keys=4096)
+_join_limiter = BoundedRateLimiter(max_keys=4096)
 _search_limiter = BoundedRateLimiter(max_keys=4096)
 rooms = PartyRoomManager(
     get_status_fn=lambda vid: manager.get_status(vid, "pure"),
@@ -153,7 +154,7 @@ async def security_and_cors_middleware(request: Request, call_next):
     client_host = request.client.host if request.client else ""
     req_path = request.url.path
     is_public_pwa_path = ALLOW_LAN_PWA and (
-        req_path in ("/", "/m", "/manifest.webmanifest")
+        req_path in ("/", "/m", "/tv", "/manifest.webmanifest")
         or req_path.startswith("/r/")
         or req_path.startswith("/static/")
         or req_path.startswith("/api/rooms")
@@ -295,6 +296,11 @@ def _get_gateway_telemetry() -> tuple[int, int]:
         if now - _gw_telemetry["updated_at"] <= _GW_TELEMETRY_TTL_SEC:
             return int(_gw_telemetry["clients"]), int(_gw_telemetry["singing"])
     return 0, 0
+
+
+@app.get("/api/auth/verify")
+def verify_auth_local():
+    return {"status": "ok", "auth_required": False, "authenticated": True}
 
 
 @app.get("/api/health")
@@ -660,8 +666,13 @@ class CloseRoomRequest(BaseModel):
     host_secret: str
 
 
+class JoinRoomRequest(BaseModel):
+    code: str
+
+
 @app.get("/")
 @app.get("/m")
+@app.get("/tv")
 def serve_mobile_pwa():
     idx = STATIC_DIR / "index.html"
     if not idx.exists():
@@ -729,6 +740,17 @@ def create_party_room(req: CreateRoomRequest, request: Request):
     ) or f"http://127.0.0.1:{LISTEN_PORT}"
     created["room_url"] = f"{pub_base}/r/{created['code']}?k={created['guest_key']}"
     return {"status": "ok", **created}
+
+
+@app.post("/api/rooms/join")
+def join_party_room(req: JoinRoomRequest, request: Request):
+    ip = _effective_client_ip(request)
+    if not _join_limiter.allow(ip, limit=8, window_sec=600.0):
+        raise HTTPException(status_code=429, detail="嘗試次數過多，請稍後再試")
+    joined = rooms.join_by_code(req.code)
+    if not joined:
+        raise HTTPException(status_code=404, detail="找不到此房號")
+    return {"status": "ok", **joined}
 
 
 @app.get("/api/rooms/{room_code}")

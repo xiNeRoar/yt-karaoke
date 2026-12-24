@@ -709,12 +709,12 @@ class PartyRoomManager:
                 raise RuntimeError("同時開啟嘅 K 房已達上限，請稍後再試")
             code = ""
             for _ in range(40):
-                cand = f"{1000 + secrets.randbelow(9000)}"
+                cand = f"{100000 + secrets.randbelow(900000)}"
                 if cand not in self._rooms:
                     code = cand
                     break
             if not code:
-                code = f"{100000 + secrets.randbelow(900000)}"
+                raise RuntimeError("無法分配房號，請稍後再試")
             host_secret = secrets.token_urlsafe(18)
             guest_key = secrets.token_urlsafe(12)
             rm = RoomState(
@@ -760,6 +760,21 @@ class PartyRoomManager:
         if not rm or not secret:
             return False
         return secrets.compare_digest(secret, rm.host_secret)
+
+    def join_by_code(self, code: str) -> Optional[dict]:
+        """Exchange a valid 6-digit TV screen room code for its ephemeral guest_key (rate-limited at HTTP layer)."""
+        clean = re.sub(r"\s+", "", str(code or ""))
+        if not ROOM_CODE_RE.match(clean):
+            return None
+        rm = self.get_room(clean)
+        if not rm:
+            return None
+        with self._lock:
+            return {
+                "code": rm.code,
+                "guest_key": rm.guest_key,
+                "state": rm.snapshot(),
+            }
 
     def get_room_public_state(self, code: str) -> Optional[dict]:
         rm = self.get_room(code)

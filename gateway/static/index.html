@@ -2,263 +2,354 @@
 <html lang="zh-HK">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#09090b" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="AI 唱K" />
+  <meta name="apple-mobile-web-app-title" content="Karaoke" />
+  <title>Karaoke</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/icon.svg" />
-  <title>YouTube AI 唱K</title>
-  <link rel="stylesheet" href="/static/app.css?v=1.4.3" />
+  <link rel="stylesheet" href="/static/app.css?v=2.0.0" />
 </head>
 <body>
-  <div id="app" class="app-shell">
-    <!-- Top Header -->
-    <header class="top-bar">
-      <div class="brand-wrap">
-        <span class="brand-logo" aria-hidden="true">K</span>
-        <div class="brand-meta">
-          <div id="header-title" class="brand-title">YouTube AI 唱K</div>
-          <div id="header-sub" class="brand-sub">載入中...</div>
-        </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Invite Gate (only shown when server requires invite code) -->
+  <section id="auth-gate" class="auth-gate" hidden>
+    <div class="auth-card">
+      <div class="auth-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/><path d="M8 22h8"/></svg>
+      </div>
+      <h1>Karaoke</h1>
+      <input id="auth-code-input" class="field-input mono-code" type="text" placeholder="KTV-XXXX-XXXX" autocomplete="off" spellcheck="false" />
+      <button id="auth-submit-btn" class="btn-solid full" type="button">啟用</button>
+      <div id="auth-error" class="form-err"></div>
+    </div>
+  </section>
+
+  <!-- Main Mobile-First App Shell -->
+  <div id="app-shell" class="app-shell">
+    <header id="top-bar" class="top-bar">
+      <div class="brand">
+        <svg class="brand-ic" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/><path d="M8 22h8"/></svg>
+        <span id="brand-title">Karaoke</span>
       </div>
       <div class="top-actions">
-        <button id="btn-mode-switch" class="chip-btn" type="button" hidden>🎧 單人唱K</button>
-        <button id="btn-nickname" class="chip-btn" type="button" hidden>朋友</button>
+        <button id="btn-room-sheet" class="pill-btn" type="button">
+          <span id="room-live-dot" class="live-dot" hidden></span>
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>
+          <span id="room-btn-text">K 房</span>
+        </button>
       </div>
     </header>
 
-    <!-- Invite Code Auth Gate (only shown if gateway requires invite auth and user is not a room guest) -->
-    <section id="auth-gate" class="auth-gate" hidden>
-      <div class="auth-card">
-        <div class="auth-icon">🎤</div>
-        <h2>輸入邀請碼即可開始唱 K</h2>
-        <p>只需輸入一次，此手機將永久記住，隨時暢唱全歌庫。</p>
-        <div class="auth-form">
-          <input id="auth-code-input" type="text" placeholder="例如 KTV-XXXX-XXXX" autocomplete="off" spellcheck="false" />
-          <button id="auth-submit-btn" class="primary-btn" type="button">啟用</button>
-        </div>
-        <div id="auth-error" class="auth-error"></div>
+    <!-- Guest Remote Status Strip (only visible when controlling another screen's K 房) -->
+    <div id="remote-banner" class="remote-banner" hidden>
+      <div class="remote-banner-left">
+        <span id="remote-host-dot" class="live-dot"></span>
+        <span id="remote-banner-label">K 房</span>
+        <span id="remote-peers-label" class="muted"></span>
       </div>
-    </section>
+      <div class="remote-banner-right">
+        <button id="btn-edit-name" class="text-btn" type="button">朋友</button>
+        <button id="btn-leave-room" class="text-btn danger" type="button">離開</button>
+      </div>
+    </div>
 
-    <!-- Global Toast -->
-    <div id="toast" class="toast" role="status" aria-live="polite"></div>
-
-    <!-- ==================== PARTY ROOM REMOTE MODE (/r/XXXX) ==================== -->
-    <main id="room-view" class="main-view" hidden>
-      <!-- Room Now Playing Card -->
-      <section class="now-card">
-        <div class="now-head">
-          <span id="room-host-pill" class="status-pill offline">⏳ 連線中</span>
-          <span id="room-peers-pill" class="status-pill neutral">0 人在線</span>
+    <!-- ==================== VIEW 1: DISCOVER / SEARCH (DEFAULT LANDING) ==================== -->
+    <main id="view-search" class="view-pane">
+      <div class="search-head">
+        <div class="search-box">
+          <svg class="search-ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input id="search-input" type="search" placeholder="搜尋歌曲、歌手" autocomplete="off" />
+          <button id="search-clear" class="icon-clear" type="button" aria-label="清除" hidden>
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          </button>
         </div>
-        <div class="now-body">
-          <img id="room-now-thumb" class="now-thumb" alt="" hidden />
-          <div class="now-info">
-            <div id="room-now-title" class="now-title">等待房主播放歌曲...</div>
-            <div id="room-now-artist" class="now-artist">喺下面搜歌點歌即刻開唱</div>
-          </div>
+        <div class="chip-row">
+          <button id="filter-all" class="chip active" type="button">全部</button>
+          <button id="filter-cached" class="chip" type="button">歌庫 <span id="catalog-count"></span></button>
         </div>
-        <div class="progress-track">
-          <div id="room-progress-fill" class="progress-fill"></div>
-        </div>
-      </section>
-
-      <!-- Room Sub-Tabs -->
-      <nav class="seg-tabs" role="tablist">
-        <button id="rtab-remote" class="seg-tab active" type="button" role="tab">🎛️ 控場 &amp; 歌單 (<span id="room-q-count">0</span>)</button>
-        <button id="rtab-search" class="seg-tab" type="button" role="tab">🔍 搜歌點歌</button>
-      </nav>
-
-      <!-- Room Panel: Controls + Queue -->
-      <section id="rpanel-remote" class="panel-stack">
-        <!-- Vocal Mix -->
-        <div class="card">
-          <div class="card-row-head">
-            <span class="card-label">人聲／伴奏切換</span>
-            <span id="room-vocal-val" class="accent-val">純伴奏 0%</span>
-          </div>
-          <div class="btn-grid-3">
-            <button id="rmix-0" class="preset-btn active" type="button" data-mix="0">純伴奏</button>
-            <button id="rmix-25" class="preset-btn" type="button" data-mix="25">微導唱</button>
-            <button id="rmix-100" class="preset-btn" type="button" data-mix="100">開原唱</button>
-          </div>
-          <input id="room-vocal-slider" class="range-slider" type="range" min="0" max="100" step="5" value="0" aria-label="導唱音量" />
-        </div>
-
-        <!-- Pitch + Transport -->
-        <div class="card grid-2-controls">
-          <div class="stepper-box">
-            <button id="room-key-down" class="step-btn" type="button" aria-label="降 Key">−</button>
-            <button id="room-key-val" class="step-val" type="button" title="點擊回原調">原調</button>
-            <button id="room-key-up" class="step-btn" type="button" aria-label="升 Key">+</button>
-          </div>
-          <div class="transport-group">
-            <button id="room-btn-replay" class="icon-act-btn" type="button"><span>↺</span><span>重唱</span></button>
-            <button id="room-btn-pause" class="icon-act-btn" type="button"><span id="room-pause-icon">⏸</span><span id="room-pause-txt">暫停</span></button>
-            <button id="room-btn-skip" class="icon-act-btn danger" type="button"><span>⏭</span><span>切歌</span></button>
-          </div>
-        </div>
-
-        <!-- Lyrics Toggle + Danmaku -->
-        <div class="card danmaku-card">
-          <div class="card-row-head">
-            <span class="card-label">💬 射彈幕上電視</span>
-            <button id="room-btn-lyrics" class="mini-pill active" type="button">KTV 歌詞：開</button>
-          </div>
-          <div class="cheer-row">
-            <button class="cheer-btn" type="button" data-cheer="🔥 唱得超好聽！！">🔥 好聽</button>
-            <button class="cheer-btn" type="button" data-cheer="👏 Encore!!">👏 Encore</button>
-            <button class="cheer-btn" type="button" data-cheer="🎤 下首我嚟！">🎤 搶咪</button>
-            <button class="cheer-btn" type="button" data-cheer="❤️ 聽到起雞皮">❤️ 感動</button>
-          </div>
-          <div class="danmaku-input-row">
-            <input id="danmaku-input" type="text" maxlength="40" placeholder="打字射彈幕上電視..." autocomplete="off" />
-            <button id="danmaku-send" class="primary-btn sm" type="button">發送</button>
-          </div>
-        </div>
-
-        <!-- Shared Queue -->
-        <div class="card">
-          <div class="card-row-head">
-            <span class="card-label">已點歌單（背景自動預拆下一首）</span>
-            <button id="room-goto-search" class="link-btn" type="button">+ 去點歌</button>
-          </div>
-          <div id="room-queue-list" class="song-list"></div>
-        </div>
-      </section>
-
-      <!-- Room Panel: Search -->
-      <section id="rpanel-search" class="panel-stack" hidden>
-        <div class="search-bar-wrap">
-          <input id="room-search-input" type="search" placeholder="打歌名、歌手名或貼 YouTube 網址..." autocomplete="off" />
-          <div class="filter-row">
-            <button id="rfilter-all" class="filter-chip active" type="button">全部（歌庫＋YouTube）</button>
-            <button id="rfilter-cached" class="filter-chip" type="button">⚡ 只睇歌庫即唱</button>
-          </div>
-        </div>
-        <div id="room-search-status" class="search-hint">輸入歌名即時搜尋，歌庫已有歌曲 0 秒開唱</div>
-        <div id="room-search-list" class="song-list"></div>
-      </section>
+      </div>
+      <div id="search-list" class="song-list"></div>
     </main>
 
-    <!-- ==================== SOLO MOBILE KARAOKE PWA MODE (/ or /m) ==================== -->
-    <main id="solo-view" class="main-view" hidden>
-      <!-- Solo Sub-Tabs -->
-      <nav class="seg-tabs" role="tablist">
-        <button id="stab-stage" class="seg-tab active" type="button" role="tab">🎤 唱 K 舞台</button>
-        <button id="stab-search" class="seg-tab" type="button" role="tab">🔍 搜歌點歌</button>
-        <button id="stab-queue" class="seg-tab" type="button" role="tab">📜 歌單 (<span id="solo-q-count">0</span>)</button>
-      </nav>
+    <!-- ==================== VIEW 2: SINGING STAGE (SOLO OR HOST) ==================== -->
+    <main id="view-stage" class="view-pane view-stage" hidden>
+      <div id="stage-canvas" class="stage-canvas">
+        <div id="stage-ambient" class="stage-ambient"></div>
+        <div id="stage-danmaku" class="danmaku-layer"></div>
 
-      <!-- Solo Stage -->
-      <section id="spanel-stage" class="stage-panel">
-        <div id="solo-stage-box" class="stage-box">
-          <div id="solo-ambient-bg" class="stage-ambient"></div>
+        <!-- Stage Top Header -->
+        <div class="stage-head">
+          <div class="stage-meta">
+            <div id="stage-title" class="stage-title">未選歌</div>
+            <div id="stage-artist" class="stage-artist"></div>
+          </div>
+          <div class="stage-tools">
+            <button id="btn-mv" class="tool-pill" type="button">MV</button>
+            <button id="btn-lyrics-vis" class="tool-pill active" type="button">詞</button>
+            <button id="btn-lyrics-tune" class="tool-pill" type="button">微調</button>
+            <button id="btn-tv-stage" class="tool-pill" type="button" aria-label="全螢幕">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+            </button>
+          </div>
+        </div>
 
-          <!-- Top Song Bar inside Stage -->
-          <div class="stage-top">
-            <div class="stage-song-meta">
-              <div id="solo-title" class="stage-title">揀一首歌即刻開唱</div>
-              <div id="solo-artist" class="stage-artist">點擊上方「搜歌點歌」揀歌庫即唱或任何 YouTube 歌</div>
+        <!-- Compact Lyrics Offset Popover -->
+        <div id="tune-bar" class="tune-bar" hidden>
+          <div class="seg-inline">
+            <button id="off-down" class="seg-mini" type="button">−0.2s</button>
+            <button id="off-val" class="seg-mini val" type="button">0.0s</button>
+            <button id="off-up" class="seg-mini" type="button">+0.2s</button>
+          </div>
+          <button id="btn-ai-align" class="tool-pill" type="button">AI 對齊</button>
+          <span class="legend">
+            <i class="lg-m"></i>男 <i class="lg-f"></i>女 <i class="lg-a"></i>合
+          </span>
+        </div>
+
+        <!-- TV Fullscreen Corner Overlay (only shown in TV Host fullscreen mode) -->
+        <div id="tv-corner" class="tv-corner" hidden>
+          <div id="tv-corner-qr" class="tv-corner-qr"></div>
+          <div class="tv-corner-info">
+            <div id="tv-corner-code" class="tv-corner-code"></div>
+            <div id="tv-corner-next" class="tv-corner-next"></div>
+          </div>
+          <button id="btn-tv-exit" class="tv-exit-btn" type="button" aria-label="退出全螢幕">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          </button>
+        </div>
+
+        <!-- Optional Muted MV Frame -->
+        <div id="mv-wrap" class="mv-wrap" hidden>
+          <div id="mv-host" class="mv-host"></div>
+        </div>
+
+        <!-- Loading Progress -->
+        <div id="stage-loading" class="stage-loading" hidden>
+          <span id="stage-loading-text">準備中</span>
+          <div class="thin-bar"><div id="stage-loading-fill" class="thin-bar-fill"></div></div>
+        </div>
+
+        <!-- Center Stage: Idle TV QR OR 60fps HK KTV Lyrics -->
+        <div id="lyrics-stage" class="lyrics-stage">
+          <div id="tv-standby" class="tv-standby" hidden>
+            <div id="tv-standby-qr" class="tv-standby-qr"></div>
+            <div id="tv-standby-code" class="tv-standby-code"></div>
+            <div id="tv-standby-peers" class="tv-standby-peers"></div>
+          </div>
+          <div id="stage-empty" class="stage-empty">
+            <button id="btn-pick-first" class="btn-solid" type="button">點歌</button>
+          </div>
+          <div id="lyrics-dual" class="lyrics-dual" hidden>
+            <div class="ktv-slot top"><div id="line-top" class="ktv-line"></div></div>
+            <div class="ktv-slot bot"><div id="line-bot" class="ktv-line"></div></div>
+          </div>
+          <button id="btn-unlock-audio" class="btn-solid unlock-btn" type="button" hidden>開始播放</button>
+        </div>
+
+        <!-- Scrubber -->
+        <div id="scrubber-row" class="scrubber-row">
+          <span id="time-cur" class="time-num">0:00</span>
+          <input id="scrubber" class="slider" type="range" min="0" max="100" step="0.1" value="0" aria-label="進度" />
+          <span id="time-dur" class="time-num">0:00</span>
+        </div>
+
+        <!-- Studio Mixer & Transport Dock -->
+        <div id="stage-dock" class="stage-dock">
+          <!-- Vocal Mix Slider + Quick Presets -->
+          <div class="dock-row">
+            <span class="dock-lbl">導唱</span>
+            <input id="vocal-slider" class="slider" type="range" min="0" max="100" step="1" value="0" aria-label="導唱音量" />
+            <span id="vocal-pct" class="dock-val">0%</span>
+            <div class="seg-inline">
+              <button class="seg-mini active" type="button" data-vp="0">伴奏</button>
+              <button class="seg-mini" type="button" data-vp="25">導唱</button>
+              <button class="seg-mini" type="button" data-vp="100">原唱</button>
             </div>
-            <button id="solo-mv-toggle" class="mv-toggle-btn" type="button">🎬 顯示 MV</button>
           </div>
 
-          <!-- Optional Muted YouTube MV Box (OFF by default for 100% iOS Safari stability) -->
-          <div id="solo-mv-wrap" class="solo-mv-wrap" hidden>
-            <div id="solo-mv-frame-host" class="solo-mv-frame"></div>
+          <!-- Master Volume Slider -->
+          <div class="dock-row">
+            <button id="btn-mute" class="mute-btn" type="button" aria-label="靜音">
+              <svg id="ic-vol-on" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+              <svg id="ic-vol-off" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+            </button>
+            <input id="master-slider" class="slider" type="range" min="0" max="100" step="1" value="100" aria-label="音量" />
+            <span id="master-pct" class="dock-val">100%</span>
           </div>
 
-          <!-- Status / Separation Progress Overlay -->
-          <div id="solo-loading-bar" class="solo-loading" hidden>
-            <div id="solo-loading-text" class="solo-loading-text">準備伴奏中...</div>
-            <div class="progress-track"><div id="solo-loading-fill" class="progress-fill"></div></div>
-          </div>
-
-          <!-- Giant 60fps HK KTV Dual-Line Staggered Lyrics -->
-          <div id="solo-lyrics-stage" class="lyrics-stage">
-            <div id="solo-lyrics-hint" class="lyrics-empty">點歌後會自動載入純伴奏同逐字掃色 KTV 歌詞</div>
-            <div id="solo-lyrics-lines" class="lyrics-dual" hidden>
-              <div class="ktv-row-slot top"><div id="solo-line-top" class="ktv-line"></div></div>
-              <div class="ktv-row-slot bot"><div id="solo-line-bot" class="ktv-line"></div></div>
+          <!-- Key Stepper + Transport -->
+          <div class="dock-bottom">
+            <div class="key-stepper">
+              <button id="key-down" class="step-btn" type="button" aria-label="降調">−</button>
+              <button id="key-val" class="step-mid" type="button">原調</button>
+              <button id="key-up" class="step-btn" type="button" aria-label="升調">+</button>
             </div>
-          </div>
-
-          <!-- Speaker Legend + Lyrics Offset / AI Re-align -->
-          <div class="stage-lyrics-tools">
-            <span class="spk-legend">
-              <span class="dot-m">●男</span>
-              <span class="dot-f">●女</span>
-              <span class="dot-a">●合</span>
-            </span>
-            <div class="offset-tools">
-              <button id="solo-off-down" class="mini-step" type="button">−0.2s</button>
-              <button id="solo-off-val" class="mini-step val" type="button">0.0s</button>
-              <button id="solo-off-up" class="mini-step" type="button">+0.2s</button>
-              <button id="solo-ai-align" class="mini-pill" type="button">AI 對齊</button>
-            </div>
-          </div>
-
-          <!-- Timeline Scrubber -->
-          <div class="scrubber-wrap">
-            <span id="solo-time-cur" class="time-label">0:00</span>
-            <input id="solo-scrubber" class="range-slider scrubber" type="range" min="0" max="100" step="0.1" value="0" aria-label="播放進度" />
-            <span id="solo-time-dur" class="time-label">0:00</span>
-          </div>
-
-          <!-- One-Thumb Mixer & Transport -->
-          <div class="solo-controls">
-            <div class="btn-grid-3">
-              <button id="smix-0" class="preset-btn active" type="button" data-smix="0">純伴奏</button>
-              <button id="smix-25" class="preset-btn" type="button" data-smix="25">微導唱</button>
-              <button id="smix-100" class="preset-btn" type="button" data-smix="100">開原唱</button>
-            </div>
-            <div class="solo-bottom-row">
-              <div class="stepper-box compact">
-                <button id="solo-key-down" class="step-btn" type="button">−</button>
-                <button id="solo-key-val" class="step-val" type="button">原調</button>
-                <button id="solo-key-up" class="step-btn" type="button">+</button>
-              </div>
-              <div class="solo-play-cluster">
-                <button id="solo-btn-replay" class="round-btn" type="button" aria-label="重唱">↺</button>
-                <button id="solo-btn-play" class="round-btn primary" type="button" aria-label="播放／暫停">▶</button>
-                <button id="solo-btn-next" class="round-btn" type="button" aria-label="下一首">⏭</button>
-              </div>
+            <div class="transport">
+              <button id="btn-replay" class="circle-btn" type="button" aria-label="重唱">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+              </button>
+              <button id="btn-play" class="circle-btn primary" type="button" aria-label="播放">
+                <svg id="ic-play" viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                <svg id="ic-pause" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" hidden><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+              </button>
+              <button id="btn-next" class="circle-btn" type="button" aria-label="下一首">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+              </button>
             </div>
           </div>
         </div>
-      </section>
-
-      <!-- Solo Search -->
-      <section id="spanel-search" class="panel-stack" hidden>
-        <div class="search-bar-wrap">
-          <input id="solo-search-input" type="search" placeholder="打歌名、歌手名或貼 YouTube 網址..." autocomplete="off" />
-          <div class="filter-row">
-            <button id="sfilter-all" class="filter-chip active" type="button">全部（歌庫＋YouTube）</button>
-            <button id="sfilter-cached" class="filter-chip" type="button">⚡ 只睇歌庫即唱</button>
-          </div>
-        </div>
-        <div id="solo-search-status" class="search-hint">載入歌庫中...</div>
-        <div id="solo-search-list" class="song-list"></div>
-      </section>
-
-      <!-- Solo Queue -->
-      <section id="spanel-queue" class="panel-stack" hidden>
-        <div class="card">
-          <div class="card-row-head">
-            <span class="card-label">個人待唱清單（唱緊今首自動拆定下首）</span>
-            <button id="solo-goto-search" class="link-btn" type="button">+ 去點歌</button>
-          </div>
-          <div id="solo-queue-list" class="song-list"></div>
-        </div>
-      </section>
+      </div>
     </main>
+
+    <!-- ==================== VIEW 3: REMOTE CONTROL (GUEST IN K 房) ==================== -->
+    <main id="view-remote" class="view-pane" hidden>
+      <div class="surface-card now-card">
+        <img id="rm-thumb" class="now-thumb" alt="" hidden />
+        <div class="now-meta">
+          <div id="rm-title" class="now-title">未播放</div>
+          <div id="rm-artist" class="now-sub"></div>
+          <div class="thin-bar"><div id="rm-prog" class="thin-bar-fill"></div></div>
+        </div>
+      </div>
+
+      <div class="surface-card stack-md">
+        <div class="dock-row">
+          <span class="dock-lbl">導唱</span>
+          <input id="rm-vocal-slider" class="slider" type="range" min="0" max="100" step="1" value="0" aria-label="導唱音量" />
+          <span id="rm-vocal-pct" class="dock-val">0%</span>
+        </div>
+        <div class="seg-3">
+          <button class="seg-btn active" type="button" data-rmix="0">伴奏</button>
+          <button class="seg-btn" type="button" data-rmix="25">導唱</button>
+          <button class="seg-btn" type="button" data-rmix="100">原唱</button>
+        </div>
+      </div>
+
+      <div class="surface-card dock-bottom">
+        <div class="key-stepper">
+          <button id="rm-key-down" class="step-btn" type="button">−</button>
+          <button id="rm-key-val" class="step-mid" type="button">原調</button>
+          <button id="rm-key-up" class="step-btn" type="button">+</button>
+        </div>
+        <div class="transport">
+          <button id="rm-replay" class="circle-btn" type="button" aria-label="重唱">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+          </button>
+          <button id="rm-pause" class="circle-btn primary" type="button" aria-label="播放／暫停">
+            <svg id="rm-ic-play" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" hidden><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            <svg id="rm-ic-pause" viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+          </button>
+          <button id="rm-skip" class="circle-btn" type="button" aria-label="切歌">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="surface-card stack-sm">
+        <div class="row-between">
+          <span class="card-k">彈幕</span>
+          <button id="rm-lyrics-toggle" class="tool-pill active" type="button">歌詞 開</button>
+        </div>
+        <div class="chip-row">
+          <button class="chip" type="button" data-cheer="好聽">好聽</button>
+          <button class="chip" type="button" data-cheer="Encore">Encore</button>
+          <button class="chip" type="button" data-cheer="高音好正">高音好正</button>
+          <button class="chip" type="button" data-cheer="合唱">合唱</button>
+        </div>
+        <div class="inline-form">
+          <input id="rm-danmaku-in" class="field-input" type="text" maxlength="40" placeholder="傳送彈幕" />
+          <button id="rm-danmaku-send" class="btn-solid" type="button">傳送</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- ==================== VIEW 4: QUEUE ==================== -->
+    <main id="view-queue" class="view-pane" hidden>
+      <div id="queue-list" class="song-list"></div>
+    </main>
+
+    <!-- Mini Player Bar (shown on Search/Queue while a song is active) -->
+    <div id="mini-player" class="mini-player" hidden>
+      <img id="mini-thumb" class="mini-thumb" alt="" />
+      <div id="mini-open-stage" class="mini-meta">
+        <div id="mini-title" class="mini-title"></div>
+        <div id="mini-sub" class="mini-sub"></div>
+      </div>
+      <button id="mini-play" class="mini-play-btn" type="button" aria-label="播放／暫停">
+        <svg id="mini-ic-play" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+        <svg id="mini-ic-pause" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" hidden><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+      </button>
+    </div>
+
+    <!-- Bottom Tab Navigation -->
+    <nav id="bottom-nav" class="bottom-nav" role="tablist">
+      <button id="nav-search" class="nav-btn active" type="button" role="tab">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <span>點歌</span>
+      </button>
+      <button id="nav-stage" class="nav-btn" type="button" role="tab">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/><path d="M8 22h8"/></svg>
+        <span id="nav-stage-lbl">唱K</span>
+      </button>
+      <button id="nav-queue" class="nav-btn" type="button" role="tab">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+        <span>歌單 <b id="nav-q-badge" class="q-badge" hidden>0</b></span>
+      </button>
+    </nav>
   </div>
 
-  <script src="/static/app.js?v=1.4.3"></script>
+  <!-- K 房 Bottom Sheet (Phone-First Create / Join / TV Screen — Zero prompt()!) -->
+  <div id="room-modal" class="modal-backdrop" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-label="K 房">
+      <div class="sheet-head">
+        <span class="sheet-title">K 房</span>
+        <button id="btn-close-sheet" class="icon-btn" type="button" aria-label="關閉">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+
+      <!-- Idle State: Create or Join -->
+      <div id="sheet-idle" class="stack-md">
+        <button id="btn-create-room" class="btn-solid full lg" type="button">建立 K 房</button>
+        <div class="divider"><span>或</span></div>
+        <div class="inline-form">
+          <input id="join-code-input" class="field-input mono-code" type="text" inputmode="numeric" maxlength="7" placeholder="輸入 6 位房號" autocomplete="off" />
+          <button id="btn-join-code" class="btn-outline" type="button">加入</button>
+        </div>
+        <div id="sheet-err" class="form-err"></div>
+      </div>
+
+      <!-- Hosting State: Show QR + 6-Digit Code + Share + Fullscreen TV -->
+      <div id="sheet-host" class="stack-md center" hidden>
+        <div id="sheet-qr-box" class="qr-card"></div>
+        <div id="sheet-code" class="big-code"></div>
+        <div id="sheet-peers" class="muted">0 人已連線</div>
+        <div class="btn-row-2">
+          <button id="btn-share-room" class="btn-outline" type="button">分享連結</button>
+          <button id="btn-enter-tv" class="btn-solid" type="button">電視全螢幕</button>
+        </div>
+        <button id="btn-end-room" class="text-btn danger" type="button">關閉 K 房</button>
+      </div>
+
+      <!-- Joined State: Room Info + Leave -->
+      <div id="sheet-guest" class="stack-md center" hidden>
+        <div id="sheet-guest-code" class="big-code"></div>
+        <div id="sheet-guest-peers" class="muted"></div>
+        <div class="inline-form">
+          <input id="sheet-name-input" class="field-input" type="text" maxlength="20" placeholder="顯示名稱" />
+          <button id="btn-save-name" class="btn-outline" type="button">儲存</button>
+        </div>
+        <button id="btn-sheet-leave" class="text-btn danger" type="button">離開 K 房</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/qr.js?v=2.0.0"></script>
+  <script src="/static/app.js?v=2.0.0"></script>
 </body>
 </html>

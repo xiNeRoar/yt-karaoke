@@ -3682,7 +3682,7 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
     assert (ROOT / "backend" / "ktv_rooms.py").read_bytes() == (ROOT / "gateway" / "ktv_rooms.py").read_bytes(), (
         "backend/ktv_rooms.py and gateway/ktv_rooms.py diverged!"
     )
-    static_files = ["index.html", "app.css", "app.js", "manifest.webmanifest", "icon.svg", "pitch-worklet.js"]
+    static_files = ["index.html", "app.css", "app.js", "manifest.webmanifest", "icon.svg", "pitch-worklet.js", "qr.js"]
     for sf in static_files:
         b_path = ROOT / "backend" / "static" / sf
         g_path = ROOT / "gateway" / "static" / sf
@@ -3691,6 +3691,9 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
     assert (ROOT / "gateway" / "static" / "pitch-worklet.js").read_bytes() == (
         ROOT / "extension" / "pitch-worklet.js"
     ).read_bytes(), "pitch-worklet.js drifted between PWA and extension!"
+    assert (ROOT / "gateway" / "static" / "qr.js").read_bytes() == (
+        ROOT / "extension" / "qr.js"
+    ).read_bytes(), "qr.js drifted between PWA and extension!"
 
     df_txt = (ROOT / "gateway" / "Dockerfile").read_text(encoding="utf-8")
     assert "ktv_rooms.py" in df_txt and "COPY static ./static" in df_txt, "gateway/Dockerfile missing ktv_rooms.py or static/"
@@ -3944,11 +3947,13 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
         for route, ctype in [
             ("/", "text/html"),
             ("/m", "text/html"),
-            ("/r/8842", "text/html"),
+            ("/tv", "text/html"),
+            ("/r/884210", "text/html"),
             ("/manifest.webmanifest", "application/manifest+json"),
             ("/static/app.js", "javascript"),
             ("/static/app.css", "text/css"),
             ("/static/pitch-worklet.js", "javascript"),
+            ("/static/qr.js", "javascript"),
         ]:
             r = client.get(route)
             assert r.status_code == 200 and ctype in r.headers.get("content-type", "").lower(), f"Route {route} failed: {r.status_code}"
@@ -3960,7 +3965,11 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
         code = cdata["code"]
         hsec = cdata["host_secret"]
         gkey = cdata["guest_key"]
-        assert len(code) in (4, 6) and code.isdigit() and f"/r/{code}?k={gkey}" in cdata["room_url"]
+        # Verify 6-digit PIN join endpoint (exchanges code -> guest_key cleanly, 404 on bad code)
+        assert len(code) == 6 and code.isdigit() and f"/r/{code}?k={gkey}" in cdata["room_url"]
+        r_join_ok = client.post("/api/rooms/join", json={"code": f"{code[:3]} {code[3:]}"})
+        assert r_join_ok.status_code == 200 and r_join_ok.json()["guest_key"] == gkey
+        assert client.post("/api/rooms/join", json={"code": "999999"}).status_code == 404
 
         # Unauthorized WS rejected
         try:
