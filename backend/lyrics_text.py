@@ -20,7 +20,7 @@ LIVE_KEYWORDS_RE = re.compile(
 
 
 PARODY_OR_ALT_LANG_RE = re.compile(
-    r"(改詞|改词|惡搞|恶搞|\bparody\b|二創|二创|廣東話版|粤语版|國語版|国语版|中文版|日文版|英文版|\bsped\s*up\b|\bslowed\b|\bnightcore\b)",
+    r"(改詞|改词|填詞|填词|惡搞|恶搞|\bparody\b|\btranslyrics?\b|二創|二创|廣東話版|粵語版|粤语版|國語版|国语版|中文版|日文版|日語版|日语版|英文版|英語歌|中国語|中國語|広東語|韓国語|\bsped\s*up\b|\bslowed\b|\bnightcore\b)",
     re.IGNORECASE,
 )
 
@@ -33,6 +33,14 @@ MASHUP_KEYWORDS_RE = re.compile(
 
 HALLUCINATION_RE = re.compile(
     r"(訂閱|订阅|按讚|点赞|感謝觀看|感谢观看|字幕組|字幕组|字幕視聽|字幕提供|Amara\.org|謝謝收看|谢谢收看|Subscribe|Thanks for watching|獨播劇場|YoYoTelevision)",
+    re.IGNORECASE,
+)
+
+
+# Standalone single-utterance Whisper silence/outro hallucinations — applied ONLY to raw Whisper ASR segments,
+# NEVER to official lyrics or human subtitles (so real songs like《謝謝儂》or 'Thank You' stay 100% intact).
+ASR_STANDALONE_HALLUCINATION_RE = re.compile(
+    r"^\s*(?:謝謝|谢谢|多謝|多谢|Thank\s+you(?:\s+(?:very|so)\s+much)?|Thanks|ご視聴ありがとうございました|다음\s*영상에서\s*만나요)\s*[.!！。~～?？]*\s*$",
     re.IGNORECASE,
 )
 
@@ -864,7 +872,8 @@ DUET_ARTIST_SEP_RE = re.compile(
 
 
 _DUET_DRAMA_OR_SHOW_BRACKET_RE = re.compile(
-    r"[\(（\[【][^()（）\[\]【】]*(?:主題曲|插曲|片尾曲|電視劇|劇集|OST|TVB|ViuTV|Live|Official|Video|MV|Lyric|Audio|Acoustic|Ver\.|Version|Concert|演唱會|風雲榜|FIRST\s+TAKE)[^()（）\[\]【】]*[\)）\]】]",
+    r"[\(（\[【][^()（）\[\]【】]*(?:主題曲|插曲|片尾曲|電視劇|劇集|OST|TVB|ViuTV|Live|Official|Video|MV|Lyric|Audio|Acoustic|Ver\.|Version|Concert|演唱會|風雲榜|FIRST\s+TAKE)[^()（）\[\]【】]*[\)）\]】]"
+    r"|[《「『]\s*(?:歌詞|字幕|純享|官方\s*MV|MV|Live|Lyrics?|Subtitles?)\s*[》」』]",
     re.IGNORECASE,
 )
 
@@ -876,7 +885,15 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "", yt_channel: str 
     'Phil Lam – 高山低谷 / THE FIRST TAKE', '陳蕾 - 窮人的薔薇/ 以正義之名',
     '(TVB電視劇 洗冤錄1&2 主題曲)', or 'Sam Smith - Dancing With A Stranger' NEVER false-match!
     """
-    t_raw = (title_hint or "").strip()
+    def _norm_collab_glyphs(s: str) -> str:
+        s_clean = re.sub(r"[\ufe0e\ufe0f]", "", s or "")
+        s_clean = re.sub(r"[✖✕✗✘]", "×", s_clean)
+        s_clean = re.sub(r"➕", "+", s_clean)
+        return s_clean.strip()
+
+    t_raw = _norm_collab_glyphs(title_hint)
+    yt_artist = _norm_collab_glyphs(yt_artist)
+    yt_channel = _norm_collab_glyphs(yt_channel)
     t_clean = _DUET_DRAMA_OR_SHOW_BRACKET_RE.sub(" ", t_raw).strip()
     if DUET_GLOBAL_COLLAB_RE.search(t_clean) or DUET_GLOBAL_COLLAB_RE.search(yt_artist or ""):
         return True

@@ -3462,8 +3462,187 @@ def test_adversarial_pipeline_audit_fixes() -> None:
     )
     assert lt._is_collab_duet_title("陳奕迅與王菲 - 因為愛情") is True
     assert lt._is_collab_duet_title("《CHILL CLUB》小肥 / J.Arie《逼得寵物太緊》") is True
+    assert lt._is_collab_duet_title("《CHILL CLUB》💙 MC 張天賦✖️BILLY CHOI《168.5》《分手》") is True
+    assert lt._is_collab_duet_title("鄧紫棋  倒數《歌詞》") is False
     assert lt._is_collab_duet_title("某首歌", yt_channel="Serrini & Jan Curious") is True
     assert lt._is_collab_duet_title("某首歌", yt_channel="Warner Music & Records") is False
+
+    # Same-Song Completeness Monotonicity (_cand_truncates_same_song): catches abridged omitted-chorus DB sheets
+    # while never confusing divergent Cantonese vs Mandarin sibling versions!
+    abridged_30 = [
+        "世界破陷天空晦暗", "我最期待誰來慰問", "爸爸媽媽朋友或愛人",
+        "二十世紀越大越怕為情犧牲", "祈求被愛偏偏竟封閉對鏡自困", "從不習慣去勇敢愛別人", "誰人又會一起看地震",
+    ]
+    complete_45 = abridged_30 + [
+        "二十世紀越大越怕為情犧牲", "祈求被愛偏偏竟封閉對鏡自困", "從不習慣去勇敢愛別人", "誰人又會一起看地震",
+    ]
+    assert lw._cand_truncates_same_song(complete_45, abridged_30) is True
+    assert lw._cand_truncates_same_song(abridged_30, complete_45) is False
+    assert lw._cand_truncates_same_song(canto_k, mando_k) is False
+
+    # Symmetric Right-Edge Tail-Crush Conservation in _rescue_uncovered_voiced_holes:
+    # Line 3 has its last 4 words ('陪我一陣') crushed into 0.48s right before a 4.5s voiced singing hole!
+    crushed_tail_ws = [
+        {"start": 15.0, "end": 15.6, "word": "是"}, {"start": 15.6, "end": 16.3, "word": "否"},
+        {"start": 16.3, "end": 17.0, "word": "願"}, {"start": 17.0, "end": 17.7, "word": "意"},
+        {"start": 17.7, "end": 18.4, "word": "今"}, {"start": 18.4, "end": 19.2, "word": "生"},
+        {"start": 19.32, "end": 19.44, "word": "陪"}, {"start": 19.44, "end": 19.56, "word": "我"},
+        {"start": 19.56, "end": 19.68, "word": "一"}, {"start": 19.68, "end": 19.80, "word": "陣"},
+    ]
+    tail_hole_lines = [
+        {"start": 0.0, "end": 4.8, "text": "第一句正常速度歌", "words": []},
+        {"start": 5.0, "end": 9.8, "text": "第二句正常速度歌", "words": []},
+        {"start": 10.0, "end": 14.8, "text": "第三句正常速度歌", "words": []},
+        {"start": 15.0, "end": 19.8, "text": "是否願意今生陪我一陣", "words": crushed_tail_ws},
+        # 4.5s voiced hole [19.8..24.3], followed by NORMAL-pace lines (so forward k<=0, backward rescue triggers!)
+        {"start": 24.3, "end": 29.1, "text": "橫豎你也是得一個人", "words": []},
+    ]
+    res_tc, cnt_tc = lw._rescue_uncovered_voiced_holes(tail_hole_lines, 32.0, db_h, -40.0, v_voiced, _mock_align_hole)
+    assert cnt_tc == 1 and res_tc[3]["end"] > 23.5, f"Symmetric right-edge tail-crush rescue failed: cnt={cnt_tc} L3={res_tc[3]}"
+
+    # Robust 90th-percentile + voicing silent-edge ghost guard: single 20ms drum transient spike MUST NOT save unsung dedication!
+    sr_g2 = 16000
+    t_g2 = np.arange(sr_g2 * 32, dtype=np.float32) / sr_g2
+    y_g2 = np.zeros_like(t_g2)
+    g2_lines = []
+    for kg2 in range(8):
+        sg2, eg2 = 2.0 + kg2 * 2.5, 4.2 + kg2 * 2.5
+        y_g2[int(sg2 * sr_g2) : int(eg2 * sr_g2)] = 0.25 * np.sin(2.0 * np.pi * 260.0 * t_g2[int(sg2 * sr_g2) : int(eg2 * sr_g2)])
+        g2_lines.append({"start": sg2, "end": eg2, "text": f"真實唱緊第{kg2}句", "words": []})
+    # Inject a single 20ms broadband drum bleed spike inside [27.5..29.5s] silent outro!
+    y_g2[int(28.0 * sr_g2) : int(28.02 * sr_g2)] = 0.35
+    g2_lines.append({"start": 27.5, "end": 29.5, "text": "代表團隊致上最深嘅敬意", "words": []})
+    g2_out = lw._sanitize_lyric_lines_output(g2_lines, audio_16k=y_g2)
+    assert len(g2_out) == 8 and all("敬意" not in x["text"] for x in g2_out), f"1-frame drum transient saved ghost dedication: {g2_out[-2:]}"
+
+    # 7B) Cross-Language Translyric / Utaite Cover Invariants (7fKrQ9TdBAE class):
+    # - Kana vs Hanzi orthogonality in _probe_matches_official_lyrics (even when English hook 'Alien' is shared!)
+    # - Tail-hogged DTW final-word unburying & seek-gap conservation in _unbury_and_rescue_collapsed_asr_gaps
+    # - ASR_STANDALONE_HALLUCINATION_RE filters standalone '謝謝'/'谢谢'/'Thank you!' without touching '謝謝儂'
+    from types import SimpleNamespace
+    assert lt.PARODY_OR_ALT_LANG_RE.search("「エイリアンエイリアン」中国語歌ってみた【Mes】") is not None
+    assert lt.ASR_STANDALONE_HALLUCINATION_RE.match("谢谢") is not None
+    assert lt.ASR_STANDALONE_HALLUCINATION_RE.match("Thank you!") is not None
+    assert lt.ASR_STANDALONE_HALLUCINATION_RE.match("謝謝儂") is None
+    assert lt.ASR_STANDALONE_HALLUCINATION_RE.match("謝謝你的愛") is None
+
+    ja_off = [
+        "ゆれる街灯 篠突く雨", "振れる感情 感覚のテレパス", "迷子のふたりはコンタクト",
+        "Alien わたしエイリアン", "あなたの心を惑わせる",
+    ]
+    zh_probe = [
+        {"text": "搖搖的街燈下 傾盆大雨搖晃的感情"},
+        {"text": "Alien 我就是Alien"},
+        {"text": "請小心提防我會讓你顛倒了神魂"},
+    ]
+    ok_zh_ja, st_zh_ja = lw._probe_matches_official_lyrics(zh_probe, ja_off)
+    assert ok_zh_ja is False and st_zh_ja.get("reason") == "script_mismatch_zh_audio_vs_ja_official", (
+        f"Mandarin cover must reject Japanese Kana official lyrics even with shared 'Alien' hook: {st_zh_ja}"
+    )
+
+    lead_seg = SimpleNamespace(
+        start=0.20,
+        end=9.20,
+        text="1 2 3 4 5 6 7 8",
+        words=[SimpleNamespace(word="1", start=0.20, end=1.00), SimpleNamespace(word="8", start=8.40, end=9.20)],
+    )
+    hog_seg = SimpleNamespace(
+        start=9.50,
+        end=26.98,
+        text="4 2 3 4 5 6 7 8",
+        words=[
+            SimpleNamespace(word="4", start=9.50, end=9.86),
+            SimpleNamespace(word="2", start=9.86, end=10.32),
+            SimpleNamespace(word="3", start=10.32, end=10.68),
+            SimpleNamespace(word="4", start=10.68, end=11.10),
+            SimpleNamespace(word="5", start=11.10, end=11.56),
+            SimpleNamespace(word="6", start=11.56, end=11.92),
+            SimpleNamespace(word="7", start=11.92, end=12.30),
+            SimpleNamespace(word="8", start=12.30, end=26.98),
+        ],
+    )
+    fake_comp = np.zeros(16000 * 27, dtype=np.float32)
+    unburied = lw._unbury_and_rescue_collapsed_asr_gaps(
+        [lead_seg, hog_seg],
+        fake_comp,
+        lambda _sub: [
+            SimpleNamespace(
+                start=0.20,
+                end=6.50,
+                text="搖搖的街燈下 傾盆大雨搖晃的感情",
+                words=[SimpleNamespace(word="搖", start=0.20, end=0.60)],
+            )
+        ],
+    )
+    assert len(unburied) == 3 and unburied[1].end < 14.0 and "街燈" in unburied[2].text, (
+        f"Tail-hogged DTW final word unburying failed: {unburied}"
+    )
+    lw_src = (ROOT / "backend" / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert "shz_sem_ok, shz_sem_st = _probe_matches_official_lyrics" in lw_src, "Post-Shazam Semantic Identity Gate missing!"
+
+    # 7C) Lexical-Entropy Phrase Gate + Cross-Line Boundary Dipole Conservation (M2k):
+    assert lw._is_lexically_informative_phrase("12345678", min_alpha=4, min_unique=3) is False
+    assert lw._is_lexically_informative_phrase("啦啦啦啦啦啦啦啦", min_alpha=4, min_unique=3) is False
+    assert lw._is_lexically_informative_phrase("lalalalala", min_alpha=4, min_unique=3) is False
+    assert lw._is_lexically_informative_phrase("傾盆大雨搖晃的感情", min_alpha=5, min_unique=4) is True
+
+    dipole_in = [
+        {
+            "start": 139.68,
+            "end": 147.08,
+            "text": "是否願意今生陪我一陣",
+            "words": [
+                {"word": "是", "start": 139.68, "end": 140.2}, {"word": "否", "start": 140.2, "end": 141.2},
+                {"word": "願", "start": 141.7, "end": 142.0}, {"word": "意", "start": 142.0, "end": 142.7},
+                {"word": "今", "start": 143.2, "end": 143.96}, {"word": "生", "start": 143.96, "end": 144.98},
+                {"word": "陪", "start": 146.56, "end": 146.84}, {"word": "我", "start": 146.84, "end": 146.94},
+                {"word": "一", "start": 146.94, "end": 146.98}, {"word": "陣", "start": 146.98, "end": 147.08},
+            ],
+        },
+        {
+            "start": 147.84,
+            "end": 155.34,
+            "text": "橫豎你也是得一個人",
+            "words": [
+                {"word": "橫", "start": 147.84, "end": 150.86}, {"word": "豎", "start": 151.94, "end": 152.20},
+                {"word": "你", "start": 152.20, "end": 152.54}, {"word": "也", "start": 152.54, "end": 152.90},
+                {"word": "是", "start": 152.90, "end": 153.20}, {"word": "得", "start": 153.20, "end": 153.54},
+            ],
+        },
+    ]
+    def _mock_align_pair(txts, ws, we, nb):
+        return [
+            [
+                {"word": "是", "start": 139.67, "end": 140.17}, {"word": "否", "start": 140.17, "end": 141.21},
+                {"word": "願", "start": 141.69, "end": 141.95}, {"word": "意", "start": 141.95, "end": 142.65},
+                {"word": "今", "start": 143.17, "end": 143.95}, {"word": "生", "start": 143.95, "end": 144.97},
+                {"word": "陪", "start": 147.71, "end": 148.21}, {"word": "我", "start": 148.21, "end": 149.71},
+                {"word": "一", "start": 149.71, "end": 150.17}, {"word": "陣", "start": 150.17, "end": 150.85},
+            ],
+            [
+                {"word": "橫", "start": 151.66, "end": 151.96}, {"word": "豎", "start": 151.96, "end": 152.22},
+                {"word": "你", "start": 152.22, "end": 152.56}, {"word": "也", "start": 152.56, "end": 152.92},
+                {"word": "是", "start": 152.92, "end": 153.20}, {"word": "得", "start": 153.20, "end": 153.56},
+            ],
+        ]
+    res_dip, cnt_dip = lw._rescue_cross_line_boundary_dipoles(dipole_in, 220.0, _mock_align_pair)
+    assert cnt_dip == 1 and res_dip[0]["end"] > 150.5 and res_dip[1]["start"] > 151.5, f"Dipole rescue failed: {res_dip}"
+
+    # 7D) Code-Switched Bilingual YouTube CC Contract (rDCt90uJXRg Hey Feanna class):
+    # Accepts genuine time-alternating Cantonese+English human CC when audio probes hit English choruses,
+    # while STILL rejecting monolingual Chinese translations of pure-English songs!
+    bilingual_cc = (
+        [{"text": f"遙長路遠光陰歲月流轉第{k}句"} for k in range(8)]
+        + [
+            {"text": "There's always love here"},
+            {"text": "Cause I'll be going on"},
+            {"text": "Love's always now here forever"},
+            {"text": "I'll always love you"},
+        ]
+    )
+    monolingual_zh_trans = [{"text": f"這是一首純英文歌的中文翻譯字幕第{k}句"} for k in range(12)]
+    assert lw._sub_lang_matches_audio_lang("zh-HK", bilingual_cc, "en") is True
+    assert lw._sub_lang_matches_audio_lang("zh-TW", monolingual_zh_trans, "en") is False
 
     sr = 16000
     t_tri = np.arange(sr * 12, dtype=np.float32) / sr
