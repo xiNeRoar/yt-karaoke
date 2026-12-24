@@ -252,8 +252,43 @@ def _catalog_version(items: list[dict]) -> str:
     return f"{len(items)}:{total_mb:.2f}:{latest_ts:.2f}"
 
 
+_gw_telemetry_lock = threading.Lock()
+_gw_telemetry = {"clients": 0, "singing": 0, "updated_at": 0.0}
+_GW_TELEMETRY_TTL_SEC = 30.0
+
+
+def _update_gateway_telemetry_if_authorized(request: Request) -> None:
+    if not WORKER_SECRET:
+        return
+    provided = request.headers.get("x-worker-secret") or ""
+    if not provided or not secrets.compare_digest(provided, WORKER_SECRET):
+        return
+    raw_c = request.headers.get("x-gateway-active-clients")
+    raw_s = request.headers.get("x-gateway-active-singing")
+    if raw_c is None and raw_s is None:
+        return
+    try:
+        gc = max(0, min(10000, int(raw_c or 0)))
+        gs = max(0, min(10000, int(raw_s or 0)))
+    except ValueError:
+        return
+    with _gw_telemetry_lock:
+        _gw_telemetry["clients"] = gc
+        _gw_telemetry["singing"] = gs
+        _gw_telemetry["updated_at"] = time.time()
+
+
+def _get_gateway_telemetry() -> tuple[int, int]:
+    now = time.time()
+    with _gw_telemetry_lock:
+        if now - _gw_telemetry["updated_at"] <= _GW_TELEMETRY_TTL_SEC:
+            return int(_gw_telemetry["clients"]), int(_gw_telemetry["singing"])
+    return 0, 0
+
+
 @app.get("/api/health")
 def health(request: Request, x_karaoke_client: Optional[str] = Header(default=None)):
+    _update_gateway_telemetry_if_authorized(request)
     if x_karaoke_client:
         ip = request.client.host if request.client else "127.0.0.1"
         clients.touch(x_karaoke_client, ip)
@@ -263,6 +298,7 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
     gdrive_mb = round(sum(item["size_mb"] for item in cached if item.get("storage") == "gdrive"), 2)
     free_vram_mb, total_vram_mb = manager.get_vram_free_total_mb()
     csnap = clients.snapshot()
+    gw_clients, gw_singing = _get_gateway_telemetry()
 
     mig = manager.get_migration_state()
     return {
@@ -286,8 +322,12 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
         "local_cache_mb": local_mb,
         "gdrive_cache_mb": gdrive_mb,
         "max_cache_mb": manager.max_cache_mb,
-        "active_clients": csnap["active_clients"],
-        "active_singing": csnap["active_singing"],
+        "active_clients": csnap["active_clients"] + gw_clients,
+        "active_singing": csnap["active_singing"] + gw_singing,
+        "local_clients": csnap["active_clients"],
+        "local_singing": csnap["active_singing"],
+        "gateway_clients": gw_clients,
+        "gateway_singing": gw_singing,
         "queue_count": manager.get_queue_count(),
         "pending_hq_upgrades": manager.count_pending_hq_upgrades(),
         "pause_new_jobs": manager.pause_new_jobs,

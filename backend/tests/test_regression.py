@@ -4037,6 +4037,31 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
         assert client.post(f"/api/rooms/{code}/close", json={"host_secret": "bad"}).status_code == 403
         assert client.post(f"/api/rooms/{code}/close", json={"host_secret": hsec}).status_code == 200
         assert client.get(f"/api/rooms/{code}").status_code == 404
+
+        # Gateway-to-PC online user telemetry piggyback (Zero-Trust + TTL expiry)
+        orig_ws = backend_main.WORKER_SECRET
+        try:
+            backend_main.WORKER_SECRET = "test_worker_secret_123"
+            backend_main._gw_telemetry["updated_at"] = 0.0
+            # Unauthenticated header MUST be rejected (403) and telemetry MUST stay (0, 0)!
+            r_spoof = client.get("/api/health", headers={"X-Gateway-Active-Clients": "99", "X-Gateway-Active-Singing": "88"})
+            assert r_spoof.status_code == 403 and backend_main._get_gateway_telemetry() == (0, 0)
+            # Authenticated worker probe MUST update active_clients + active_singing!
+            r_auth = client.get(
+                "/api/health",
+                headers={"X-Worker-Secret": "test_worker_secret_123", "X-Gateway-Active-Clients": "5", "X-Gateway-Active-Singing": "4"},
+            )
+            assert r_auth.status_code == 200
+            hd = r_auth.json()
+            assert hd["gateway_clients"] == 5 and hd["gateway_singing"] == 4
+            assert hd["active_clients"] >= 5 and hd["active_singing"] >= 4
+            # Expired TTL MUST drop back to 0!
+            backend_main._gw_telemetry["updated_at"] = time.time() - 60.0
+            r_exp = client.get("/api/health", headers={"X-Worker-Secret": "test_worker_secret_123"}).json()
+            assert r_exp["gateway_clients"] == 0 and r_exp["gateway_singing"] == 0
+        finally:
+            backend_main.WORKER_SECRET = orig_ws
+            backend_main._gw_telemetry["updated_at"] = 0.0
     finally:
         backend_main.rooms = orig_rooms
 

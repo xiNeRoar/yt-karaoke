@@ -458,7 +458,11 @@ class GatewayState:
             self.gpu_online = False
             return False
         try:
-            r = self._http.get(f"{GPU_NODE_URL}/api/health", headers=self._worker_headers(), timeout=2.5)
+            hdrs = dict(self._worker_headers())
+            cs = self.client_snapshot()
+            hdrs["X-Gateway-Active-Clients"] = str(cs["active_clients"])
+            hdrs["X-Gateway-Active-Singing"] = str(cs["active_singing"])
+            r = self._http.get(f"{GPU_NODE_URL}/api/health", headers=hdrs, timeout=2.5)
             if r.status_code == 200:
                 d = r.json()
                 self.gpu_online = d.get("status") == "ok"
