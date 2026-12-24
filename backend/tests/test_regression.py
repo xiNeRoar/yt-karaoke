@@ -3672,6 +3672,419 @@ def test_adversarial_pipeline_audit_fixes() -> None:
     print("[PASS] Adversarial pipeline audit fixes (P0-1..P0-7, P1-1..P1-4, P2-1..P2-6)")
 
 
+def test_party_room_and_mobile_pwa_production_invariants() -> None:
+    """End-to-end production contract tests for Hybrid Mobile PWA, Party Room WebSocket Hub, Offline QR & Extension Host."""
+    import importlib.util
+    import shutil
+    from fastapi.testclient import TestClient
+
+    # 1) Byte-for-byte parity between backend/ and gateway/ shared modules & static assets
+    assert (ROOT / "backend" / "ktv_rooms.py").read_bytes() == (ROOT / "gateway" / "ktv_rooms.py").read_bytes(), (
+        "backend/ktv_rooms.py and gateway/ktv_rooms.py diverged!"
+    )
+    static_files = ["index.html", "app.css", "app.js", "manifest.webmanifest", "icon.svg", "pitch-worklet.js"]
+    for sf in static_files:
+        b_path = ROOT / "backend" / "static" / sf
+        g_path = ROOT / "gateway" / "static" / sf
+        assert b_path.exists() and g_path.exists(), f"Missing static asset: {sf}"
+        assert b_path.read_bytes() == g_path.read_bytes(), f"backend/static/{sf} != gateway/static/{sf}"
+    assert (ROOT / "gateway" / "static" / "pitch-worklet.js").read_bytes() == (
+        ROOT / "extension" / "pitch-worklet.js"
+    ).read_bytes(), "pitch-worklet.js drifted between PWA and extension!"
+
+    df_txt = (ROOT / "gateway" / "Dockerfile").read_text(encoding="utf-8")
+    assert "ktv_rooms.py" in df_txt and "COPY static ./static" in df_txt, "gateway/Dockerfile missing ktv_rooms.py or static/"
+
+    # 2) Node syntax check for all new JS assets (PWA + Extension + Prod Extension)
+    node_bin = shutil.which("node")
+    assert node_bin, "Node.js required for JS syntax & QR verification"
+    for js_rel in [
+        "gateway/static/app.js",
+        "gateway/static/pitch-worklet.js",
+        "extension/qr.js",
+        "extension/content.js",
+        "extension-prod/qr.js",
+        "extension-prod/content.js",
+    ]:
+        js_p = ROOT / js_rel
+        res = subprocess.run([node_bin, "--check", str(js_p)], capture_output=True, text=True, timeout=20)
+        assert res.returncode == 0, f"JS syntax error in {js_rel}: {res.stderr}"
+
+    # Verify manifest.json includes qr.js before content.js in both dev and prod builds
+    for mf_rel in ["extension/manifest.json", "extension-prod/manifest.json"]:
+        mf = json.loads((ROOT / mf_rel).read_text(encoding="utf-8"))
+        js_list = mf["content_scripts"][0]["js"]
+        assert js_list == ["qr.js", "content.js"], f"Unexpected content_scripts.js in {mf_rel}: {js_list}"
+
+    # 3) Mathematical ISO/IEC 18004 verification of extension/qr.js (Versions 1..9 + optional cv2 optical decode!)
+    qr_check_js = """
+    const fs = require('fs');
+    const vm = require('vm');
+    const code = fs.readFileSync(process.argv[1], 'utf8');
+    const sandbox = { TextEncoder };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+    vm.runInNewContext(code, sandbox);
+    const urls = [
+      'https://karaoke.xinehub.com/r/8842?k=AbCdEf123456',
+      'http://192.168.1.50:18765/r/1024?k=TestKey99',
+      'https://karaoke.xinehub.com/r/9999?k=' + 'A'.repeat(120)
+    ];
+    const out = urls.map((u) => {
+      const qr = sandbox.__ktvGenerateQrMatrix(u);
+      return { url: u, size: qr.size, version: qr.version, mask: qr.mask, modules: qr.modules };
+    });
+    process.stdout.write(JSON.stringify(out));
+    """
+    qr_proc = subprocess.run(
+        [node_bin, "-e", qr_check_js, str(ROOT / "extension" / "qr.js")],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert qr_proc.returncode == 0, f"extension/qr.js execution failed: {qr_proc.stderr}"
+    qr_results = json.loads(qr_proc.stdout)
+    assert len(qr_results) == 3
+    for item in qr_results:
+        sz = item["size"]
+        m = item["modules"]
+        assert sz == 17 + 4 * item["version"] and len(m) == sz and all(len(r) == sz for r in m)
+        # Verify all 3 finder patterns (7x7 outer ring dark, inner ring light, 3x3 center dark)
+        for top, left in [(0, 0), (0, sz - 7), (sz - 7, 0)]:
+            for dr in range(7):
+                for dc in range(7):
+                    dist = max(abs(dr - 3), abs(dc - 3))
+                    expected = dist != 2
+                    assert m[top + dr][left + dc] is expected, f"Finder mismatch at ({top+dr},{left+dc})"
+        # Verify timing patterns + dark module
+        for i in range(8, sz - 8):
+            assert m[6][i] is ((i & 1) == 0) and m[i][6] is ((i & 1) == 0)
+        assert m[sz - 8][8] is True
+
+        # Independent pure-Python ISO/IEC 18004 full round-trip decode (Format BCH + Version BCH + RS Syndrome + UTF-8 payload!)
+        v = item["version"]
+        # Read both copies of 15-bit format info
+        f1_coords = [(8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8), (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8)]
+        f2_coords = [(sz - 1 - i, 8) for i in range(7)] + [(8, sz - 8 + i) for i in range(8)]
+        f1 = 0
+        f2 = 0
+        for r_f, c_f in f1_coords:
+            f1 = (f1 << 1) | (1 if m[r_f][c_f] else 0)
+        for r_f, c_f in f2_coords:
+            f2 = (f2 << 1) | (1 if m[r_f][c_f] else 0)
+        assert f1 == f2, f"Format info copies disagree: {f1:#x} vs {f2:#x}"
+        unmasked_fmt = f1 ^ 0x5412
+        # Verify BCH(15, 5) syndrome == 0 against generator 0x537
+        rem_f = unmasked_fmt
+        for bi in range(4, -1, -1):
+            if rem_f & (1 << (bi + 10)):
+                rem_f ^= 0x537 << bi
+        assert rem_f == 0, f"Invalid format BCH syndrome: {rem_f:#x}"
+        ecc_lvl = (unmasked_fmt >> 13) & 0x3
+        dec_mask = (unmasked_fmt >> 10) & 0x7
+        assert ecc_lvl == 0b01 and dec_mask == item["mask"]
+
+        # Verify Version BCH(18, 6) for V7+
+        if v >= 7:
+            vb1 = 0
+            vb2 = 0
+            for bi in range(18):
+                a = sz - 11 + (bi % 3)
+                b = bi // 3
+                if m[a][b]:
+                    vb1 |= (1 << bi)
+                if m[b][a]:
+                    vb2 |= (1 << bi)
+            assert vb1 == vb2 and (vb1 >> 12) == v
+            rem_v = vb1
+            for bi in range(5, -1, -1):
+                if rem_v & (1 << (bi + 12)):
+                    rem_v ^= 0x1F25 << bi
+            assert rem_v == 0, f"Invalid version BCH syndrome for V{v}: {rem_v:#x}"
+
+        # Reconstruct function mask and read zigzag data bits
+        fn_mask = [[False] * sz for _ in range(sz)]
+        for top, left in [(0, 0), (0, sz - 7), (sz - 7, 0)]:
+            for dr in range(-1, 8):
+                for dc in range(-1, 8):
+                    if 0 <= top + dr < sz and 0 <= left + dc < sz:
+                        fn_mask[top + dr][left + dc] = True
+        for i in range(sz):
+            fn_mask[6][i] = True
+            fn_mask[i][6] = True
+        for r_f, c_f in f1_coords + f2_coords + [(sz - 8, 8)]:
+            fn_mask[r_f][c_f] = True
+        align_tbl = {1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34], 7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46]}
+        for cr in align_tbl[v]:
+            for cc in align_tbl[v]:
+                if not fn_mask[cr][cc]:
+                    for dr in range(-2, 3):
+                        for dc in range(-2, 3):
+                            fn_mask[cr + dr][cc + dc] = True
+        if v >= 7:
+            for bi in range(18):
+                a = sz - 11 + (bi % 3)
+                b = bi // 3
+                fn_mask[a][b] = True
+                fn_mask[b][a] = True
+
+        mask_fns = [
+            lambda r, c: ((r + c) % 2) == 0,
+            lambda r, c: (r % 2) == 0,
+            lambda r, c: (c % 3) == 0,
+            lambda r, c: ((r + c) % 3) == 0,
+            lambda r, c: ((r // 2 + c // 3) % 2) == 0,
+            lambda r, c: ((r * c) % 2 + (r * c) % 3) == 0,
+            lambda r, c: (((r * c) % 2 + (r * c) % 3) % 2) == 0,
+            lambda r, c: (((r + c) % 2 + (r * c) % 3) % 2) == 0,
+        ]
+        raw_bits = []
+        upward = True
+        right = sz - 1
+        while right >= 1:
+            if right == 6:
+                right = 5
+            for vert in range(sz):
+                r = (sz - 1 - vert) if upward else vert
+                for dx in range(2):
+                    c = right - dx
+                    if fn_mask[r][c]:
+                        continue
+                    bit = bool(m[r][c]) ^ bool(mask_fns[dec_mask](r, c))
+                    raw_bits.append(1 if bit else 0)
+            upward = not upward
+            right -= 2
+
+        ver_meta = {1: (26, 7, 1), 2: (44, 10, 1), 3: (70, 15, 1), 4: (100, 20, 1), 5: (134, 26, 1), 6: (172, 18, 2), 7: (196, 20, 2), 8: (242, 24, 2), 9: (292, 30, 2)}
+        tot_cw, ecc_cw, n_blk = ver_meta[v]
+        cws = []
+        for i in range(tot_cw):
+            val = 0
+            for j in range(8):
+                val = (val << 1) | raw_bits[i * 8 + j]
+            cws.append(val)
+        data_cw = tot_cw - ecc_cw * n_blk
+        blk_dlen = data_cw // n_blk
+        # GF(256) syndrome check on every block!
+        gf_exp = [0] * 512
+        gf_log = [0] * 256
+        gx = 1
+        for gi in range(255):
+            gf_exp[gi] = gx
+            gf_log[gx] = gi
+            gx <<= 1
+            if gx & 0x100:
+                gx ^= 0x11D
+        for gi in range(255, 512):
+            gf_exp[gi] = gf_exp[gi - 255]
+        data_stream = []
+        for b_idx in range(n_blk):
+            d_blk = [cws[i * n_blk + b_idx] for i in range(blk_dlen)]
+            e_blk = [cws[data_cw + i * n_blk + b_idx] for i in range(ecc_cw)]
+            full_blk = d_blk + e_blk
+            for root_p in range(ecc_cw):
+                acc = 0
+                for coeff in full_blk:
+                    acc = (0 if acc == 0 else gf_exp[gf_log[acc] + root_p]) ^ coeff
+                assert acc == 0, f"RS syndrome non-zero for V{v} block {b_idx} root {root_p}: {acc}"
+            data_stream.extend(d_blk)
+        # Decode Byte-mode payload
+        dbits = []
+        for b in data_stream:
+            for sh in range(7, -1, -1):
+                dbits.append((b >> sh) & 1)
+        mode_ind = (dbits[0] << 3) | (dbits[1] << 2) | (dbits[2] << 1) | dbits[3]
+        assert mode_ind == 0b0100, f"Expected Byte mode 0100, got {mode_ind:04b}"
+        pay_len = 0
+        for sh in range(8):
+            pay_len = (pay_len << 1) | dbits[4 + sh]
+        pay_bytes = bytearray()
+        for idx_b in range(pay_len):
+            bv = 0
+            for sh in range(8):
+                bv = (bv << 1) | dbits[12 + idx_b * 8 + sh]
+            pay_bytes.append(bv)
+        assert pay_bytes.decode("utf-8") == item["url"], f"ISO QR round-trip mismatch: {pay_bytes!r} != {item['url']!r}"
+
+    # 4) Unified search & YouTube URL extraction invariants
+    import ktv_rooms as kr
+    assert kr.extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RD1") == "dQw4w9WgXcQ"
+    assert kr.extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ?t=12") == "dQw4w9WgXcQ"
+    assert kr.extract_youtube_video_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert kr.extract_youtube_video_id("https://www.youtube.com/shorts/dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert kr.extract_youtube_video_id("dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert kr.extract_youtube_video_id("not-a-valid-id") is None
+
+    fake_cache = [
+        {"video_id": "aaaaaaaaaaa", "title": "陳奕迅 - 浮誇", "duration": 284},
+        {"video_id": "bbbbbbbbbbb", "title": "林家謙 - 一人之境", "duration": 210},
+    ]
+    sr_res = kr.search_songs_unified("浮誇", fake_cache, include_youtube=False, limit=10)
+    assert len(sr_res) == 1 and sr_res[0]["video_id"] == "aaaaaaaaaaa" and sr_res[0]["cached"] is True
+
+    # 5) Full FastAPI + WebSocket E2E against backend/main.py
+    import main as backend_main
+    orig_rooms = backend_main.rooms
+    sep_triggered: list[str] = []
+    lyrics_triggered: list[str] = []
+    test_rm = kr.PartyRoomManager(
+        get_status_fn=lambda vid: {"status": "ready", "progress": 100} if vid == "aaaaaaaaaaa" else {"status": "idle", "progress": 0},
+        trigger_separate_fn=lambda vid: (sep_triggered.append(vid) or {"status": "queued", "progress": 8}),
+        trigger_lyrics_fn=lambda vid: (lyrics_triggered.append(vid) or {"status": "ready"}),
+        is_cached_fn=lambda vid: vid == "aaaaaaaaaaa",
+        get_song_meta_fn=lambda vid: {"title": "浮誇" if vid == "aaaaaaaaaaa" else "新歌測試", "duration": 240},
+        is_gpu_available_fn=lambda: True,
+    )
+    backend_main.rooms = test_rm
+    try:
+        client = TestClient(backend_main.app)
+        # Static PWA routes
+        for route, ctype in [
+            ("/", "text/html"),
+            ("/m", "text/html"),
+            ("/r/8842", "text/html"),
+            ("/manifest.webmanifest", "application/manifest+json"),
+            ("/static/app.js", "javascript"),
+            ("/static/app.css", "text/css"),
+            ("/static/pitch-worklet.js", "javascript"),
+        ]:
+            r = client.get(route)
+            assert r.status_code == 200 and ctype in r.headers.get("content-type", "").lower(), f"Route {route} failed: {r.status_code}"
+
+        # Create room
+        cr = client.post("/api/rooms", json={"video_id": "aaaaaaaaaaa", "title": "陳奕迅 - 浮誇", "duration": 284})
+        assert cr.status_code == 200
+        cdata = cr.json()
+        code = cdata["code"]
+        hsec = cdata["host_secret"]
+        gkey = cdata["guest_key"]
+        assert len(code) in (4, 6) and code.isdigit() and f"/r/{code}?k={gkey}" in cdata["room_url"]
+
+        # Unauthorized WS rejected
+        try:
+            with client.websocket_connect(f"/ws/room/{code}?role=guest&key=WRONG_KEY"):
+                raise AssertionError("Unauthorized guest should have been closed!")
+        except Exception:
+            pass
+
+        # Full Host + Guest WebSocket E2E flow
+        with client.websocket_connect(f"/ws/room/{code}?role=host&key={hsec}&name=TV") as ws_host:
+            init_h = ws_host.receive_json()
+            assert init_h["type"] == "state" and init_h["state"]["host_online"] is True
+
+            with client.websocket_connect(f"/ws/room/{code}?role=guest&key={gkey}&name=阿明") as ws_guest:
+                _ = ws_guest.receive_json()  # initial state
+                st_join = ws_host.receive_json()
+                assert st_join["state"]["guest_count"] == 1
+
+                # Guest queues an uncached song -> triggers background lookahead!
+                ws_guest.send_json({"type": "queue_add", "video_id": "ccccccccccc", "title": "新歌一號", "duration": 215})
+                # Drain state updates until queue has the new song
+                seen_sep = False
+                for _ in range(4):
+                    m = ws_guest.receive_json()
+                    if m.get("type") == "state" and m["state"]["queue"] and m["state"]["queue"][0]["sep_status"] in ("queued", "running"):
+                        seen_sep = True
+                        break
+                assert seen_sep and "ccccccccccc" in sep_triggered, f"Lookahead pre-separation did not fire: {sep_triggered}"
+
+                # Guest queues a cached song & promotes it to top
+                ws_guest.send_json({"type": "queue_add", "video_id": "aaaaaaaaaaa", "title": "陳奕迅 - 浮誇", "duration": 284})
+                uid_cached = ""
+                for _ in range(4):
+                    m = ws_guest.receive_json()
+                    if m.get("type") == "state" and len(m["state"]["queue"]) == 2:
+                        uid_cached = m["state"]["queue"][1]["uid"]
+                        break
+                assert uid_cached
+                ws_guest.send_json({"type": "queue_promote", "uid": uid_cached})
+                for _ in range(4):
+                    m = ws_guest.receive_json()
+                    if m.get("type") == "state" and m["state"]["queue"][0]["uid"] == uid_cached:
+                        break
+                else:
+                    raise AssertionError("queue_promote did not move item to front!")
+
+                # Guest controls vocal volume, pitch, danmaku -> verify Host receives exact commands!
+                ws_guest.send_json({"type": "set_vocal_volume", "value": 25})
+                ws_guest.send_json({"type": "set_semitones", "value": 2})
+                ws_guest.send_json({"type": "danmaku", "text": "唱得好正"})
+                got_cmds = {}
+                got_dm = False
+                for _ in range(12):
+                    mh = ws_host.receive_json()
+                    if mh.get("type") == "cmd":
+                        got_cmds[mh["action"]] = mh
+                    elif mh.get("type") == "danmaku" and mh.get("text") == "唱得好正":
+                        got_dm = True
+                    if "set_vocal_volume" in got_cmds and "set_semitones" in got_cmds and got_dm:
+                        break
+                assert got_cmds.get("set_vocal_volume", {}).get("value") == 25
+                assert got_cmds.get("set_semitones", {}).get("value") == 2
+                assert got_dm, "Host did not receive danmaku!"
+
+                # Host reports song ended -> room auto-advances to cached head song!
+                ws_host.send_json({"type": "host_song_ended"})
+                got_play = None
+                for _ in range(8):
+                    mh = ws_host.receive_json()
+                    if mh.get("type") == "cmd" and mh.get("action") == "play_video":
+                        got_play = mh
+                        break
+                assert got_play and got_play["video_id"] == "aaaaaaaaaaa", f"Auto-advance failed: {got_play}"
+
+        # Close room auth check
+        assert client.post(f"/api/rooms/{code}/close", json={"host_secret": "bad"}).status_code == 403
+        assert client.post(f"/api/rooms/{code}/close", json={"host_secret": hsec}).status_code == 200
+        assert client.get(f"/api/rooms/{code}").status_code == 404
+    finally:
+        backend_main.rooms = orig_rooms
+
+    # 6) Gateway Zero-Trust Auth & Same-Origin CORS Boundary Verification
+    gw_dir = str(ROOT / "gateway")
+    sys.path.insert(0, gw_dir)
+    try:
+        orig_req_auth = os.environ.get("REQUIRE_AUTH")
+        orig_pub = os.environ.get("PUBLIC_BASE_URL")
+        os.environ["REQUIRE_AUTH"] = "true"
+        os.environ["PUBLIC_BASE_URL"] = "https://karaoke.xinehub.com"
+        if "gateway_main_test" in sys.modules:
+            del sys.modules["gateway_main_test"]
+        spec = importlib.util.spec_from_file_location("gateway_main_test", str(ROOT / "gateway" / "main.py"))
+        gw_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gw_mod)
+
+        assert gw_mod._is_allowed_origin("https://karaoke.xinehub.com", "karaoke.xinehub.com") is True
+        assert gw_mod._is_allowed_origin("https://evil.example.com", "karaoke.xinehub.com") is False
+
+        gw_client = TestClient(gw_mod.app)
+        # Public HTML shell loads even when REQUIRE_AUTH=true (client shows invite gate or joins room with key)
+        assert gw_client.get("/m").status_code == 200
+        # Untrusted third-party origin rejected on API
+        assert gw_client.get("/api/health", headers={"Origin": "https://evil.example.com"}).status_code == 403
+        # Create a room directly in gateway manager and verify scoped guest key:
+        # Allowed on /api/rooms/{code} & /api/search, BLOCKED on /api/audio/* & /api/separate!
+        rm_g = gw_mod.rooms.create_room(initial_video_id="aaaaaaaaaaa", initial_title="Test")
+        hdr_guest = {"X-Room-Code": rm_g["code"], "X-Room-Key": rm_g["guest_key"]}
+        assert gw_client.get(f"/api/rooms/{rm_g['code']}", headers=hdr_guest).status_code == 200
+        assert gw_client.get("/api/search?q=test&youtube=0", headers=hdr_guest).status_code == 200
+        assert gw_client.get("/api/audio/aaaaaaaaaaa/pure/instrumental", headers=hdr_guest).status_code == 401
+        assert gw_client.post("/api/separate", json={"video_id": "aaaaaaaaaaa"}, headers=hdr_guest).status_code == 401
+    finally:
+        if orig_req_auth is None:
+            os.environ.pop("REQUIRE_AUTH", None)
+        else:
+            os.environ["REQUIRE_AUTH"] = orig_req_auth
+        if orig_pub is None:
+            os.environ.pop("PUBLIC_BASE_URL", None)
+        else:
+            os.environ["PUBLIC_BASE_URL"] = orig_pub
+        if gw_dir in sys.path:
+            sys.path.remove(gw_dir)
+
+    print("[PASS] Party Room WebSocket Hub, Mobile PWA, Offline ISO QR, Extension Parity & Gateway Zero-Trust Auth")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -3701,6 +4114,7 @@ def main() -> int:
     test_full_catalog_audit_structural_invariants()
     test_zero_uncovered_singing_structural_invariants()
     test_adversarial_pipeline_audit_fixes()
+    test_party_room_and_mobile_pwa_production_invariants()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

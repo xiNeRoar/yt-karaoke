@@ -6,11 +6,20 @@ import time
 from pathlib import Path
 from typing import Literal, Optional
 
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from urllib.parse import urlparse
+
+from fastapi import FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from invites import InviteManager
+from ktv_rooms import (
+    PartyRoomManager,
+    ROOM_CODE_RE,
+    guess_lan_ipv4,
+    search_songs_unified,
+)
 from separator import BASE_DIR, MODELS, manager
 
 # Strict canonical YouTube 11-char video ID (prevents SSRF, injection, and path traversal)
@@ -30,6 +39,8 @@ if not WORKER_SECRET and WORKER_SECRET_FILE.exists():
 
 ALLOWED_ORIGINS = {"https://www.youtube.com"}
 EXTENSION_DIR = BASE_DIR.parent / "extension"
+STATIC_DIR = BASE_DIR / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
 EXTENSION_RELOAD_NONCE = 1
 
 
@@ -52,13 +63,21 @@ def _get_extension_reload_nonce() -> int:
     return max(EXTENSION_RELOAD_NONCE, latest_ms)
 
 
-def _is_allowed_origin(origin: Optional[str]) -> bool:
+def _is_allowed_origin(origin: Optional[str], request_host: str = "") -> bool:
     if not origin:
         return True
     if origin in ALLOWED_ORIGINS:
         return True
     if origin.startswith("chrome-extension://"):
         return True
+    try:
+        netloc = (urlparse(origin).netloc or "").lower()
+        if request_host and netloc == request_host.lower():
+            return True
+        if netloc.startswith("127.0.0.1:") or netloc.startswith("localhost:"):
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -107,20 +126,38 @@ class ClientTracker:
 
 clients = ClientTracker()
 invites = InviteManager(BASE_DIR, manager.gdrive, manager.log, worker_secret=WORKER_SECRET)
-app = FastAPI(title="YouTube Karaoke AI Backend", version="2.2.0", docs_url=None, redoc_url=None, openapi_url=None)
+rooms = PartyRoomManager(
+    get_status_fn=lambda vid: manager.get_status(vid, "pure"),
+    trigger_separate_fn=lambda vid: manager.start_separation(vid, "pure", client_ip="127.0.0.1"),
+    trigger_lyrics_fn=lambda vid: manager.start_lyrics_generation(vid, "pure", force_ai=False),
+    is_cached_fn=lambda vid: manager.get_status(vid, "pure").get("status") == "ready",
+    get_song_meta_fn=lambda vid: manager.get_meta(vid, "pure") or {},
+    is_gpu_available_fn=lambda: not manager.pause_new_jobs,
+)
+app = FastAPI(title="YouTube Karaoke AI Backend", version="2.3.0", docs_url=None, redoc_url=None, openapi_url=None)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 @app.middleware("http")
 async def security_and_cors_middleware(request: Request, call_next):
     origin = request.headers.get("origin")
-    if origin and not _is_allowed_origin(origin):
+    req_host = (request.headers.get("host") or "").strip()
+    if origin and not _is_allowed_origin(origin, req_host):
         manager.log.warning("Security", f"Blocked untrusted Origin={origin} on {request.method} {request.url.path}")
         return Response(content='{"detail":"Origin not allowed"}', status_code=403, media_type="application/json")
 
     # When KARAOKE_WORKER_SECRET is configured, all non-localhost requests (i.e. from NAS Gateway)
-    # must present the matching X-Worker-Secret header.
+    # must present the matching X-Worker-Secret header, EXCEPT direct LAN PWA / Party Room pages & room APIs.
     client_host = request.client.host if request.client else ""
-    if WORKER_SECRET and client_host not in ("127.0.0.1", "::1") and request.method != "OPTIONS":
+    req_path = request.url.path
+    is_public_pwa_path = (
+        req_path in ("/", "/m", "/manifest.webmanifest")
+        or req_path.startswith("/r/")
+        or req_path.startswith("/static/")
+        or req_path.startswith("/api/rooms")
+        or req_path == "/api/search"
+    )
+    if WORKER_SECRET and client_host not in ("127.0.0.1", "::1") and request.method != "OPTIONS" and not is_public_pwa_path:
         provided = request.headers.get("x-worker-secret") or ""
         if not secrets.compare_digest(provided, WORKER_SECRET):
             manager.log.warning("Security", f"Rejected unauthorized remote worker call from {client_host}")
@@ -131,11 +168,11 @@ async def security_and_cors_middleware(request: Request, call_next):
     else:
         resp = await call_next(request)
 
-    if origin and _is_allowed_origin(origin):
+    if origin and _is_allowed_origin(origin, req_host):
         resp.headers["Access-Control-Allow-Origin"] = origin
         resp.headers["Vary"] = "Origin"
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Karaoke-Client, X-Karaoke-Token"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Karaoke-Client, X-Karaoke-Token, X-Room-Code, X-Room-Key"
         resp.headers["Access-Control-Allow-Private-Network"] = "true"
 
     resp.headers["X-Content-Type-Options"] = "nosniff"
@@ -552,6 +589,111 @@ def clear_video_cache(
     _validate_video_id(video_id)
     removed = manager.delete_cache(video_id, mode)
     return {"status": "ok", "removed": removed}
+
+
+class CreateRoomRequest(BaseModel):
+    video_id: str = ""
+    title: str = ""
+    artist: str = ""
+    duration: float = 0.0
+
+
+class CloseRoomRequest(BaseModel):
+    host_secret: str
+
+
+@app.get("/")
+@app.get("/m")
+def serve_mobile_pwa():
+    idx = STATIC_DIR / "index.html"
+    if not idx.exists():
+        raise HTTPException(status_code=404, detail="Web app not installed")
+    return FileResponse(str(idx), media_type="text/html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/r/{room_code}")
+def serve_room_remote(room_code: str):
+    if not ROOM_CODE_RE.match(room_code):
+        raise HTTPException(status_code=400, detail="Invalid room code")
+    idx = STATIC_DIR / "index.html"
+    if not idx.exists():
+        raise HTTPException(status_code=404, detail="Web app not installed")
+    return FileResponse(str(idx), media_type="text/html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/manifest.webmanifest")
+def serve_pwa_manifest():
+    mf = STATIC_DIR / "manifest.webmanifest"
+    if not mf.exists():
+        raise HTTPException(status_code=404, detail="Manifest not found")
+    return FileResponse(str(mf), media_type="application/manifest+json", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/api/search")
+def search_songs(q: str = "", youtube: int = 1, limit: int = 16):
+    safe_limit = max(1, min(30, int(limit or 16)))
+    items = search_songs_unified(
+        q,
+        manager.list_cache(),
+        include_youtube=bool(youtube),
+        limit=safe_limit,
+        max_duration_min=getattr(manager, "max_video_duration_min", 20),
+    )
+    return {"query": q, "count": len(items), "items": items}
+
+
+@app.post("/api/rooms")
+def create_party_room(req: CreateRoomRequest, request: Request):
+    try:
+        created = rooms.create_room(
+            initial_video_id=req.video_id,
+            initial_title=req.title,
+            initial_artist=req.artist,
+            initial_duration=req.duration,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    pub_base = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not pub_base:
+        proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+        host = (request.headers.get("host") or "127.0.0.1:18765").strip()
+        if host.startswith("127.0.0.1:") or host.startswith("localhost:"):
+            port_s = host.split(":", 1)[1]
+            host = f"{guess_lan_ipv4()}:{port_s}"
+        pub_base = f"{proto}://{host}"
+    created["room_url"] = f"{pub_base}/r/{created['code']}?k={created['guest_key']}"
+    return {"status": "ok", **created}
+
+
+@app.get("/api/rooms/{room_code}")
+def get_party_room(room_code: str, k: str = ""):
+    if not ROOM_CODE_RE.match(room_code):
+        raise HTTPException(status_code=400, detail="Invalid room code")
+    if not rooms.get_room(room_code):
+        raise HTTPException(status_code=404, detail="K 房不存在或已關閉")
+    if k and not rooms.verify_guest_key(room_code, k):
+        raise HTTPException(status_code=403, detail="K 房金鑰無效")
+    return {"status": "ok", "state": rooms.get_room_public_state(room_code)}
+
+
+@app.post("/api/rooms/{room_code}/close")
+def close_party_room(room_code: str, req: CloseRoomRequest):
+    if not ROOM_CODE_RE.match(room_code):
+        raise HTTPException(status_code=400, detail="Invalid room code")
+    if not rooms.close_room(room_code, req.host_secret):
+        raise HTTPException(status_code=403, detail="無法關閉 K 房")
+    return {"status": "ok"}
+
+
+@app.websocket("/ws/room/{room_code}")
+async def party_room_ws(
+    ws: WebSocket,
+    room_code: str,
+    role: str = "guest",
+    key: str = "",
+    name: str = "",
+):
+    await rooms.handle_ws(ws, room_code, role=role, secret_or_key=key, name=name)
 
 
 if __name__ == "__main__":

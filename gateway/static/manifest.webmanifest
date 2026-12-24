@@ -1,0 +1,18 @@
+{
+  "name": "YouTube AI 唱K",
+  "short_name": "AI 唱K",
+  "description": "YouTube AI 去人聲隨身唱 K 及客廳 Party Room 多人點歌遙控器",
+  "start_url": "/m",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

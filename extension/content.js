@@ -2,6 +2,7 @@
   "use strict";
 
   const API_BASE = "http://127.0.0.1:18765";
+  const WS_BASE = API_BASE.replace(/^http/, "ws");
   const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
   const AUDIO_VER_RE = /^[A-Za-z0-9_.-]{1,48}$/;
   const AUDIO_PATH_RE = /^\/api\/audio\/[A-Za-z0-9_-]{11}\/pure\/(instrumental|vocals)(?:\?v=[A-Za-z0-9_.-]{1,48})?$/;
@@ -45,6 +46,7 @@
     captions: () => svgIcon(["M3 5h18a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z", "M7 15h4", "M15 15h2", "M7 11h2", "M13 11h4"], 13),
     zap: (size = 13) => svgIcon(["M13 2L3 14h9l-1 8 10-12h-9l1-8z"], size),
     sparkles: (size = 13) => svgIcon(["M12 3l1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8L12 3z", "M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"], size),
+    party: (size = 14) => svgIcon(["M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7Z", "M8 21h8", "M12 17v4"], size),
   };
 
   // Helper to create DOM elements safely (100% Trusted Types compliant on YouTube)
@@ -882,6 +884,20 @@
     ui.toggleBtn.style.display = needInvite ? "none" : "inline-flex";
     ui.toggleBtn.disabled = state.busy || !state.backendOnline || gpuRestingForNewSong || needInvite;
     ui.toggleBtn.classList.toggle("active", state.active);
+    if (ui.roomBtn) {
+      ui.roomBtn.style.display = needInvite ? "none" : "inline-flex";
+      ui.roomBtn.disabled = !state.backendOnline || needInvite || partyHost.creating;
+      const hosting = partyHost.isHosting();
+      ui.roomBtn.classList.toggle("hosting", hosting);
+      if (partyHost.creating) {
+        ui.roomBtnLabel.textContent = "開啟 K 房中...";
+      } else if (hosting) {
+        const gc = partyHost.lastState ? Number(partyHost.lastState.guest_count || 0) : 0;
+        ui.roomBtnLabel.textContent = gc > 0 ? `K 房 ${partyHost.session.code} · ${gc}人` : `K 房 ${partyHost.session.code}`;
+      } else {
+        ui.roomBtnLabel.textContent = "開 K 房";
+      }
+    }
     const showBtnVisual = !state.busy && !state.active && !gpuRestingForNewSong && state.backendOnline && !needInvite;
     ui.toggleBtnZap.style.display = showBtnVisual && isCurrentModeCached ? "inline-flex" : "none";
     ui.toggleBtnSparkles.style.display = showBtnVisual && !isCurrentModeCached ? "inline-flex" : "none";
@@ -987,6 +1003,10 @@
     const onPlaying = () => syncAudioNow(true);
     const onRate = () => syncAudioNow(true);
     const onVolume = () => engine.setMasterVolume(video.volume);
+    const onEnded = () => {
+      engine.stopSources();
+      if (partyHost.isHosting()) partyHost.notifySongEnded();
+    };
 
     const pairs = [
       ["play", onPlay],
@@ -997,7 +1017,7 @@
       ["playing", onPlaying],
       ["ratechange", onRate],
       ["volumechange", onVolume],
-      ["ended", onPause],
+      ["ended", onEnded],
     ];
 
     for (const [ev, fn] of pairs) {
@@ -1913,6 +1933,12 @@
     setStatus("", false, null);
     updateUI();
     sendHeartbeat(false);
+    if (partyHost.isHosting()) {
+      partyHost.sendSync();
+      if (partyHost.consumeAutoLyrics(videoId) && !state.lyricsEnabled) {
+        requestLyrics(false);
+      }
+    }
   }
 
   function stopPolling() {
@@ -2096,6 +2122,7 @@
     updateUI();
     sendHeartbeat(false);
     refreshCatalogAndThumbnails(false);
+    partyHost.onStatusRefreshed();
   }
 
   function handleModeSelect(newMode) {
@@ -2296,6 +2323,25 @@
       ]),
     ]);
 
+    const roomBtnLabel = el("span", { textContent: "開 K 房" });
+    const roomBtn = el(
+      "button",
+      {
+        className: "ktv-room-btn",
+        type: "button",
+        title: "開啟客廳 Party Room，朋友手機掃 QR Code 即時點歌切歌",
+        onClick: () => {
+          if (partyHost.isHosting()) {
+            partyHost.toggleMinimized(false);
+            partyHost.ensureOverlay();
+          } else {
+            partyHost.createRoom();
+          }
+        },
+      },
+      [el("span", { className: "ktv-room-live-dot" }), ICONS.party(14), roomBtnLabel]
+    );
+
     const topRow = el("div", { className: "ktv-row" }, [
       el("div", { className: "ktv-brand" }, [
         dot,
@@ -2304,7 +2350,7 @@
         dbVisual,
         deviceBadge,
       ]),
-      el("div", { className: "ktv-controls-group" }, [toggleBtn]),
+      el("div", { className: "ktv-controls-group" }, [roomBtn, toggleBtn]),
     ]);
 
     // Friends-only invite code activation row (auto-hidden once activated or on localhost)
@@ -2364,6 +2410,8 @@
       toggleBtnZap,
       toggleBtnSparkles,
       toggleBtnLabel,
+      roomBtn,
+      roomBtnLabel,
       authRow,
       authInput,
       authMsg,
@@ -2532,6 +2580,650 @@
     updateUI();
   }
 
+  // ==================== Party Room Host Mode (Living Room TV Host) ====================
+  const PARTY_SESSION_KEY = "ktv_party_host_v1";
+  const PARTY_AUTOSTART_KEY = "ktv_party_autostart_v1";
+
+  function readYouTubeMeta() {
+    const titleEl =
+      document.querySelector("h1.ytd-watch-metadata yt-formatted-string") ||
+      document.querySelector("h1.ytd-video-primary-info-renderer") ||
+      document.querySelector("h1.title");
+    const rawTitle = (titleEl && titleEl.textContent ? titleEl.textContent.trim() : "") ||
+      String(document.title || "").replace(/\s*-\s*YouTube\s*$/, "").trim();
+    const chanEl =
+      document.querySelector("ytd-watch-metadata ytd-channel-name a") ||
+      document.querySelector("#owner #channel-name a");
+    const artist = chanEl && chanEl.textContent ? chanEl.textContent.trim() : "";
+    const video = getVideoElement();
+    const duration = video && Number.isFinite(video.duration) ? video.duration : 0;
+    return { title: rawTitle || state.videoId || "", artist, duration };
+  }
+
+  const partyHost = {
+    session: null, // { code, hostSecret, guestKey, roomUrl, minimized }
+    ws: null,
+    creating: false,
+    lastState: null,
+    reconnectTimer: null,
+    syncTimer: null,
+    pingTimer: null,
+    toastTimer: null,
+    endedNotifiedVid: "",
+    autoLyricsVid: "",
+    overlay: null,
+    danmakuLayer: null,
+    toastEl: null,
+    danmakuLane: 0,
+    endedVideoEl: null,
+    endedVideoHandler: null,
+
+    isHosting() {
+      return !!(this.session && this.session.code && this.session.hostSecret);
+    },
+
+    loadSession() {
+      try {
+        if (typeof sessionStorage === "undefined") return null;
+        const raw = sessionStorage.getItem(PARTY_SESSION_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.code && parsed.hostSecret && parsed.roomUrl) {
+          return parsed;
+        }
+      } catch (_e) {}
+      return null;
+    },
+
+    saveSession() {
+      try {
+        if (typeof sessionStorage === "undefined") return;
+        if (this.session) {
+          sessionStorage.setItem(PARTY_SESSION_KEY, JSON.stringify(this.session));
+        } else {
+          sessionStorage.removeItem(PARTY_SESSION_KEY);
+        }
+      } catch (_e) {}
+    },
+
+    setAutoStartVideo(vid) {
+      try {
+        if (typeof sessionStorage === "undefined") return;
+        if (vid) sessionStorage.setItem(PARTY_AUTOSTART_KEY, vid);
+        else sessionStorage.removeItem(PARTY_AUTOSTART_KEY);
+      } catch (_e) {}
+    },
+
+    getAutoStartVideo() {
+      try {
+        if (typeof sessionStorage === "undefined") return "";
+        return sessionStorage.getItem(PARTY_AUTOSTART_KEY) || "";
+      } catch (_e) {
+        return "";
+      }
+    },
+
+    consumeAutoLyrics(vid) {
+      if (this.autoLyricsVid && this.autoLyricsVid === vid) {
+        this.autoLyricsVid = "";
+        return true;
+      }
+      return false;
+    },
+
+    async createRoom() {
+      if (this.creating || this.isHosting()) return;
+      this.creating = true;
+      updateUI();
+      try {
+        const meta = readYouTubeMeta();
+        const res = await apiRequest("/api/rooms", "POST", {
+          video_id: state.videoId || "",
+          title: meta.title,
+          artist: meta.artist,
+          duration: meta.duration || 0,
+        });
+        if (!res.ok || !res.data || !res.data.code) {
+          setStatus((res.data && res.data.detail) || res.error || "無法開啟 K 房", true, null);
+          return;
+        }
+        this.session = {
+          code: String(res.data.code),
+          hostSecret: String(res.data.host_secret || ""),
+          guestKey: String(res.data.guest_key || ""),
+          roomUrl: String(res.data.room_url || `${API_BASE}/r/${res.data.code}?k=${res.data.guest_key || ""}`),
+          minimized: false,
+        };
+        this.lastState = res.data.state || null;
+        this.saveSession();
+        this.ensureOverlay();
+        this.renderOverlay();
+        this.connectWs();
+        this.bindFallbackEndedListener();
+        this.showToast(`🎉 已開啟 K 房 ${this.session.code}，請朋友掃 QR Code 點歌`);
+      } finally {
+        this.creating = false;
+        updateUI();
+      }
+    },
+
+    async closeRoom(sendServerClose = true) {
+      const prev = this.session;
+      this.session = null;
+      this.lastState = null;
+      this.endedNotifiedVid = "";
+      this.autoLyricsVid = "";
+      this.setAutoStartVideo("");
+      this.saveSession();
+      this.unbindFallbackEndedListener();
+
+      if (sendServerClose && prev) {
+        try {
+          if (this.ws && this.ws.readyState === 1) {
+            this.ws.send(JSON.stringify({ type: "close_room" }));
+          }
+        } catch (_e) {}
+        apiRequest(`/api/rooms/${prev.code}/close`, "POST", { host_secret: prev.hostSecret });
+      }
+      this.disconnectWs();
+      this.removeOverlay();
+      updateUI();
+    },
+
+    toggleMinimized(forceVal) {
+      if (!this.session) return;
+      this.session.minimized = typeof forceVal === "boolean" ? forceVal : !this.session.minimized;
+      this.saveSession();
+      if (this.overlay && this.overlay.root) {
+        this.overlay.root.classList.toggle("minimized", !!this.session.minimized);
+        this.overlay.minBtn.textContent = this.session.minimized ? "展開 QR" : "收起";
+      }
+    },
+
+    disconnectWs() {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      if (this.syncTimer) {
+        clearInterval(this.syncTimer);
+        this.syncTimer = null;
+      }
+      if (this.pingTimer) {
+        clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
+      if (this.ws) {
+        try {
+          this.ws.onclose = null;
+          this.ws.onmessage = null;
+          this.ws.close();
+        } catch (_e) {}
+        this.ws = null;
+      }
+    },
+
+    connectWs() {
+      if (!this.isHosting() || typeof WebSocket !== "function") return;
+      this.disconnectWs();
+      const { code, hostSecret } = this.session;
+      const url = `${WS_BASE}/ws/room/${encodeURIComponent(code)}?role=host&key=${encodeURIComponent(hostSecret)}&name=${encodeURIComponent("電視主機")}`;
+      let ws;
+      try {
+        ws = new WebSocket(url);
+      } catch (_e) {
+        return;
+      }
+      this.ws = ws;
+
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this.sendSync();
+        this.pingTimer = setInterval(() => {
+          if (this.ws === ws && ws.readyState === 1) {
+            try { ws.send('{"type":"ping"}'); } catch (_e) {}
+          }
+        }, 25000);
+        this.syncTimer = setInterval(() => {
+          if (this.ws === ws && ws.readyState === 1) this.sendSync();
+        }, 2500);
+      };
+
+      ws.onmessage = (ev) => {
+        if (this.ws !== ws) return;
+        let msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch (_e) {
+          return;
+        }
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "state" && msg.state) {
+          this.lastState = msg.state;
+          this.renderOverlay();
+          updateUI();
+          if (msg.toast) this.showToast(msg.toast);
+        } else if (msg.type === "cmd") {
+          this.handleCmd(msg);
+        } else if (msg.type === "danmaku") {
+          this.spawnDanmaku(msg.text, msg.by, msg.color);
+        } else if (msg.type === "room_closed") {
+          this.closeRoom(false);
+        }
+      };
+
+      ws.onclose = (ev) => {
+        if (this.ws !== ws) return;
+        this.ws = null;
+        if (this.syncTimer) { clearInterval(this.syncTimer); this.syncTimer = null; }
+        if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+        if (ev && (ev.code === 4404 || ev.code === 4403)) {
+          this.closeRoom(false);
+          return;
+        }
+        if (this.isHosting()) {
+          this.reconnectTimer = setTimeout(() => {
+            if (this.isHosting()) this.connectWs();
+          }, 2500);
+        }
+      };
+    },
+
+    sendWs(payload) {
+      if (!this.ws || this.ws.readyState !== 1) return;
+      try {
+        this.ws.send(JSON.stringify(payload));
+      } catch (_e) {}
+    },
+
+    sendSync() {
+      if (!this.isHosting()) return;
+      const meta = readYouTubeMeta();
+      const video = getVideoElement();
+      const curTime = state.active && engine.isPlaying
+        ? engine.getCurrentPosition()
+        : (video ? Number(video.currentTime || 0) : 0);
+      this.sendWs({
+        type: "host_sync",
+        video_id: state.videoId || "",
+        title: meta.title,
+        artist: meta.artist,
+        current_time: Math.max(0, curTime),
+        duration: meta.duration || 0,
+        paused: video ? !!video.paused : true,
+        vocal_volume: Math.round(engine.vocalVolume * 100),
+        semitones: engine.semitones,
+        lyrics_enabled: !!state.lyricsEnabled,
+        lyrics_offset: Number(state.lyricsOffsetSec || 0),
+      });
+    },
+
+    notifySongEnded() {
+      if (!this.isHosting() || !state.videoId) return;
+      if (this.endedNotifiedVid === state.videoId) return;
+      this.endedNotifiedVid = state.videoId;
+      this.sendWs({ type: "host_song_ended", video_id: state.videoId });
+    },
+
+    bindFallbackEndedListener() {
+      this.unbindFallbackEndedListener();
+      const video = getVideoElement();
+      if (!video) return;
+      const fn = () => {
+        if (this.isHosting() && !state.active) this.notifySongEnded();
+      };
+      video.addEventListener("ended", fn);
+      this.endedVideoEl = video;
+      this.endedVideoHandler = fn;
+    },
+
+    unbindFallbackEndedListener() {
+      if (this.endedVideoEl && this.endedVideoHandler) {
+        this.endedVideoEl.removeEventListener("ended", this.endedVideoHandler);
+      }
+      this.endedVideoEl = null;
+      this.endedVideoHandler = null;
+    },
+
+    navigateToVideo(videoId) {
+      if (!videoId || !VIDEO_ID_RE.test(videoId)) return;
+      this.endedNotifiedVid = "";
+      this.setAutoStartVideo(videoId);
+      this.autoLyricsVid = videoId;
+
+      if (state.videoId === videoId) {
+        const video = getVideoElement();
+        if (video) {
+          video.currentTime = 0;
+          video.play().catch(() => {});
+        }
+        if (!state.active && !state.busy) {
+          startKaraokeFlow();
+        }
+        return;
+      }
+
+      // Primary path: YouTube native SPA navigation (preserves unlocked AudioContext & live WebSocket!)
+      const watchUrl = `/watch?v=${videoId}`;
+      try {
+        const app = document.querySelector("ytd-app");
+        if (app && typeof CustomEvent === "function") {
+          app.dispatchEvent(
+            new CustomEvent("yt-navigate", {
+              bubbles: true,
+              composed: true,
+              detail: {
+                endpoint: {
+                  commandMetadata: {
+                    webCommandMetadata: {
+                      url: watchUrl,
+                      webPageType: "WEB_PAGE_TYPE_WATCH",
+                      rootVe: 3832,
+                    },
+                  },
+                  watchEndpoint: { videoId },
+                },
+              },
+            })
+          );
+        }
+      } catch (_e) {}
+
+      // Deterministic fallback if YouTube SPA router didn't pick up the event within 1200ms
+      setTimeout(() => {
+        if (getYouTubeVideoId() !== videoId) {
+          window.location.assign(`https://www.youtube.com/watch?v=${videoId}`);
+        }
+      }, 1200);
+    },
+
+    handleCmd(msg) {
+      const action = String(msg.action || "");
+      const video = getVideoElement();
+      if (action === "set_vocal_volume") {
+        const val = Math.max(0, Math.min(100, Number(msg.value) || 0));
+        engine.setVocalVolume(val / 100);
+        updateUI();
+        this.sendSync();
+      } else if (action === "set_semitones") {
+        const val = Math.max(-6, Math.min(6, Math.round(Number(msg.value) || 0)));
+        engine.setSemitones(val);
+        updateUI();
+        this.sendSync();
+      } else if (action === "set_paused") {
+        if (video) {
+          if (msg.paused) video.pause();
+          else video.play().catch(() => {});
+        }
+        setTimeout(() => this.sendSync(), 120);
+      } else if (action === "replay") {
+        if (video) {
+          video.currentTime = 0;
+          video.play().catch(() => {});
+        }
+        setTimeout(() => this.sendSync(), 120);
+      } else if (action === "set_lyrics_enabled") {
+        const want = !!msg.enabled;
+        if (want && !state.lyricsEnabled) {
+          if (state.lyricsLines && state.lyricsLines.length > 0) {
+            state.lyricsEnabled = true;
+            state.lastLyricLineIdx = -999;
+            startLyricsRenderLoop();
+            updateUI();
+          } else {
+            requestLyrics(false);
+          }
+        } else if (!want && state.lyricsEnabled) {
+          disableLyricsOverlay();
+          updateUI();
+        }
+        this.sendSync();
+      } else if (action === "set_lyrics_offset") {
+        state.lyricsOffsetSec = Math.max(-5, Math.min(5, Math.round((Number(msg.value) || 0) * 10) / 10));
+        renderLyricsFrame();
+        updateUI();
+        this.sendSync();
+      } else if (action === "play_video" && msg.video_id) {
+        this.navigateToVideo(String(msg.video_id));
+      }
+    },
+
+    ensureOverlay() {
+      if (!this.isHosting()) return null;
+      const player = document.querySelector("#movie_player");
+      if (!player) return null;
+
+      if (!this.danmakuLayer || !this.danmakuLayer.isConnected) {
+        const old = document.getElementById("yt-ai-ktv-danmaku-layer");
+        if (old) old.remove();
+        this.danmakuLayer = el("div", { id: "yt-ai-ktv-danmaku-layer" });
+        player.appendChild(this.danmakuLayer);
+      }
+
+      if (!this.toastEl || !this.toastEl.isConnected) {
+        const old = document.getElementById("yt-ai-ktv-room-toast");
+        if (old) old.remove();
+        this.toastEl = el("div", { id: "yt-ai-ktv-room-toast" });
+        player.appendChild(this.toastEl);
+      }
+
+      if (this.overlay && this.overlay.root && this.overlay.root.isConnected) {
+        return this.overlay;
+      }
+
+      const oldCard = document.getElementById("yt-ai-ktv-room-overlay");
+      if (oldCard) oldCard.remove();
+
+      const codeBadge = el("span", { className: "ktv-room-code-badge", textContent: `K房 ${this.session.code}` });
+      const peersBadge = el("span", { className: "ktv-room-peers", textContent: "0 人點歌中" });
+      const minBtn = el("button", {
+        className: "ktv-room-icon-btn",
+        type: "button",
+        textContent: this.session.minimized ? "展開 QR" : "收起",
+        onClick: (e) => {
+          e.stopPropagation();
+          this.toggleMinimized();
+        },
+      });
+      const closeBtn = el("button", {
+        className: "ktv-room-icon-btn danger",
+        type: "button",
+        title: "關閉客廳 K 房",
+        textContent: "✕",
+        onClick: (e) => {
+          e.stopPropagation();
+          this.closeRoom(true);
+        },
+      });
+
+      const qrBox = el("div", { className: "ktv-room-qr-box" });
+      const qrFn = typeof globalThis !== "undefined" ? globalThis.__ktvRenderQrSvg : window.__ktvRenderQrSvg;
+      if (typeof qrFn === "function") {
+        try {
+          qrBox.appendChild(qrFn(this.session.roomUrl, 128));
+        } catch (_e) {
+          qrBox.appendChild(el("span", { textContent: this.session.code }));
+        }
+      }
+
+      const copyBtn = el("button", {
+        className: "ktv-room-copy-btn",
+        type: "button",
+        title: "點擊複製點歌連結",
+        textContent: "📋 複製手機點歌連結",
+        onClick: (e) => {
+          e.stopPropagation();
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(this.session.roomUrl).then(() => {
+              copyBtn.textContent = "✅ 已複製連結";
+              setTimeout(() => { copyBtn.textContent = "📋 複製手機點歌連結"; }, 1800);
+            }).catch(() => {});
+          }
+        },
+      });
+
+      const nextTitle = el("div", { className: "ktv-room-next-title", textContent: "待點歌..." });
+      const nextStatus = el("span", { className: "ktv-room-next-status", textContent: "" });
+      const skipBtn = el("button", {
+        className: "ktv-room-icon-btn",
+        type: "button",
+        textContent: "切下一首",
+        onClick: (e) => {
+          e.stopPropagation();
+          this.sendWs({ type: "skip_next" });
+        },
+      });
+      const nextBox = el("div", { className: "ktv-room-next-box" }, [
+        el("div", { className: "ktv-room-next-label" }, [
+          el("span", { textContent: "下一首" }),
+          nextStatus,
+        ]),
+        nextTitle,
+        el("div", { style: "display:flex;justify-content:flex-end;margin-top:2px;" }, [skipBtn]),
+      ]);
+
+      const head = el("div", { className: "ktv-room-head" }, [
+        el("div", { className: "ktv-room-title-wrap" }, [codeBadge, peersBadge]),
+        el("div", { className: "ktv-room-head-actions" }, [minBtn, closeBtn]),
+      ]);
+
+      const body = el("div", { className: "ktv-room-body" }, [
+        qrBox,
+        el("div", { className: "ktv-room-hint", textContent: "手機相機掃碼即點歌 · 免裝 App" }),
+        copyBtn,
+        nextBox,
+      ]);
+
+      const root = el(
+        "div",
+        {
+          id: "yt-ai-ktv-room-overlay",
+          className: this.session.minimized ? "minimized" : "",
+          onClick: (e) => e.stopPropagation(),
+        },
+        [head, body]
+      );
+      player.appendChild(root);
+
+      this.overlay = { root, codeBadge, peersBadge, minBtn, nextTitle, nextStatus, skipBtn };
+      return this.overlay;
+    },
+
+    renderOverlay() {
+      if (!this.isHosting()) return;
+      const ov = this.ensureOverlay();
+      if (!ov) return;
+      const st = this.lastState;
+      const gc = st ? Number(st.guest_count || 0) : 0;
+      const q = st && Array.isArray(st.queue) ? st.queue : [];
+      ov.peersBadge.textContent = gc > 0 ? `${gc} 人已連線` : "等朋友掃碼";
+      if (q.length > 0) {
+        const nxt = q[0];
+        ov.nextTitle.textContent = `${nxt.title || nxt.video_id} (${q.length}首)`;
+        if (nxt.cached || nxt.sep_status === "ready") {
+          ov.nextStatus.textContent = "⚡ 已就緒";
+          ov.nextStatus.classList.remove("processing");
+        } else if (nxt.sep_status === "running" || nxt.sep_status === "queued") {
+          ov.nextStatus.textContent = `🔄 背景拆軌 ${nxt.sep_progress || 5}%`;
+          ov.nextStatus.classList.add("processing");
+        } else {
+          ov.nextStatus.textContent = "排隊中";
+          ov.nextStatus.classList.add("processing");
+        }
+        ov.skipBtn.style.display = "inline-block";
+      } else {
+        ov.nextTitle.textContent = "掃碼點歌，背景自動預先去人聲";
+        ov.nextStatus.textContent = "";
+        ov.skipBtn.style.display = "none";
+      }
+    },
+
+    removeOverlay() {
+      if (this.overlay && this.overlay.root) this.overlay.root.remove();
+      if (this.danmakuLayer) this.danmakuLayer.remove();
+      if (this.toastEl) this.toastEl.remove();
+      this.overlay = null;
+      this.danmakuLayer = null;
+      this.toastEl = null;
+    },
+
+    showToast(text) {
+      if (!text || !this.isHosting()) return;
+      this.ensureOverlay();
+      if (!this.toastEl) return;
+      this.toastEl.textContent = String(text);
+      this.toastEl.classList.add("visible");
+      if (this.toastTimer) clearTimeout(this.toastTimer);
+      this.toastTimer = setTimeout(() => {
+        if (this.toastEl) this.toastEl.classList.remove("visible");
+      }, 2800);
+    },
+
+    spawnDanmaku(text, by = "", color = "#ffffff") {
+      if (!text || !this.isHosting()) return;
+      this.ensureOverlay();
+      if (!this.danmakuLayer) return;
+      // Cap concurrent DOM nodes to 18 for 60fps safety
+      while (this.danmakuLayer.childElementCount >= 18) {
+        this.danmakuLayer.firstElementChild.remove();
+      }
+      const lane = this.danmakuLane % 4;
+      this.danmakuLane++;
+      const label = by ? `${by}：${text}` : String(text);
+      const item = el("div", { className: "ktv-danmaku-item", textContent: label });
+      item.style.top = `${8 + lane * 23}%`;
+      if (typeof color === "string" && /^#[0-9a-fA-F]{3,6}$/.test(color)) {
+        item.style.color = color;
+      }
+      this.danmakuLayer.appendChild(item);
+      setTimeout(() => {
+        if (item.isConnected) item.remove();
+      }, 7600);
+    },
+
+    resumeIfSaved() {
+      if (this.isHosting()) return;
+      const saved = this.loadSession();
+      if (!saved) return;
+      this.session = saved;
+      this.ensureOverlay();
+      this.renderOverlay();
+      this.connectWs();
+      this.bindFallbackEndedListener();
+      updateUI();
+    },
+
+    onNavigate(newVideoId) {
+      this.endedNotifiedVid = "";
+      if (!this.isHosting()) {
+        this.resumeIfSaved();
+      }
+      if (this.isHosting()) {
+        this.ensureOverlay();
+        this.renderOverlay();
+        this.bindFallbackEndedListener();
+        if (newVideoId) {
+          setTimeout(() => this.sendSync(), 500);
+        }
+      }
+    },
+
+    onStatusRefreshed() {
+      if (!this.isHosting()) {
+        this.resumeIfSaved();
+      }
+      if (!this.isHosting() || !state.videoId || !state.backendOnline) return;
+      const target = this.getAutoStartVideo();
+      if (target && target === state.videoId) {
+        this.setAutoStartVideo("");
+        this.autoLyricsVid = target;
+        if (!state.active && !state.busy) {
+          startKaraokeFlow();
+        }
+      }
+    },
+  };
+
   function onNavigate() {
     const newVideoId = getYouTubeVideoId();
     if (newVideoId !== state.videoId) {
@@ -2555,9 +3247,11 @@
       }
       mountPanel();
       refreshBackendAndVideoStatus();
+      partyHost.onNavigate(newVideoId);
     } else if (newVideoId) {
       mountPanel();
       scheduleThumbnailScan();
+      partyHost.onNavigate(newVideoId);
     } else {
       refreshCatalogAndThumbnails(false);
     }
@@ -2599,6 +3293,7 @@
 
   window.addEventListener("beforeunload", () => {
     deactivateKaraoke(true);
+    partyHost.disconnectWs();
     sendHeartbeat(true);
   });
 
@@ -2614,6 +3309,9 @@
       onNavigate();
     } else if (vid && !document.getElementById("yt-ai-ktv-panel")) {
       mountPanel();
+    }
+    if (partyHost.isHosting() && vid) {
+      partyHost.ensureOverlay();
     }
   }, 1500);
 

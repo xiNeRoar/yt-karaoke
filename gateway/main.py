@@ -20,11 +20,19 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Iterator, Literal, Optional
+from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+
+from ktv_rooms import (
+    PartyRoomManager,
+    ROOM_CODE_RE,
+    search_songs_unified,
+)
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -43,6 +51,9 @@ ALLOWED_EXT_IDS = {
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
 INDEX_FILE = DATA_DIR / "gdrive_index.json"
 ACCESS_KEYS_FILE = DATA_DIR / "access_keys.json"
 DEVICE_BINDINGS_FILE = DATA_DIR / "device_bindings.json"
@@ -64,7 +75,7 @@ if _rclone_b64:
 OFFLINE_MSG = "AI 伺服器休息中，現有歌庫仍可免費唱"
 
 
-def _is_allowed_origin(origin: Optional[str]) -> bool:
+def _is_allowed_origin(origin: Optional[str], request_host: str = "") -> bool:
     if not origin:
         return True
     if origin == "https://www.youtube.com":
@@ -74,6 +85,14 @@ def _is_allowed_origin(origin: Optional[str]) -> bool:
             return True
         ext_id = origin.replace("chrome-extension://", "").split("/")[0]
         return ext_id in ALLOWED_EXT_IDS
+    try:
+        netloc = (urlparse(origin).netloc or "").lower()
+        if request_host and netloc == request_host.lower():
+            return True
+        if PUBLIC_BASE_URL and netloc == (urlparse(PUBLIC_BASE_URL).netloc or "").lower():
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -809,21 +828,86 @@ class GatewayState:
 
 
 gw = GatewayState()
-app = FastAPI(title="YouTube AI Karaoke 24/7 Gateway", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def _gw_room_get_status(vid: str) -> dict:
+    if gw.has_song(vid, "pure"):
+        return {"video_id": vid, "status": "ready", "progress": 100}
+    if gw.gpu_online and GPU_NODE_URL:
+        try:
+            r = gw._http.get(
+                f"{GPU_NODE_URL}/api/status/{vid}",
+                params={"mode": "pure"},
+                headers=gw._worker_headers(),
+                timeout=5.0,
+            )
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+    return {"video_id": vid, "status": "idle", "progress": 0}
+
+
+def _gw_room_trigger_separate(vid: str) -> dict:
+    if gw.has_song(vid, "pure"):
+        return {"video_id": vid, "status": "ready", "progress": 100}
+    if gw.gpu_online and not gw.gpu_pause_new and GPU_NODE_URL:
+        try:
+            r = gw._http.post(
+                f"{GPU_NODE_URL}/api/separate",
+                json={"video_id": vid, "mode": "pure"},
+                headers=gw._worker_headers(),
+                timeout=8.0,
+            )
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+    return {"video_id": vid, "status": "idle", "progress": 0}
+
+
+def _gw_room_trigger_lyrics(vid: str) -> dict:
+    if gw.gpu_online and not gw.gpu_pause_new and GPU_NODE_URL:
+        try:
+            r = gw._http.post(
+                f"{GPU_NODE_URL}/api/lyrics",
+                json={"video_id": vid, "mode": "pure", "force_ai": False},
+                headers=gw._worker_headers(),
+                timeout=8.0,
+            )
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+    return {"video_id": vid, "status": "idle", "progress": 0}
+
+
+rooms = PartyRoomManager(
+    get_status_fn=_gw_room_get_status,
+    trigger_separate_fn=_gw_room_trigger_separate,
+    trigger_lyrics_fn=_gw_room_trigger_lyrics,
+    is_cached_fn=lambda vid: gw.has_song(vid, "pure"),
+    get_song_meta_fn=lambda vid: gw.get_song_meta(vid, "pure"),
+    is_gpu_available_fn=lambda: bool(gw.gpu_online and not gw.gpu_pause_new and GPU_NODE_URL),
+)
+
+app = FastAPI(title="YouTube AI Karaoke 24/7 Gateway", version="1.2.0", docs_url=None, redoc_url=None, openapi_url=None)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 @app.middleware("http")
 async def cors_and_security(request: Request, call_next):
     origin = request.headers.get("origin")
-    if origin and not _is_allowed_origin(origin):
+    req_host = (request.headers.get("host") or "").strip()
+    if origin and not _is_allowed_origin(origin, req_host):
         return Response(content='{"detail":"Origin not allowed"}', status_code=403, media_type="application/json")
 
     def _apply_headers(resp: Response) -> Response:
-        if origin and _is_allowed_origin(origin):
+        if origin and _is_allowed_origin(origin, req_host):
             resp.headers["Access-Control-Allow-Origin"] = origin
             resp.headers["Vary"] = "Origin"
             resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-            resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Karaoke-Client, X-Karaoke-Token"
+            resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Karaoke-Client, X-Karaoke-Token, X-Room-Code, X-Room-Key"
             resp.headers["Access-Control-Allow-Private-Network"] = "true"
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["X-Frame-Options"] = "DENY"
@@ -832,7 +916,9 @@ async def cors_and_security(request: Request, call_next):
     if request.method == "OPTIONS":
         return _apply_headers(Response(status_code=204))
 
-    # Enforce invite code + device-binding auth on all protected API paths
+    # Enforce invite code + device-binding auth on protected API paths.
+    # Sofa guests holding a valid ephemeral TV QR room key (X-Room-Code + X-Room-Key) are scoped strictly
+    # to song search & their own room state (zero audio download bypass, zero cross-room access).
     path = request.url.path
     request.state.auth_info = None
     if gw.is_auth_required() and path.startswith("/api/"):
@@ -841,8 +927,15 @@ async def cors_and_security(request: Request, call_next):
         if ok:
             request.state.auth_info = auth_info
         elif path not in ("/api/health", "/api/auth/activate", "/api/auth/verify", "/api/internal/sync-auth"):
-            payload = json.dumps({"detail": err_msg, "auth_required": True}, ensure_ascii=False)
-            return _apply_headers(Response(content=payload, status_code=401, media_type="application/json"))
+            rc = (request.headers.get("x-room-code") or "").strip()
+            rk = (request.headers.get("x-room-key") or "").strip()
+            guest_allowed = (
+                (path == "/api/search" or path.startswith(f"/api/rooms/{rc}"))
+                and bool(rc and rk and rooms.verify_guest_key(rc, rk))
+            )
+            if not guest_allowed:
+                payload = json.dumps({"detail": err_msg, "auth_required": True}, ensure_ascii=False)
+                return _apply_headers(Response(content=payload, status_code=401, media_type="application/json"))
 
     resp = await call_next(request)
     return _apply_headers(resp)
@@ -1250,3 +1343,106 @@ def generate_lyrics(req: LyricsRequest, request: Request):
             with gw._lock:
                 gw._lyrics_refreshing.pop(req.video_id, None)
         raise HTTPException(status_code=503, detail=OFFLINE_MSG)
+
+
+# -------------------- Mobile PWA & Party Room (Living Room KTV) Endpoints --------------------
+class CreateRoomRequest(BaseModel):
+    video_id: str = ""
+    title: str = ""
+    artist: str = ""
+    duration: float = 0.0
+
+
+class CloseRoomRequest(BaseModel):
+    host_secret: str
+
+
+@app.get("/")
+@app.get("/m")
+def serve_mobile_pwa():
+    idx = STATIC_DIR / "index.html"
+    if not idx.exists():
+        raise HTTPException(status_code=404, detail="Web app not installed")
+    return FileResponse(str(idx), media_type="text/html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/r/{room_code}")
+def serve_room_remote(room_code: str):
+    if not ROOM_CODE_RE.match(room_code):
+        raise HTTPException(status_code=400, detail="Invalid room code")
+    idx = STATIC_DIR / "index.html"
+    if not idx.exists():
+        raise HTTPException(status_code=404, detail="Web app not installed")
+    return FileResponse(str(idx), media_type="text/html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/manifest.webmanifest")
+def serve_pwa_manifest():
+    mf = STATIC_DIR / "manifest.webmanifest"
+    if not mf.exists():
+        raise HTTPException(status_code=404, detail="Manifest not found")
+    return FileResponse(str(mf), media_type="application/manifest+json", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/api/search")
+def search_songs(q: str = "", youtube: int = 1, limit: int = 16):
+    safe_limit = max(1, min(30, int(limit or 16)))
+    items = search_songs_unified(
+        q,
+        gw.list_songs(),
+        include_youtube=bool(youtube),
+        limit=safe_limit,
+        max_duration_min=20,
+    )
+    return {"query": q, "count": len(items), "items": items}
+
+
+@app.post("/api/rooms")
+def create_party_room(req: CreateRoomRequest, request: Request):
+    try:
+        created = rooms.create_room(
+            initial_video_id=req.video_id,
+            initial_title=req.title,
+            initial_artist=req.artist,
+            initial_duration=req.duration,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    pub_base = PUBLIC_BASE_URL
+    if not pub_base:
+        proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+        host = (request.headers.get("host") or "").strip()
+        pub_base = f"{proto}://{host}" if host else ""
+    created["room_url"] = f"{pub_base}/r/{created['code']}?k={created['guest_key']}"
+    return {"status": "ok", **created}
+
+
+@app.get("/api/rooms/{room_code}")
+def get_party_room(room_code: str, k: str = ""):
+    if not ROOM_CODE_RE.match(room_code):
+        raise HTTPException(status_code=400, detail="Invalid room code")
+    if not rooms.get_room(room_code):
+        raise HTTPException(status_code=404, detail="K 房不存在或已關閉")
+    if k and not rooms.verify_guest_key(room_code, k):
+        raise HTTPException(status_code=403, detail="K 房金鑰無效")
+    return {"status": "ok", "state": rooms.get_room_public_state(room_code)}
+
+
+@app.post("/api/rooms/{room_code}/close")
+def close_party_room(room_code: str, req: CloseRoomRequest):
+    if not ROOM_CODE_RE.match(room_code):
+        raise HTTPException(status_code=400, detail="Invalid room code")
+    if not rooms.close_room(room_code, req.host_secret):
+        raise HTTPException(status_code=403, detail="無法關閉 K 房")
+    return {"status": "ok"}
+
+
+@app.websocket("/ws/room/{room_code}")
+async def party_room_ws(
+    ws: WebSocket,
+    room_code: str,
+    role: str = "guest",
+    key: str = "",
+    name: str = "",
+):
+    await rooms.handle_ws(ws, room_code, role=role, secret_or_key=key, name=name)

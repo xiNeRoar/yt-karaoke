@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "AI 唱K 去人聲 for YouTube",
-  "version": "1.3.3",
-  "description": "一鍵去除 YouTube 歌曲人聲，支援導唱音量滑桿、即時升降 Key 及 KTV 同步歌詞。",
+  "version": "1.4.0",
+  "description": "一鍵去除 YouTube 歌曲人聲，支援導唱音量、即時升降 Key、KTV 同步歌詞及客廳 Party Room 手機掃碼點歌。",
   "permissions": [
     "storage"
   ],
@@ -20,6 +20,7 @@
         "https://www.youtube.com/*"
       ],
       "js": [
+        "qr.js",
         "content.js"
       ],
       "css": [

@@ -652,3 +652,291 @@ html:not([dark]) #yt-ai-ktv-panel .ktv-seg {
 .ktv-lyric-status:empty {
   display: none;
 }
+
+/* ==================== Party Room (Living Room KTV Host Mode) ==================== */
+.ktv-room-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--ktv-border-active);
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  color: var(--ktv-text);
+  background: var(--ktv-card-bg);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.ktv-room-btn:hover:not(:disabled) {
+  background: var(--ktv-bg-hover);
+}
+
+.ktv-room-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ktv-room-btn.hosting {
+  border-color: rgba(43, 166, 64, 0.72);
+  background: rgba(43, 166, 64, 0.16);
+  color: var(--ktv-text);
+}
+
+.ktv-room-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.25);
+  display: none;
+}
+
+.ktv-room-btn.hosting .ktv-room-live-dot {
+  display: inline-block;
+}
+
+/* Fullscreen-safe TV Overlay inside #movie_player */
+#yt-ai-ktv-room-overlay {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 62;
+  width: 224px;
+  border-radius: 14px;
+  background: rgba(12, 14, 22, 0.84);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
+  color: #f4f6fb;
+  font-family: "Noto Sans TC", "PingFang HK", "Roboto", Arial, sans-serif;
+  padding: 12px;
+  box-sizing: border-box;
+  pointer-events: auto;
+  user-select: none;
+  transition: width 0.18s ease, padding 0.18s ease;
+}
+
+.ytp-fullscreen #yt-ai-ktv-room-overlay {
+  top: 24px;
+  right: 24px;
+}
+
+#yt-ai-ktv-room-overlay.minimized {
+  width: auto;
+  padding: 7px 12px;
+  border-radius: 999px;
+}
+
+.ktv-room-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ktv-room-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ktv-room-code-badge {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
+}
+
+.ktv-room-peers {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(77, 163, 255, 0.2);
+  color: #8cc4ff;
+  white-space: nowrap;
+}
+
+.ktv-room-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ktv-room-icon-btn {
+  border: none;
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  border-radius: 7px;
+  padding: 3px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1.2;
+}
+
+.ktv-room-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.ktv-room-icon-btn.danger:hover {
+  background: rgba(239, 68, 68, 0.45);
+  color: #ffffff;
+}
+
+.ktv-room-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+#yt-ai-ktv-room-overlay.minimized .ktv-room-body {
+  display: none;
+}
+
+.ktv-room-qr-box {
+  background: #ffffff;
+  padding: 6px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+
+.ktv-room-qr-box svg {
+  display: block;
+}
+
+.ktv-room-hint {
+  font-size: 11.5px;
+  color: #cbd5e1;
+  text-align: center;
+  line-height: 1.35;
+}
+
+.ktv-room-copy-btn {
+  width: 100%;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.07);
+  color: #e2e8f0;
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ktv-room-copy-btn:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.ktv-room-next-box {
+  width: 100%;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 9px;
+  padding: 7px 9px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ktv-room-next-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: #94a3b8;
+  font-weight: 600;
+}
+
+.ktv-room-next-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ktv-room-next-status {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #4ade80;
+}
+
+.ktv-room-next-status.processing {
+  color: #facc15;
+}
+
+/* Party Room Danmaku Layer (upper 42% of player — zero overlap with bottom KTV lyrics!) */
+#yt-ai-ktv-danmaku-layer {
+  position: absolute;
+  top: 10%;
+  left: 0;
+  right: 0;
+  height: 40%;
+  z-index: 60;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.ktv-danmaku-item {
+  position: absolute;
+  left: 100%;
+  white-space: nowrap;
+  font-family: "Noto Sans TC", "PingFang HK", Arial, sans-serif;
+  font-size: clamp(20px, 2.5vw, 34px);
+  font-weight: 700;
+  color: #ffffff;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.9), 0 0 2px rgba(0, 0, 0, 0.95);
+  will-change: transform;
+  animation: ktvDanmakuFly 7.2s linear forwards;
+}
+
+@keyframes ktvDanmakuFly {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-135vw, 0, 0);
+  }
+}
+
+/* Top-center remote command toast */
+#yt-ai-ktv-room-toast {
+  position: absolute;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-8px);
+  z-index: 63;
+  pointer-events: none;
+  opacity: 0;
+  padding: 7px 16px;
+  border-radius: 999px;
+  background: rgba(12, 14, 22, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #f8fafc;
+  font-family: "Noto Sans TC", "PingFang HK", Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+#yt-ai-ktv-room-toast.visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
