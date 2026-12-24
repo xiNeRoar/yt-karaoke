@@ -115,6 +115,20 @@ if _rclone_b64:
 OFFLINE_MSG = "AI 伺服器休息中，現有歌庫仍可免費唱"
 
 
+def _mask_ip(ip: str) -> str:
+    s = (ip or "").strip()
+    if not s:
+        return ""
+    if "." in s:
+        parts = s.split(".")
+        if len(parts) == 4:
+            return f"{parts[0]}.{parts[1]}.*.*"
+    if ":" in s:
+        parts = s.split(":")
+        return ":".join(parts[:2]) + ":*"
+    return s[:12]
+
+
 def _is_allowed_origin(origin: Optional[str], request_host: str = "") -> bool:
     if not origin:
         return True
@@ -524,6 +538,17 @@ class GatewayState:
                 self.gpu_queue_count = int(d.get("queue_count") or 0)
                 self.gpu_pause_new = bool(d.get("pause_new_jobs"))
                 self.last_gpu_check = time.time()
+                if self.gpu_online:
+                    try:
+                        snap = self.client_activity_snapshot(globals().get("rooms"))
+                        self._http.post(
+                            f"{GPU_NODE_URL}/api/internal/gateway-telemetry",
+                            json=snap,
+                            headers=self._worker_headers(),
+                            timeout=2.0,
+                        )
+                    except Exception:
+                        pass
                 return self.gpu_online
         except Exception:
             pass
@@ -902,10 +927,51 @@ class GatewayState:
             expired = [k for k, v in self._clients.items() if now - v.get("last_seen", 0) > 40.0]
             for k in expired:
                 self._clients.pop(k, None)
+            unique_ips = {str(v.get("ip") or k) for k, v in self._clients.items()}
             return {
                 "active_clients": len(self._clients),
                 "active_singing": sum(1 for v in self._clients.values() if v.get("singing")),
+                "unique_users": len(unique_ips),
             }
+
+    def client_activity_snapshot(self, rooms_mgr: Optional[PartyRoomManager] = None) -> dict:
+        now = time.time()
+        with self._lock:
+            expired = [k for k, v in self._clients.items() if now - v.get("last_seen", 0) > 40.0]
+            for k in expired:
+                self._clients.pop(k, None)
+            unique_ips = {str(v.get("ip") or k) for k, v in self._clients.items()}
+            raw_items = list(self._clients.values())
+            raw_items.sort(key=lambda v: (not bool(v.get("singing")), -float(v.get("last_seen") or 0.0)))
+            sessions = []
+            for v in raw_items[:60]:
+                vid = str(v.get("video_id") or "")
+                meta = self._index.get(f"{vid}__pure") if vid else None
+                title = str((meta or {}).get("title") or "")[:120]
+                sessions.append({
+                    "source": "公網",
+                    "video_id": vid,
+                    "title": title,
+                    "singing": bool(v.get("singing")),
+                    "ip_masked": _mask_ip(str(v.get("ip") or "")),
+                    "idle_sec": max(0, int(round(now - float(v.get("last_seen") or now)))),
+                })
+            total = len(self._clients)
+            singing = sum(1 for v in self._clients.values() if v.get("singing"))
+        rooms_list = []
+        if rooms_mgr is not None:
+            try:
+                for rm in rooms_mgr.list_rooms_summary():
+                    rooms_list.append({**rm, "source": "公網"})
+            except Exception:
+                pass
+        return {
+            "active_clients": total,
+            "active_singing": singing,
+            "unique_users": len(unique_ips),
+            "sessions": sessions,
+            "rooms": rooms_list,
+        }
 
     def check_rate_limit(self, ip: str) -> bool:
         return self._sep_limiter.allow(ip, limit=RATE_LIMIT_PER_10MIN, window_sec=600.0)
@@ -1150,6 +1216,7 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
         "catalog_version": f"{len(songs)}:{total_mb:.2f}:{latest_ts:.2f}" if songs else "0:0:0",
         "cache_size_mb": total_mb,
         "queue_count": gw.gpu_queue_count if gw.gpu_online else 0,
+        "room_count": len(rooms.list_rooms_summary()),
         **gw.client_counts(),
     }
 

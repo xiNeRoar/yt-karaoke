@@ -1703,12 +1703,42 @@
     });
   }
 
+  // ==================== LIVE HEARTBEAT ====================
+  let heartbeatTimer = null;
+  function sendPwaHeartbeat(leaving = false) {
+    if (appState.role === "guest") return;
+    if (auth.required && !auth.authenticated) return;
+    const vid = (player.current && VIDEO_ID_RE.test(player.current.video_id || "")) ? player.current.video_id : null;
+    const payload = {
+      client_id: auth.deviceId,
+      video_id: vid,
+      singing: !!audio.playing && !!vid,
+      leaving: !!leaving,
+    };
+    try {
+      fetch("/api/heartbeat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...apiHeaders() },
+        body: JSON.stringify(payload),
+        keepalive: !!leaving,
+      }).catch(() => {});
+    } catch (_e) {}
+  }
+
+  function startHeartbeatLoop() {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    sendPwaHeartbeat(false);
+    heartbeatTimer = setInterval(() => sendPwaHeartbeat(false), 15000);
+    window.addEventListener("pagehide", () => sendPwaHeartbeat(true));
+  }
+
   // ==================== BOOT ====================
   async function bootApp() {
     updateChrome();
     updateVolumeUI();
     updateStageControls();
     runSearch();
+    startHeartbeatLoop();
 
     if (appState.role === "guest") {
       if (!appState.roomKey) {

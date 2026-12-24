@@ -4145,28 +4145,41 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
         assert gw_client.get("/api/audio/aaaaaaaaaaa/pure/instrumental", headers=hdr_guest).status_code == 401
         assert gw_client.post("/api/separate", json={"video_id": "aaaaaaaaaaa"}, headers=hdr_guest).status_code == 401
 
-        # Verify GatewayManager.probe_gpu_once() actually executes cleanly and sends telemetry headers!
-        gw_mod.gw.touch_client("test_probe_client_1", "1.2.3.4", video_id="aaaaaaaaaaa", singing=True)
+        # Verify GatewayManager.probe_gpu_once() actually executes cleanly and sends BOTH headers AND rich JSON telemetry!
+        gw_mod.gw.touch_client("test_probe_client_1", "203.186.10.22", video_id="aaaaaaaaaaa", singing=True)
         captured_hdrs = {}
+        captured_post = {}
         class _FakeResp:
             status_code = 200
             def json(self):
                 return {"status": "ok", "queue_count": 0, "pause_new_jobs": False}
         orig_gpu_url = gw_mod.GPU_NODE_URL
         orig_http_get = gw_mod.gw._http.get
+        orig_http_post = gw_mod.gw._http.post
         try:
             gw_mod.GPU_NODE_URL = "http://192.168.1.11:18765"
             def _fake_get(url, headers=None, timeout=None):
                 captured_hdrs.update(headers or {})
                 return _FakeResp()
+            def _fake_post(url, json=None, headers=None, timeout=None):
+                captured_post["url"] = url
+                captured_post["json"] = json
+                return _FakeResp()
             gw_mod.gw._http.get = _fake_get
+            gw_mod.gw._http.post = _fake_post
             assert gw_mod.gw.probe_gpu_once() is True
             assert gw_mod.gw.gpu_online is True
             assert captured_hdrs.get("X-Gateway-Active-Clients") == "1"
             assert captured_hdrs.get("X-Gateway-Active-Singing") == "1"
+            assert captured_post.get("url", "").endswith("/api/internal/gateway-telemetry")
+            post_body = captured_post.get("json") or {}
+            assert post_body.get("unique_users") == 1 and len(post_body.get("sessions") or []) == 1
+            assert post_body["sessions"][0]["ip_masked"] == "203.186.*.*"
+            assert len(post_body.get("rooms") or []) >= 1
         finally:
             gw_mod.GPU_NODE_URL = orig_gpu_url
             gw_mod.gw._http.get = orig_http_get
+            gw_mod.gw._http.post = orig_http_post
             gw_mod.gw.remove_client("test_probe_client_1")
     finally:
         if orig_req_auth is None:
@@ -4181,6 +4194,114 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
             sys.path.remove(gw_dir)
 
     print("[PASS] Party Room WebSocket Hub, Mobile PWA, Offline ISO QR, Extension Parity & Gateway Zero-Trust Auth")
+
+
+def test_live_activity_telemetry_and_tray_dashboard() -> None:
+    """Verify Zero-Trust gateway telemetry ingest, /api/admin/activity merge, and revamped TrayApp invariants."""
+    from fastapi.testclient import TestClient
+    import main as bmain
+
+    local_client = TestClient(bmain.app, client=("127.0.0.1", 50000))
+    remote_client = TestClient(bmain.app, client=("10.0.0.5", 50000))
+
+    # 1) /api/admin/activity MUST reject missing/wrong admin token (403)
+    assert local_client.get("/api/admin/activity").status_code == 403
+    assert local_client.get("/api/admin/activity", headers={"X-Admin-Token": "wrong"}).status_code == 403
+
+    # 2) /api/internal/gateway-telemetry Zero-Trust check
+    orig_secret = bmain.WORKER_SECRET
+    orig_gw_snap = dict(bmain._gw_telemetry)
+    try:
+        bmain.WORKER_SECRET = "test_secret_telemetry_999"
+        payload = {
+            "active_clients": 3,
+            "active_singing": 2,
+            "unique_users": 2,
+            "sessions": [
+                {
+                    "source": "公網",
+                    "video_id": "dQw4w9WgXcQ",
+                    "title": "陳奕迅 - 富士山下",
+                    "singing": True,
+                    "ip_masked": "203.186.*.*",
+                    "idle_sec": 3,
+                },
+                {
+                    "source": "公網",
+                    "video_id": "",
+                    "title": "",
+                    "singing": False,
+                    "ip_masked": "118.140.*.*",
+                    "idle_sec": 8,
+                },
+            ],
+            "rooms": [
+                {
+                    "source": "公網",
+                    "code": "482910",
+                    "host_online": True,
+                    "guest_count": 2,
+                    "peer_count": 3,
+                    "current_video_id": "dQw4w9WgXcQ",
+                    "current_title": "陳奕迅 - 富士山下",
+                    "queue_len": 4,
+                    "idle_sec": 5,
+                }
+            ],
+        }
+        assert remote_client.post("/api/internal/gateway-telemetry", json=payload).status_code == 403
+        r_ok = remote_client.post(
+            "/api/internal/gateway-telemetry",
+            json=payload,
+            headers={"X-Worker-Secret": "test_secret_telemetry_999"},
+        )
+        assert r_ok.status_code == 200, r_ok.text
+
+        # Touch a local PC client too and confirm merged output on loopback TrayApp admin endpoint
+        bmain.clients.touch("local_test_tab_1", "127.0.0.1", video_id="dQw4w9WgXcQ", singing=True)
+        r_act = local_client.get("/api/admin/activity", headers={"X-Admin-Token": bmain.ADMIN_TOKEN})
+        assert r_act.status_code == 200, r_act.text
+        data = r_act.json()
+        assert data["gateway_online"] is True
+        assert data["active_clients"] >= 4
+        assert data["active_singing"] >= 3
+        assert data["unique_users"] >= 3
+        assert data["room_count"] >= 1
+        assert any(s.get("title") == "陳奕迅 - 富士山下" and s.get("singing") for s in data["sessions"])
+        assert any(r.get("code") == "482910" and r.get("peer_count") == 3 for r in data["rooms"])
+        assert isinstance(data["jobs"], list)
+
+        # /api/health reports aggregate counts (never exposes session details or IPs)
+        r_h = local_client.get("/api/health")
+        assert r_h.status_code == 200
+        hd = r_h.json()
+        assert hd["gateway_online"] is True
+        assert hd["unique_users"] >= 3
+        assert hd["room_count"] >= 1
+        assert "sessions" not in hd
+    finally:
+        bmain.WORKER_SECRET = orig_secret
+        with bmain._gw_telemetry_lock:
+            bmain._gw_telemetry.clear()
+            bmain._gw_telemetry.update(orig_gw_snap)
+        bmain.clients.remove("local_test_tab_1")
+
+    # 3) Byte-identical parity checks & TrayApp revamped Studio Dashboard structural invariants
+    assert (ROOT / "backend" / "ktv_rooms.py").read_bytes() == (ROOT / "gateway" / "ktv_rooms.py").read_bytes()
+    assert (ROOT / "backend" / "static" / "app.js").read_bytes() == (ROOT / "gateway" / "static" / "app.js").read_bytes()
+    tray_src = (ROOT / "tray-app" / "TrayApp.cs").read_text(encoding="utf-8")
+    for marker in (
+        "DwmSetWindowAttribute",
+        "/api/admin/activity",
+        "_lvActivity",
+        "_txtSongFilter",
+        "FormBorderStyle.Sizable",
+        "OpenSafeYouTubeUrl",
+        "StyleDarkListView",
+    ):
+        assert marker in tray_src, f"Missing revamped TrayApp feature: {marker}"
+
+    print("[PASS] Live Activity Telemetry APIs & Revamped Studio TrayApp Invariants")
 
 
 def main() -> int:
@@ -4213,6 +4334,7 @@ def main() -> int:
     test_zero_uncovered_singing_structural_invariants()
     test_adversarial_pipeline_audit_fixes()
     test_party_room_and_mobile_pwa_production_invariants()
+    test_live_activity_telemetry_and_tray_dashboard()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

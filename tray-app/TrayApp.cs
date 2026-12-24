@@ -1,10 +1,12 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -47,6 +49,128 @@ namespace YtKaraokeTray
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new MainForm(ShowEventName));
             }
+        }
+    }
+
+    internal static class StudioTheme
+    {
+        // Obsidian Studio Dark Palette
+        public static readonly Color BgCanvas = Color.FromArgb(9, 9, 11);
+        public static readonly Color CardBg = Color.FromArgb(18, 18, 22);
+        public static readonly Color SurfaceBg = Color.FromArgb(24, 24, 30);
+        public static readonly Color SurfaceAlt = Color.FromArgb(20, 20, 26);
+        public static readonly Color HeaderBg = Color.FromArgb(26, 26, 34);
+        public static readonly Color BorderSubtle = Color.FromArgb(39, 39, 48);
+        public static readonly Color BorderHover = Color.FromArgb(63, 63, 76);
+        public static readonly Color BtnNeutral = Color.FromArgb(32, 32, 40);
+        public static readonly Color BtnHover = Color.FromArgb(44, 44, 54);
+        public static readonly Color RowSelected = Color.FromArgb(30, 58, 95);
+
+        public static readonly Color TextPrimary = Color.FromArgb(244, 244, 246);
+        public static readonly Color TextSecondary = Color.FromArgb(196, 198, 208);
+        public static readonly Color TextMuted = Color.FromArgb(139, 139, 152);
+
+        public static readonly Color AccentWhite = Color.FromArgb(244, 244, 246);
+        public static readonly Color AccentGreen = Color.FromArgb(22, 163, 74);
+        public static readonly Color AccentGreenBright = Color.FromArgb(74, 222, 128);
+        public static readonly Color AccentSky = Color.FromArgb(56, 189, 248);
+        public static readonly Color AccentBlue = Color.FromArgb(37, 99, 235);
+        public static readonly Color AccentViolet = Color.FromArgb(192, 132, 252);
+        public static readonly Color AccentAmber = Color.FromArgb(217, 119, 6);
+        public static readonly Color AccentAmberBright = Color.FromArgb(251, 191, 36);
+        public static readonly Color AccentRed = Color.FromArgb(220, 38, 38);
+        public static readonly Color AccentRedSoft = Color.FromArgb(78, 26, 32);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        public static void ApplyDarkTitleBar(IntPtr handle)
+        {
+            if (handle == IntPtr.Zero) return;
+            try
+            {
+                int useDark = 1;
+                if (DwmSetWindowAttribute(handle, 20, ref useDark, sizeof(int)) != 0)
+                {
+                    DwmSetWindowAttribute(handle, 19, ref useDark, sizeof(int));
+                }
+                // Win11 caption color = #09090B (BGR: 0x000B0909)
+                int captionBgr = 0x000B0909;
+                DwmSetWindowAttribute(handle, 35, ref captionBgr, sizeof(int));
+            }
+            catch { }
+        }
+
+        public static void EnableDoubleBuffer(Control ctrl)
+        {
+            if (ctrl == null) return;
+            try
+            {
+                PropertyInfo pi = typeof(Control).GetProperty("DoubleBuffered", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (pi != null) pi.SetValue(ctrl, true, null);
+            }
+            catch { }
+        }
+
+        public static void StyleDarkListView(ListView lv, Font headerFont)
+        {
+            lv.OwnerDraw = true;
+            lv.FullRowSelect = true;
+            lv.GridLines = false;
+            lv.BorderStyle = BorderStyle.None;
+            lv.BackColor = SurfaceBg;
+            lv.ForeColor = TextPrimary;
+            EnableDoubleBuffer(lv);
+
+            lv.DrawColumnHeader += (s, e) =>
+            {
+                using (var bg = new SolidBrush(HeaderBg))
+                using (var border = new Pen(BorderSubtle, 1))
+                {
+                    e.Graphics.FillRectangle(bg, e.Bounds);
+                    e.Graphics.DrawLine(border, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                    e.Graphics.DrawLine(border, e.Bounds.Right - 1, e.Bounds.Top + 4, e.Bounds.Right - 1, e.Bounds.Bottom - 5);
+                }
+                Rectangle textRect = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 12), e.Bounds.Height);
+                TextRenderer.DrawText(
+                    e.Graphics,
+                    e.Header.Text,
+                    headerFont,
+                    textRect,
+                    TextMuted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
+                );
+            };
+
+            lv.DrawItem += (s, e) =>
+            {
+                // Drawn per sub-item so every column shares consistent dark styling
+            };
+
+            lv.DrawSubItem += (s, e) =>
+            {
+                bool selected = e.Item.Selected;
+                Color bgCol = selected ? RowSelected : ((e.ItemIndex % 2 == 0) ? SurfaceBg : SurfaceAlt);
+                using (var bg = new SolidBrush(bgCol))
+                using (var line = new Pen(Color.FromArgb(28, 28, 36), 1))
+                {
+                    e.Graphics.FillRectangle(bg, e.Bounds);
+                    e.Graphics.DrawLine(line, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                }
+                Color fgCol = e.ColumnIndex == 0 ? e.Item.ForeColor : e.SubItem.ForeColor;
+                if (fgCol.IsEmpty || fgCol == Color.Black) fgCol = TextPrimary;
+                if (selected && fgCol == TextMuted) fgCol = TextPrimary;
+                Font useFont = (e.ColumnIndex == 0 && e.Item.Font != null) ? e.Item.Font : lv.Font;
+                Rectangle textRect = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 12), e.Bounds.Height);
+                TextRenderer.DrawText(
+                    e.Graphics,
+                    e.SubItem.Text,
+                    useFont,
+                    textRect,
+                    fgCol,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix
+                );
+            };
         }
     }
 
@@ -161,6 +285,16 @@ namespace YtKaraokeTray
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
+        private sealed class SongEntry
+        {
+            public string VideoId;
+            public string Mode;
+            public string Title;
+            public string Storage;
+            public double SizeMb;
+            public string Url;
+        }
+
         private readonly ProcessJobTracker _jobTracker = new ProcessJobTracker();
         private readonly EventWaitHandle _showWindowEvent;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
@@ -178,9 +312,11 @@ namespace YtKaraokeTray
         private bool _gdriveConnected = false;
         private bool _pauseNewJobs = false;
         private bool _limitsInitialized = false;
-        private bool _logsExpanded = false;
+        private bool _updateInFlight = false;
         private string _lastCacheSig = "";
         private string _lastCatalogVersion = "";
+        private string _lastActivitySig = "";
+        private List<SongEntry> _allCachedSongs = new List<SongEntry>();
 
         // Tray
         private NotifyIcon _trayIcon;
@@ -194,64 +330,107 @@ namespace YtKaraokeTray
         private Icon _iconRunning;
         private Icon _iconStopped;
 
-        // UI
+        // Fonts
+        private float _dpiScale = 1.0f;
+        private Font _fontTitle;
+        private Font _fontSubtitle;
+        private Font _fontSection;
+        private Font _fontKpiNum;
+        private Font _fontKpiSub;
+        private Font _fontBtn;
+        private Font _fontBtnBold;
+        private Font _fontModeActive;
+        private Font _fontModeNormal;
+        private Font _fontList;
+        private Font _fontListBold;
+        private Font _fontListHeader;
+        private Font _fontMono;
+
+        // Header Controls
+        private Label _lblTitle;
         private Label _lblStatusPill;
-        private Button _btnCheckUpdate;
+        private Label _lblNodeSubtitle;
         private Button _btnToggleServer;
         private Button _btnManageInvites;
-        private Button _btnAutoUpdateExt;
         private Button _btnYoutubeAuth;
-        private bool _updateInFlight = false;
+        private Button _btnAutoUpdateExt;
+        private Button _btnCheckUpdate;
+
+        // 4 KPI Cards
+        private Panel _cardUsers;
         private Label _lblUsersNum;
         private Label _lblUsersSub;
+
+        private Panel _cardJobs;
+        private Label _lblJobsNum;
+        private Label _lblJobsSub;
+
+        private Panel _cardCacheKpi;
         private Label _lblCacheNum;
         private Label _lblCacheSub;
+
+        private Panel _cardVramKpi;
         private Label _lblVramNum;
         private Label _lblVramSub;
 
-        private Button _btnAuto;
-        private Button _btnGpu;
-        private Button _btnCpu;
-        private Button _btnPauseNew;
-        private NumericUpDown _numMaxQueue;
-        private NumericUpDown _numRateLimit;
-        private NumericUpDown _numMaxClients;
-        private NumericUpDown _numMaxDurationMin;
-        private Button _btnApplyLimits;
+        // Left Column Cards
+        private Panel _cardActivity;
+        private Label _lblActivityTitle;
+        private Label _lblActivityBadge;
+        private Panel _lvActivityHost;
+        private ListView _lvActivity;
 
-        private Label _lblGdriveStatus;
-        private Button _btnConnectGdrive;
-        private Button _btnMigrateGdrive;
-        private Button _btnToggleStorage;
-
+        private Panel _cardSongs;
+        private Label _lblSongsTitle;
+        private TextBox _txtSongFilter;
+        private Label _lblSongsCount;
+        private Panel _lvSongsHost;
         private ListView _lvSongs;
         private Button _btnOpenSong;
         private Button _btnCopyLink;
         private Button _btnDelSong;
         private Button _btnClearAll;
-        private Button _btnToggleLogs;
+
+        // Right Column Cards
+        private Panel _cardOverload;
+        private Label _lblOverloadTitle;
+        private Button _btnAuto;
+        private Button _btnGpu;
+        private Button _btnCpu;
+        private Button _btnPauseNew;
+        private Label _lblQCap;
+        private NumericUpDown _numMaxQueue;
+        private Label _lblRateCap;
+        private NumericUpDown _numRateLimit;
+        private Label _lblClientCap;
+        private NumericUpDown _numMaxClients;
+        private Label _lblDurCap;
+        private NumericUpDown _numMaxDurationMin;
+        private Button _btnApplyLimits;
+
+        private Panel _cardGdrive;
+        private Label _lblGdriveTitle;
+        private Label _lblGdriveStatus;
+        private Button _btnConnectGdrive;
+        private Button _btnMigrateGdrive;
+        private Button _btnToggleStorage;
+
+        private Panel _cardLogs;
+        private Label _lblLogsTitle;
+        private Button _btnClearLogs;
         private TextBox _txtLogs;
+
+        // Footer
+        private Label _lblFooterHint;
+        private Button _btnHideTray;
+        private Button _btnQuit;
+
         private System.Windows.Forms.Timer _pollTimer;
-        private float _dpiScale = 1.0f;
-        private Font _fontModeActive;
-        private Font _fontModeNormal;
 
         private int S(int px)
         {
             return (int)Math.Round(px * _dpiScale);
         }
-
-        // Studio Monochrome Dark Palette
-        private static readonly Color BgDark = Color.FromArgb(15, 15, 15);
-        private static readonly Color CardDark = Color.FromArgb(24, 24, 24);
-        private static readonly Color BorderSubtle = Color.FromArgb(46, 46, 46);
-        private static readonly Color BtnNeutral = Color.FromArgb(40, 40, 40);
-        private static readonly Color TextPrimary = Color.FromArgb(241, 241, 241);
-        private static readonly Color TextMuted = Color.FromArgb(156, 156, 156);
-        private static readonly Color AccentWhite = Color.FromArgb(241, 241, 241);
-        private static readonly Color AccentGreen = Color.FromArgb(34, 150, 72);
-        private static readonly Color AccentRed = Color.FromArgb(196, 42, 42);
-        private static readonly Color AccentAmber = Color.FromArgb(195, 132, 8);
 
         public MainForm(string showEventName)
         {
@@ -259,8 +438,20 @@ namespace YtKaraokeTray
             {
                 _dpiScale = Math.Max(1.0f, g.DpiX / 96.0f);
             }
-            _fontModeActive = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold);
-            _fontModeNormal = new Font("Microsoft JhengHei UI", 10f, FontStyle.Regular);
+
+            _fontTitle = new Font("Microsoft JhengHei UI", 16f, FontStyle.Bold);
+            _fontSubtitle = new Font("Microsoft JhengHei UI", 9.2f, FontStyle.Regular);
+            _fontSection = new Font("Microsoft JhengHei UI", 9.8f, FontStyle.Bold);
+            _fontKpiNum = new Font("Microsoft JhengHei UI", 18.5f, FontStyle.Bold);
+            _fontKpiSub = new Font("Microsoft JhengHei UI", 9.2f, FontStyle.Regular);
+            _fontBtn = new Font("Microsoft JhengHei UI", 9.6f, FontStyle.Regular);
+            _fontBtnBold = new Font("Microsoft JhengHei UI", 9.6f, FontStyle.Bold);
+            _fontModeActive = new Font("Microsoft JhengHei UI", 9.6f, FontStyle.Bold);
+            _fontModeNormal = new Font("Microsoft JhengHei UI", 9.6f, FontStyle.Regular);
+            _fontList = new Font("Microsoft JhengHei UI", 9.6f, FontStyle.Regular);
+            _fontListBold = new Font("Microsoft JhengHei UI", 9.6f, FontStyle.Bold);
+            _fontListHeader = new Font("Microsoft JhengHei UI", 8.8f, FontStyle.Bold);
+            _fontMono = new Font("Consolas", 9.2f, FontStyle.Regular);
 
             _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName);
             _iconRunning = CreateTrayIcon(true);
@@ -276,6 +467,7 @@ namespace YtKaraokeTray
 
             this.Shown += async (s, e) =>
             {
+                LayoutWorkspace();
                 await PollAllAsync();
                 if (!_backendOnline)
                 {
@@ -285,6 +477,12 @@ namespace YtKaraokeTray
             };
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            StudioTheme.ApplyDarkTitleBar(this.Handle);
+        }
+
         private Icon CreateTrayIcon(bool running)
         {
             using (var bmp = new Bitmap(32, 32))
@@ -292,8 +490,8 @@ namespace YtKaraokeTray
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.Clear(Color.Transparent);
-                using (var bg = new SolidBrush(running ? Color.FromArgb(28, 28, 28) : Color.FromArgb(58, 58, 58)))
-                using (var ring = new Pen(running ? Color.FromArgb(230, 230, 230) : Color.FromArgb(130, 130, 130), 1.5f))
+                using (var bg = new SolidBrush(running ? Color.FromArgb(24, 24, 30) : Color.FromArgb(52, 52, 60)))
+                using (var ring = new Pen(running ? Color.FromArgb(230, 230, 240) : Color.FromArgb(130, 130, 140), 1.5f))
                 {
                     g.FillEllipse(bg, 1, 1, 30, 30);
                     g.DrawEllipse(ring, 2, 2, 28, 28);
@@ -308,8 +506,8 @@ namespace YtKaraokeTray
                     g.DrawLine(pen, 16, 21, 16, 25);
                     g.DrawLine(pen, 12, 25, 20, 25);
                 }
-                Color dotColor = running ? Color.FromArgb(46, 204, 113) : Color.FromArgb(231, 76, 60);
-                using (var border = new SolidBrush(Color.FromArgb(15, 15, 15)))
+                Color dotColor = running ? Color.FromArgb(74, 222, 128) : Color.FromArgb(239, 68, 68);
+                using (var border = new SolidBrush(Color.FromArgb(12, 12, 16)))
                 using (var dot = new SolidBrush(dotColor))
                 {
                     g.FillEllipse(border, 21, 21, 11, 11);
@@ -330,52 +528,115 @@ namespace YtKaraokeTray
             }
         }
 
+        private Panel MakeCard(Color? accentTopColor = null)
+        {
+            var p = new Panel { BackColor = StudioTheme.CardBg };
+            StudioTheme.EnableDoubleBuffer(p);
+            Color? accent = accentTopColor;
+            p.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(StudioTheme.BorderSubtle, 1))
+                {
+                    e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
+                }
+                if (accent.HasValue)
+                {
+                    using (var br = new SolidBrush(accent.Value))
+                    {
+                        e.Graphics.FillRectangle(br, 1, 1, p.Width - 2, S(3));
+                    }
+                }
+            };
+            return p;
+        }
+
+        private Panel MakeListHost()
+        {
+            var p = new Panel { BackColor = StudioTheme.SurfaceBg, Padding = new Padding(1) };
+            p.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(StudioTheme.BorderSubtle, 1))
+                    e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
+            };
+            return p;
+        }
+
+        private Button MakeButton(string text, Color bg, Color fg, bool bold = false)
+        {
+            var btn = new Button
+            {
+                Text = text,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = bg,
+                ForeColor = fg,
+                Font = bold ? _fontBtnBold : _fontBtn,
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            btn.FlatAppearance.BorderSize = 1;
+            btn.FlatAppearance.BorderColor = StudioTheme.BorderSubtle;
+            return btn;
+        }
+
+        private NumericUpDown MakeNum(int min, int max, int val)
+        {
+            return new NumericUpDown
+            {
+                Minimum = min,
+                Maximum = max,
+                Value = val,
+                Font = _fontBtn,
+                BackColor = StudioTheme.SurfaceBg,
+                ForeColor = StudioTheme.TextPrimary,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+        }
+
         private void BuildUI()
         {
             AutoScaleMode = AutoScaleMode.None;
-            Text = "YouTube 唱K 控制台";
+            Text = "YouTube AI 唱K 控制台";
             Icon = _iconRunning;
-            ClientSize = new Size(S(760), S(816));
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
+            ClientSize = new Size(S(1180), S(790));
+            MinimumSize = new Size(S(980), S(680));
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = BgDark;
-            ForeColor = TextPrimary;
-            Font = new Font("Microsoft JhengHei UI", 10f);
+            BackColor = StudioTheme.BgCanvas;
+            ForeColor = StudioTheme.TextPrimary;
+            Font = _fontBtn;
+            DoubleBuffered = true;
 
-            int pad = 22;
-            int w = 716;
-
-            // Header Row
-            Controls.Add(new Label
+            // ---------------- Header ----------------
+            _lblTitle = new Label
             {
-                Text = "YouTube 唱K 控制台",
-                Font = new Font("Microsoft JhengHei UI", 16f, FontStyle.Bold),
-                ForeColor = TextPrimary,
-                Location = new Point(S(pad), S(14)),
+                Text = "YouTube AI 唱K",
+                Font = _fontTitle,
+                ForeColor = StudioTheme.TextPrimary,
                 AutoSize = true
-            });
-
-            _btnCheckUpdate = MakeButton("檢查 GitHub 更新", pad + w - 96 - 148, 16, 140, 30, BtnNeutral, TextPrimary);
-            _btnCheckUpdate.Font = new Font("Microsoft JhengHei UI", 9.2f, FontStyle.Bold);
-            _btnCheckUpdate.Click += async (s, e) => await CheckAndApplyGitHubUpdateAsync();
-            Controls.Add(_btnCheckUpdate);
+            };
+            Controls.Add(_lblTitle);
 
             _lblStatusPill = new Label
             {
                 Text = "檢查中",
-                Font = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold),
+                Font = new Font("Microsoft JhengHei UI", 9.0f, FontStyle.Bold),
                 ForeColor = Color.White,
-                BackColor = BtnNeutral,
-                TextAlign = ContentAlignment.MiddleCenter,
-                Size = new Size(S(96), S(30)),
-                Location = new Point(S(pad + w - 96), S(16))
+                BackColor = StudioTheme.BtnNeutral,
+                TextAlign = ContentAlignment.MiddleCenter
             };
             Controls.Add(_lblStatusPill);
 
-            // Top Action Row: Start/Stop + Invite Manager + Auto-Update Chrome Extension + YouTube Auth
-            _btnToggleServer = MakeButton("啟動唱K 服務", pad, 58, 174, 44, AccentWhite, Color.FromArgb(15, 15, 15));
-            _btnToggleServer.Font = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold);
+            _lblNodeSubtitle = new Label
+            {
+                Text = "正在連線本機 AI 引擎與 NAS 遙測...",
+                Font = _fontSubtitle,
+                ForeColor = StudioTheme.TextMuted,
+                AutoSize = true
+            };
+            Controls.Add(_lblNodeSubtitle);
+
+            _btnToggleServer = MakeButton("啟動唱K 服務", StudioTheme.AccentWhite, Color.FromArgb(12, 12, 16), true);
             _btnToggleServer.Click += (s, e) =>
             {
                 if (_backendOnline || _starting) StopBackend();
@@ -383,242 +644,428 @@ namespace YtKaraokeTray
             };
             Controls.Add(_btnToggleServer);
 
-            _btnManageInvites = MakeButton("邀請碼管理", pad + 182, 58, 172, 44, Color.FromArgb(30, 58, 110), Color.White);
-            _btnManageInvites.Font = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold);
+            _btnManageInvites = MakeButton("邀請碼管理", Color.FromArgb(29, 78, 216), Color.White, true);
             _btnManageInvites.Click += (s, e) => OpenInviteManagerDialog();
             Controls.Add(_btnManageInvites);
 
-            _btnAutoUpdateExt = MakeButton("更新 Chrome 插件", pad + 362, 58, 172, 44, BtnNeutral, TextPrimary);
-            _btnAutoUpdateExt.Font = new Font("Microsoft JhengHei UI", 9.8f, FontStyle.Bold);
-            _btnAutoUpdateExt.Click += async (s, e) => await TriggerAutoReloadExtensionAsync();
-            Controls.Add(_btnAutoUpdateExt);
-
-            _btnYoutubeAuth = MakeButton("YouTube 登入驗證", pad + 542, 58, 174, 44, BtnNeutral, TextPrimary);
-            _btnYoutubeAuth.Font = new Font("Microsoft JhengHei UI", 9.8f, FontStyle.Bold);
+            _btnYoutubeAuth = MakeButton("YouTube 驗證", StudioTheme.BtnNeutral, StudioTheme.TextPrimary, true);
             _btnYoutubeAuth.Click += async (s, e) => await OpenYouTubeFirefoxAuthAsync();
             Controls.Add(_btnYoutubeAuth);
             RefreshYouTubeAuthButton();
 
-            // KPI Row (3 Cards)
-            int kGap = 12;
-            int kw = 230;
-            int kwLast = w - (kw + kGap) * 2;
+            _btnAutoUpdateExt = MakeButton("更新插件", StudioTheme.BtnNeutral, StudioTheme.TextPrimary, false);
+            _btnAutoUpdateExt.Click += async (s, e) => await TriggerAutoReloadExtensionAsync();
+            Controls.Add(_btnAutoUpdateExt);
 
-            var cardUsers = MakeCard(pad, 114, kw, 92);
-            cardUsers.Controls.Add(MakeSectionLabel("在線連線 / 排隊", 14, 10));
-            _lblUsersNum = new Label { Text = "0 人", Font = new Font("Microsoft JhengHei UI", 18f, FontStyle.Bold), ForeColor = TextPrimary, Location = new Point(S(14), S(32)), AutoSize = true };
-            _lblUsersSub = new Label { Text = "0 唱K · 排隊 0", Font = new Font("Microsoft JhengHei UI", 9.5f), ForeColor = TextMuted, Location = new Point(S(14), S(66)), Size = new Size(S(kw - 24), S(20)) };
-            cardUsers.Controls.AddRange(new Control[] { _lblUsersNum, _lblUsersSub });
-            Controls.Add(cardUsers);
+            _btnCheckUpdate = MakeButton("檢查更新", StudioTheme.BtnNeutral, StudioTheme.TextPrimary, false);
+            _btnCheckUpdate.Click += async (s, e) => await CheckAndApplyGitHubUpdateAsync();
+            Controls.Add(_btnCheckUpdate);
 
-            var cardCacheKpi = MakeCard(pad + kw + kGap, 114, kw, 92);
-            cardCacheKpi.Controls.Add(MakeSectionLabel("已快取伴奏", 14, 10));
-            _lblCacheNum = new Label { Text = "0 首", Font = new Font("Microsoft JhengHei UI", 18f, FontStyle.Bold), ForeColor = TextPrimary, Location = new Point(S(14), S(32)), AutoSize = true };
-            _lblCacheSub = new Label { Text = "本地 0 MB", Font = new Font("Microsoft JhengHei UI", 9.5f), ForeColor = TextMuted, Location = new Point(S(14), S(66)), Size = new Size(S(kw - 24), S(20)) };
-            cardCacheKpi.Controls.AddRange(new Control[] { _lblCacheNum, _lblCacheSub });
-            Controls.Add(cardCacheKpi);
+            // ---------------- 4 KPI Cards ----------------
+            _cardUsers = MakeCard(StudioTheme.AccentGreen);
+            _cardUsers.Controls.Add(new Label { Text = "實時在線", Font = _fontSection, ForeColor = StudioTheme.TextMuted, Location = new Point(S(16), S(14)), AutoSize = true });
+            _lblUsersNum = new Label { Text = "0 人", Font = _fontKpiNum, ForeColor = StudioTheme.TextPrimary, Location = new Point(S(16), S(36)), AutoSize = true };
+            _lblUsersSub = new Label { Text = "0 唱K · 0 連線", Font = _fontKpiSub, ForeColor = StudioTheme.TextMuted, Location = new Point(S(16), S(70)), AutoSize = true };
+            _cardUsers.Controls.AddRange(new Control[] { _lblUsersNum, _lblUsersSub });
+            Controls.Add(_cardUsers);
 
-            var cardVramKpi = MakeCard(pad + (kw + kGap) * 2, 114, kwLast, 92);
-            cardVramKpi.Controls.Add(MakeSectionLabel("剩餘 VRAM", 14, 10));
-            _lblVramNum = new Label { Text = "—", Font = new Font("Microsoft JhengHei UI", 18f, FontStyle.Bold), ForeColor = TextPrimary, Location = new Point(S(14), S(32)), AutoSize = true };
-            _lblVramSub = new Label { Text = "主服務佔 0 MB", Font = new Font("Microsoft JhengHei UI", 9.5f), ForeColor = TextMuted, Location = new Point(S(14), S(66)), Size = new Size(S(kwLast - 24), S(20)) };
-            cardVramKpi.Controls.AddRange(new Control[] { _lblVramNum, _lblVramSub });
-            Controls.Add(cardVramKpi);
+            _cardJobs = MakeCard(StudioTheme.AccentSky);
+            _cardJobs.Controls.Add(new Label { Text = "任務與 K 房", Font = _fontSection, ForeColor = StudioTheme.TextMuted, Location = new Point(S(16), S(14)), AutoSize = true });
+            _lblJobsNum = new Label { Text = "待機中", Font = _fontKpiNum, ForeColor = StudioTheme.TextPrimary, Location = new Point(S(16), S(36)), AutoSize = true };
+            _lblJobsSub = new Label { Text = "排隊 0 · 0 間 K 房", Font = _fontKpiSub, ForeColor = StudioTheme.TextMuted, Location = new Point(S(16), S(70)), AutoSize = true };
+            _cardJobs.Controls.AddRange(new Control[] { _lblJobsNum, _lblJobsSub });
+            Controls.Add(_cardJobs);
 
-            // Multi-User Anti-Overload & GPU Control Card
-            var cardOverload = MakeCard(pad, 218, w, 134);
-            cardOverload.Controls.Add(MakeSectionLabel("多用戶防爆負載控制（確保幾十至百人連線唔會隊爆電腦）", 14, 10));
+            _cardCacheKpi = MakeCard(StudioTheme.AccentViolet);
+            _cardCacheKpi.Controls.Add(new Label { Text = "已快取歌庫", Font = _fontSection, ForeColor = StudioTheme.TextMuted, Location = new Point(S(16), S(14)), AutoSize = true });
+            _lblCacheNum = new Label { Text = "0 首", Font = _fontKpiNum, ForeColor = StudioTheme.TextPrimary, Location = new Point(S(16), S(36)), AutoSize = true };
+            _lblCacheSub = new Label { Text = "本地 0 MB", Font = _fontKpiSub, ForeColor = StudioTheme.TextMuted, Location = new Point(S(16), S(70)), AutoSize = true };
+            _cardCacheKpi.Controls.AddRange(new Control[] { _lblCacheNum, _lblCacheSub });
+            Controls.Add(_cardCacheKpi);
 
-            _btnAuto = MakeButton("動態防爆", 14, 38, 116, 36, AccentWhite, Color.FromArgb(15, 15, 15));
-            _btnGpu = MakeButton("強制 GPU", 138, 38, 116, 36, BtnNeutral, TextPrimary);
-            _btnCpu = MakeButton("純 CPU", 262, 38, 104, 36, BtnNeutral, TextPrimary);
+            _cardVramKpi = MakeCard(StudioTheme.AccentAmber);
+            _cardVramKpi.Controls.Add(new Label { Text = "GPU 顯存", Font = _fontSection, ForeColor = StudioTheme.TextMuted, Location = new Point(S(16), S(14)), AutoSize = true });
+            _lblVramNum = new Label { Text = "—", Font = _fontKpiNum, ForeColor = StudioTheme.TextPrimary, Location = new Point(S(16), S(36)), AutoSize = true };
+            _lblVramSub = new Label { Text = "主服務佔 0 MB", Font = _fontKpiSub, ForeColor = StudioTheme.TextMuted, Location = new Point(S(16), S(70)), AutoSize = true };
+            _cardVramKpi.Controls.AddRange(new Control[] { _lblVramNum, _lblVramSub });
+            Controls.Add(_cardVramKpi);
+
+            // ---------------- Left Top: Live Activity Feed ----------------
+            _cardActivity = MakeCard();
+            _lblActivityTitle = new Label
+            {
+                Text = "實時動態（唱緊咩歌・處理中任務・K 房）",
+                Font = _fontSection,
+                ForeColor = StudioTheme.TextPrimary,
+                AutoSize = true
+            };
+            _lblActivityBadge = new Label
+            {
+                Text = "目前待機",
+                Font = new Font("Microsoft JhengHei UI", 8.8f, FontStyle.Bold),
+                ForeColor = StudioTheme.TextMuted,
+                BackColor = StudioTheme.SurfaceBg,
+                TextAlign = ContentAlignment.MiddleCenter
+            };
+            _lvActivityHost = MakeListHost();
+            _lvActivity = new ListView
+            {
+                Dock = DockStyle.Fill,
+                View = View.Details,
+                MultiSelect = false,
+                Font = _fontList,
+                SmallImageList = new ImageList { ImageSize = new Size(1, S(28)) }
+            };
+            StudioTheme.StyleDarkListView(_lvActivity, _fontListHeader);
+            _lvActivity.Columns.Add("狀態", S(104));
+            _lvActivity.Columns.Add("歌曲 / 房間動態", S(320));
+            _lvActivity.Columns.Add("來源", S(66));
+            _lvActivity.Columns.Add("用戶 / 進度", S(140));
+            _lvActivity.DoubleClick += (s, e) => OpenSelectedActivityLink();
+            _lvActivityHost.Controls.Add(_lvActivity);
+            _cardActivity.Controls.AddRange(new Control[] { _lblActivityTitle, _lblActivityBadge, _lvActivityHost });
+            Controls.Add(_cardActivity);
+
+            // ---------------- Left Bottom: Cached Songs Library ----------------
+            _cardSongs = MakeCard();
+            _lblSongsTitle = new Label
+            {
+                Text = "已快取歌庫（雙擊開 YouTube）",
+                Font = _fontSection,
+                ForeColor = StudioTheme.TextPrimary,
+                AutoSize = true
+            };
+            _txtSongFilter = new TextBox
+            {
+                BackColor = StudioTheme.SurfaceBg,
+                ForeColor = StudioTheme.TextPrimary,
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = _fontBtn
+            };
+            _txtSongFilter.TextChanged += (s, e) => RenderFilteredSongs();
+            _lblSongsCount = new Label
+            {
+                Text = "搜尋歌名...",
+                Font = _fontSubtitle,
+                ForeColor = StudioTheme.TextMuted,
+                TextAlign = ContentAlignment.MiddleRight
+            };
+            _lvSongsHost = MakeListHost();
+            _lvSongs = new ListView
+            {
+                Dock = DockStyle.Fill,
+                View = View.Details,
+                MultiSelect = false,
+                Font = _fontList,
+                SmallImageList = new ImageList { ImageSize = new Size(1, S(26)) }
+            };
+            StudioTheme.StyleDarkListView(_lvSongs, _fontListHeader);
+            _lvSongs.Columns.Add("歌名", S(360));
+            _lvSongs.Columns.Add("位置", S(74));
+            _lvSongs.Columns.Add("容量", S(80));
+            _lvSongs.Columns.Add("YouTube ID", S(116));
+            _lvSongs.DoubleClick += (s, e) => OpenSelectedSongLink();
+            _lvSongsHost.Controls.Add(_lvSongs);
+
+            _btnOpenSong = MakeButton("開啟 YouTube", StudioTheme.AccentWhite, Color.FromArgb(12, 12, 16), true);
+            _btnOpenSong.Click += (s, e) => OpenSelectedSongLink();
+            _btnCopyLink = MakeButton("複製連結", StudioTheme.BtnNeutral, StudioTheme.TextPrimary, false);
+            _btnCopyLink.Click += (s, e) => CopySelectedSongLink();
+            _btnDelSong = MakeButton("刪除此歌", StudioTheme.AccentRedSoft, StudioTheme.TextPrimary, false);
+            _btnDelSong.Click += async (s, e) => await DeleteSelectedSongAsync();
+            _btnClearAll = MakeButton("清空全部", StudioTheme.AccentRedSoft, StudioTheme.TextPrimary, false);
+            _btnClearAll.Click += async (s, e) => await ClearAllCacheAsync();
+
+            _cardSongs.Controls.AddRange(new Control[]
+            {
+                _lblSongsTitle, _txtSongFilter, _lblSongsCount, _lvSongsHost,
+                _btnOpenSong, _btnCopyLink, _btnDelSong, _btnClearAll
+            });
+            Controls.Add(_cardSongs);
+
+            // ---------------- Right Top: Performance & Overload Limits ----------------
+            _cardOverload = MakeCard();
+            _lblOverloadTitle = new Label
+            {
+                Text = "效能模式與防爆限流",
+                Font = _fontSection,
+                ForeColor = StudioTheme.TextPrimary,
+                AutoSize = true
+            };
+            _btnAuto = MakeButton("動態防爆", StudioTheme.AccentWhite, Color.FromArgb(12, 12, 16), true);
+            _btnGpu = MakeButton("強制 GPU", StudioTheme.BtnNeutral, StudioTheme.TextPrimary, false);
+            _btnCpu = MakeButton("純 CPU", StudioTheme.BtnNeutral, StudioTheme.TextPrimary, false);
             _btnAuto.Click += async (s, e) => await SetDeviceModeAsync("auto");
             _btnGpu.Click += async (s, e) => await SetDeviceModeAsync("gpu");
             _btnCpu.Click += async (s, e) => await SetDeviceModeAsync("cpu");
 
-            _btnPauseNew = MakeButton("接受新歌拆軌中", 378, 38, 324, 36, AccentGreen, Color.White);
-            _btnPauseNew.Font = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold);
+            _btnPauseNew = MakeButton("接受新歌拆軌中", StudioTheme.AccentGreen, Color.White, true);
             _btnPauseNew.Click += async (s, e) => await TogglePauseNewJobsAsync();
 
-            cardOverload.Controls.AddRange(new Control[] { _btnAuto, _btnGpu, _btnCpu, _btnPauseNew });
+            _lblQCap = new Label { Text = "排隊上限", Font = _fontSubtitle, ForeColor = StudioTheme.TextMuted, AutoSize = true };
+            _numMaxQueue = MakeNum(1, 20, 3);
+            _lblRateCap = new Label { Text = "每10分新歌", Font = _fontSubtitle, ForeColor = StudioTheme.TextMuted, AutoSize = true };
+            _numRateLimit = MakeNum(1, 50, 5);
+            _lblClientCap = new Label { Text = "連線上限", Font = _fontSubtitle, ForeColor = StudioTheme.TextMuted, AutoSize = true };
+            _numMaxClients = MakeNum(5, 500, 100);
+            _lblDurCap = new Label { Text = "片長上限(分)", Font = _fontSubtitle, ForeColor = StudioTheme.TextMuted, AutoSize = true };
+            _numMaxDurationMin = MakeNum(1, 180, 15);
 
-            // Numeric limits row
-            cardOverload.Controls.Add(new Label { Text = "排隊:", Font = new Font("Microsoft JhengHei UI", 9.5f), ForeColor = TextMuted, Location = new Point(S(14), S(91)), AutoSize = true });
-            _numMaxQueue = MakeNum(58, 87, 50, 1, 20, 3);
-            cardOverload.Controls.Add(new Label { Text = "每10分:", Font = new Font("Microsoft JhengHei UI", 9.5f), ForeColor = TextMuted, Location = new Point(S(116), S(91)), AutoSize = true });
-            _numRateLimit = MakeNum(176, 87, 50, 1, 50, 5);
-            cardOverload.Controls.Add(new Label { Text = "人數:", Font = new Font("Microsoft JhengHei UI", 9.5f), ForeColor = TextMuted, Location = new Point(S(234), S(91)), AutoSize = true });
-            _numMaxClients = MakeNum(278, 87, 62, 5, 500, 100);
-            cardOverload.Controls.Add(new Label { Text = "片長(分):", Font = new Font("Microsoft JhengHei UI", 9.5f), ForeColor = TextMuted, Location = new Point(S(348), S(91)), AutoSize = true });
-            _numMaxDurationMin = MakeNum(422, 87, 62, 1, 180, 15);
-
-            _btnApplyLimits = MakeButton("套用限流設定", 494, 84, 208, 36, BtnNeutral, TextPrimary);
-            _btnApplyLimits.Font = new Font("Microsoft JhengHei UI", 10f);
+            _btnApplyLimits = MakeButton("套用限流設定", StudioTheme.BtnNeutral, StudioTheme.TextPrimary, true);
             _btnApplyLimits.Click += async (s, e) => await ApplyOverloadLimitsAsync();
 
-            cardOverload.Controls.AddRange(new Control[] { _numMaxQueue, _numRateLimit, _numMaxClients, _numMaxDurationMin, _btnApplyLimits });
-            Controls.Add(cardOverload);
+            _cardOverload.Controls.AddRange(new Control[]
+            {
+                _lblOverloadTitle, _btnAuto, _btnGpu, _btnCpu, _btnPauseNew,
+                _lblQCap, _numMaxQueue, _lblRateCap, _numRateLimit,
+                _lblClientCap, _numMaxClients, _lblDurCap, _numMaxDurationMin,
+                _btnApplyLimits
+            });
+            Controls.Add(_cardOverload);
 
-            // Google Drive Cloud Storage Card
-            var cardGdrive = MakeCard(pad, 364, w, 92);
-            cardGdrive.Controls.Add(MakeSectionLabel("Google Drive 雲端快取（自動上傳並刪除本地檔・0 本地容量）", 14, 10));
-
+            // ---------------- Right Middle: Google Drive Cloud Cache ----------------
+            _cardGdrive = MakeCard();
+            _lblGdriveTitle = new Label
+            {
+                Text = "Google Drive 雲端快取",
+                Font = _fontSection,
+                ForeColor = StudioTheme.TextPrimary,
+                AutoSize = true
+            };
             _lblGdriveStatus = new Label
             {
-                Text = "Google Drive：檢查中...",
-                ForeColor = TextMuted,
-                Font = new Font("Microsoft JhengHei UI", 10f),
-                Location = new Point(S(14), S(40)),
-                Size = new Size(S(274), S(36)),
-                TextAlign = ContentAlignment.MiddleLeft
+                Text = "檢查中...",
+                Font = _fontSubtitle,
+                ForeColor = StudioTheme.TextMuted,
+                AutoSize = false
             };
-            cardGdrive.Controls.Add(_lblGdriveStatus);
-
-            _btnConnectGdrive = MakeButton("連接 Google Drive", 294, 40, 152, 36, AccentWhite, Color.FromArgb(15, 15, 15));
-            _btnConnectGdrive.Font = new Font("Microsoft JhengHei UI", 9.8f, FontStyle.Bold);
+            _btnConnectGdrive = MakeButton("連接 Drive", StudioTheme.AccentWhite, Color.FromArgb(12, 12, 16), true);
             _btnConnectGdrive.Click += async (s, e) => await ConnectGoogleDriveAsync();
-
-            _btnMigrateGdrive = MakeButton("遷移本地上雲端", 454, 40, 138, 36, BtnNeutral, TextPrimary);
-            _btnMigrateGdrive.Font = new Font("Microsoft JhengHei UI", 9.8f);
+            _btnMigrateGdrive = MakeButton("遷移上雲端", StudioTheme.BtnNeutral, StudioTheme.TextPrimary, false);
             _btnMigrateGdrive.Click += async (s, e) => await MigrateToGdriveAsync();
-
-            _btnToggleStorage = MakeButton("本地模式", 600, 40, 102, 36, BtnNeutral, TextPrimary);
-            _btnToggleStorage.Font = new Font("Microsoft JhengHei UI", 9.8f);
+            _btnToggleStorage = MakeButton("本地模式", StudioTheme.BtnNeutral, StudioTheme.TextPrimary, false);
             _btnToggleStorage.Click += async (s, e) => await ToggleStorageModeAsync();
 
-            cardGdrive.Controls.AddRange(new Control[] { _btnConnectGdrive, _btnMigrateGdrive, _btnToggleStorage });
-            Controls.Add(cardGdrive);
-
-            // Cached Songs List Card (with clickable YouTube links!)
-            var cardSongs = MakeCard(pad, 468, w, 278);
-            cardSongs.Controls.Add(MakeSectionLabel("已快取歌曲清單（雙擊即開 YouTube 連結）", 14, 10));
-
-            _lvSongs = new ListView
+            _cardGdrive.Controls.AddRange(new Control[]
             {
-                Location = new Point(S(14), S(38)),
-                Size = new Size(S(w - 28), S(182)),
-                View = View.Details,
-                FullRowSelect = true,
-                MultiSelect = false,
-                GridLines = false,
-                BorderStyle = BorderStyle.FixedSingle,
-                BackColor = Color.FromArgb(18, 18, 18),
-                ForeColor = TextPrimary,
-                Font = new Font("Microsoft JhengHei UI", 10f),
-                SmallImageList = new ImageList { ImageSize = new Size(1, S(26)) }
+                _lblGdriveTitle, _lblGdriveStatus,
+                _btnConnectGdrive, _btnMigrateGdrive, _btnToggleStorage
+            });
+            Controls.Add(_cardGdrive);
+
+            // ---------------- Right Bottom: Live Console Logs ----------------
+            _cardLogs = MakeCard();
+            _lblLogsTitle = new Label
+            {
+                Text = "系統實時日誌",
+                Font = _fontSection,
+                ForeColor = StudioTheme.TextPrimary,
+                AutoSize = true
             };
-            _lvSongs.Columns.Add("歌名", S(290));
-            _lvSongs.Columns.Add("模式", S(84));
-            _lvSongs.Columns.Add("位置", S(76));
-            _lvSongs.Columns.Add("容量", S(84));
-            _lvSongs.Columns.Add("YouTube 連結", S(130));
-            _lvSongs.DoubleClick += (s, e) => OpenSelectedSongLink();
-            cardSongs.Controls.Add(_lvSongs);
+            _btnClearLogs = MakeButton("清除", StudioTheme.BtnNeutral, StudioTheme.TextMuted, false);
+            _btnClearLogs.Font = new Font("Microsoft JhengHei UI", 8.6f);
+            _btnClearLogs.Click += (s, e) => _txtLogs.Clear();
 
-            _btnOpenSong = MakeButton("開啟 YouTube", 14, 230, 134, 36, AccentWhite, Color.FromArgb(15, 15, 15));
-            _btnOpenSong.Font = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold);
-            _btnOpenSong.Click += (s, e) => OpenSelectedSongLink();
-
-            _btnCopyLink = MakeButton("複製連結", 156, 230, 100, 36, BtnNeutral, TextPrimary);
-            _btnCopyLink.Font = new Font("Microsoft JhengHei UI", 10f);
-            _btnCopyLink.Click += (s, e) => CopySelectedSongLink();
-
-            _btnDelSong = MakeButton("刪除此歌", 264, 230, 100, 36, Color.FromArgb(72, 28, 28), TextPrimary);
-            _btnDelSong.Font = new Font("Microsoft JhengHei UI", 10f);
-            _btnDelSong.Click += async (s, e) => await DeleteSelectedSongAsync();
-
-            _btnClearAll = MakeButton("清空全部", 372, 230, 100, 36, Color.FromArgb(72, 28, 28), TextPrimary);
-            _btnClearAll.Font = new Font("Microsoft JhengHei UI", 10f);
-            _btnClearAll.Click += async (s, e) => await ClearAllCacheAsync();
-
-            _btnToggleLogs = MakeButton("日誌 ▼", 602, 230, 100, 36, BtnNeutral, TextPrimary);
-            _btnToggleLogs.Font = new Font("Microsoft JhengHei UI", 10f);
-            _btnToggleLogs.Click += (s, e) => ToggleLogsDrawer();
-
-            cardSongs.Controls.AddRange(new Control[] { _btnOpenSong, _btnCopyLink, _btnDelSong, _btnClearAll, _btnToggleLogs });
-            Controls.Add(cardSongs);
-
-            // Bottom Row
-            var btnHideTray = MakeButton("縮小至系統列 (System Tray)", pad, 758, 516, 40, BtnNeutral, TextPrimary);
-            btnHideTray.Font = new Font("Microsoft JhengHei UI", 10f);
-            btnHideTray.Click += (s, e) => MinimizeToTray();
-            Controls.Add(btnHideTray);
-
-            var btnQuit = MakeButton("完全結束", pad + 526, 758, 190, 40, Color.FromArgb(72, 28, 28), TextPrimary);
-            btnQuit.Font = new Font("Microsoft JhengHei UI", 10f);
-            btnQuit.Click += (s, e) => QuitApplication();
-            Controls.Add(btnQuit);
-
-            // Expandable Logs
             _txtLogs = new TextBox
             {
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
-                BackColor = Color.FromArgb(10, 10, 10),
-                ForeColor = Color.FromArgb(200, 200, 200),
-                Font = new Font("Consolas", 9.5f),
-                BorderStyle = BorderStyle.FixedSingle,
-                Location = new Point(S(pad), S(812)),
-                Size = new Size(S(w), S(156)),
-                Visible = false
-            };
-            Controls.Add(_txtLogs);
-        }
-
-        private NumericUpDown MakeNum(int x, int y, int w, int min, int max, int val)
-        {
-            return new NumericUpDown
-            {
-                Location = new Point(S(x), S(y)),
-                Size = new Size(S(w), S(28)),
-                Minimum = min,
-                Maximum = max,
-                Value = val,
-                Font = new Font("Microsoft JhengHei UI", 10f),
-                BackColor = Color.FromArgb(35, 35, 35),
-                ForeColor = TextPrimary,
+                BackColor = Color.FromArgb(11, 11, 15),
+                ForeColor = Color.FromArgb(190, 196, 208),
+                Font = _fontMono,
                 BorderStyle = BorderStyle.FixedSingle
             };
-        }
+            _cardLogs.Controls.AddRange(new Control[] { _lblLogsTitle, _btnClearLogs, _txtLogs });
+            Controls.Add(_cardLogs);
 
-        private Panel MakeCard(int x, int y, int w, int h)
-        {
-            var p = new Panel { Location = new Point(S(x), S(y)), Size = new Size(S(w), S(h)), BackColor = CardDark };
-            p.Paint += (s, e) =>
+            // ---------------- Footer ----------------
+            _lblFooterHint = new Label
             {
-                using (var pen = new Pen(BorderSubtle, 1)) e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
-            };
-            return p;
-        }
-
-        private Label MakeSectionLabel(string text, int x, int y)
-        {
-            return new Label
-            {
-                Text = text,
-                ForeColor = TextMuted,
-                Font = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold),
-                Location = new Point(S(x), S(y)),
+                Text = "本機節點 127.0.0.1:18765 · 關閉視窗會縮小至系統列，不會中斷唱K",
+                Font = _fontSubtitle,
+                ForeColor = StudioTheme.TextMuted,
                 AutoSize = true
             };
+            Controls.Add(_lblFooterHint);
+
+            _btnHideTray = MakeButton("縮小至系統列", StudioTheme.BtnNeutral, StudioTheme.TextPrimary, false);
+            _btnHideTray.Click += (s, e) => MinimizeToTray();
+            Controls.Add(_btnHideTray);
+
+            _btnQuit = MakeButton("完全結束", StudioTheme.AccentRedSoft, StudioTheme.TextPrimary, true);
+            _btnQuit.Click += (s, e) => QuitApplication();
+            Controls.Add(_btnQuit);
+
+            this.Resize += (s, e) =>
+            {
+                if (WindowState != FormWindowState.Minimized) LayoutWorkspace();
+            };
+            LayoutWorkspace();
         }
 
-        private Button MakeButton(string text, int x, int y, int w, int h, Color bg, Color fg)
+        private void LayoutWorkspace()
         {
-            var btn = new Button
+            int cw = ClientSize.Width;
+            int ch = ClientSize.Height;
+            if (cw < 400 || ch < 300) return;
+
+            SuspendLayout();
+            try
             {
-                Text = text,
-                Location = new Point(S(x), S(y)),
-                Size = new Size(S(w), S(h)),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = bg,
-                ForeColor = fg,
-                Font = new Font("Microsoft JhengHei UI", 10f),
-                Cursor = Cursors.Hand
-            };
-            btn.FlatAppearance.BorderSize = 0;
-            return btn;
+                int pad = S(20);
+                int gap = S(14);
+                int innerW = cw - pad * 2;
+
+                // 1) Header Row
+                int hy = S(14);
+                _lblTitle.Location = new Point(pad, hy);
+                _lblStatusPill.SetBounds(pad + _lblTitle.PreferredWidth + S(12), hy + S(5), S(86), S(26));
+                _lblNodeSubtitle.Location = new Point(pad, hy + S(36));
+
+                int btnH = S(36);
+                int btnY = hy + S(8);
+                int bGap = S(8);
+                int wUpd = S(92);
+                int wExt = S(92);
+                int wYt = S(132);
+                int wInv = S(106);
+                int wSrv = S(128);
+                int rx = pad + innerW;
+                _btnCheckUpdate.SetBounds(rx - wUpd, btnY, wUpd, btnH); rx -= (wUpd + bGap);
+                _btnAutoUpdateExt.SetBounds(rx - wExt, btnY, wExt, btnH); rx -= (wExt + bGap);
+                _btnYoutubeAuth.SetBounds(rx - wYt, btnY, wYt, btnH); rx -= (wYt + bGap);
+                _btnManageInvites.SetBounds(rx - wInv, btnY, wInv, btnH); rx -= (wInv + bGap);
+                _btnToggleServer.SetBounds(rx - wSrv, btnY, wSrv, btnH);
+
+                // 2) 4 KPI Cards
+                int kpiY = S(78);
+                int kpiH = S(98);
+                int kpiW = (innerW - gap * 3) / 4;
+                int kpiWLast = innerW - (kpiW + gap) * 3;
+                _cardUsers.SetBounds(pad, kpiY, kpiW, kpiH);
+                _cardJobs.SetBounds(pad + (kpiW + gap), kpiY, kpiW, kpiH);
+                _cardCacheKpi.SetBounds(pad + (kpiW + gap) * 2, kpiY, kpiW, kpiH);
+                _cardVramKpi.SetBounds(pad + (kpiW + gap) * 3, kpiY, kpiWLast, kpiH);
+
+                // 3) Footer
+                int footH = S(36);
+                int footY = ch - pad - footH;
+                _btnQuit.SetBounds(pad + innerW - S(108), footY, S(108), footH);
+                _btnHideTray.SetBounds(_btnQuit.Left - S(10) - S(140), footY, S(140), footH);
+                _lblFooterHint.Location = new Point(pad, footY + S(9));
+
+                // 4) Main 2-Column Workspace
+                int workY = kpiY + kpiH + gap;
+                int workH = Math.Max(S(320), footY - gap - workY);
+                int leftW = (int)Math.Round((innerW - gap) * 0.60);
+                int rightW = innerW - gap - leftW;
+                int rightX = pad + leftW + gap;
+
+                // ---- Left Column: Live Activity (44%) + Cached Songs (56%) ----
+                int actH = Math.Max(S(200), (int)Math.Round((workH - gap) * 0.44));
+                int songsH = workH - gap - actH;
+                _cardActivity.SetBounds(pad, workY, leftW, actH);
+                _cardSongs.SetBounds(pad, workY + actH + gap, leftW, songsH);
+
+                // Inside _cardActivity
+                int cPad = S(14);
+                _lblActivityTitle.Location = new Point(cPad, S(12));
+                _lblActivityBadge.SetBounds(leftW - cPad - S(116), S(10), S(116), S(24));
+                _lvActivityHost.SetBounds(cPad, S(42), leftW - cPad * 2, Math.Max(S(80), actH - S(56)));
+                int actListW = Math.Max(S(240), _lvActivityHost.ClientSize.Width - S(22));
+                int colStatus = S(102);
+                int colSrc = S(64);
+                int colInfo = S(136);
+                int colSong = Math.Max(S(140), actListW - colStatus - colSrc - colInfo);
+                _lvActivity.Columns[0].Width = colStatus;
+                _lvActivity.Columns[1].Width = colSong;
+                _lvActivity.Columns[2].Width = colSrc;
+                _lvActivity.Columns[3].Width = colInfo;
+
+                // Inside _cardSongs
+                _lblSongsTitle.Location = new Point(cPad, S(13));
+                int filterW = S(186);
+                _txtSongFilter.SetBounds(leftW - cPad - filterW, S(10), filterW, S(26));
+                _lblSongsCount.SetBounds(_txtSongFilter.Left - S(130), S(12), S(122), S(22));
+
+                int songBtnH = S(34);
+                int songBtnY = songsH - cPad - songBtnH;
+                _lvSongsHost.SetBounds(cPad, S(44), leftW - cPad * 2, Math.Max(S(80), songBtnY - S(10) - S(44)));
+                int songListW = Math.Max(S(240), _lvSongsHost.ClientSize.Width - S(22));
+                int scLoc = S(72);
+                int scSize = S(76);
+                int scId = S(112);
+                int scTitle = Math.Max(S(150), songListW - scLoc - scSize - scId);
+                _lvSongs.Columns[0].Width = scTitle;
+                _lvSongs.Columns[1].Width = scLoc;
+                _lvSongs.Columns[2].Width = scSize;
+                _lvSongs.Columns[3].Width = scId;
+
+                int sbGap = S(8);
+                int sbX = cPad;
+                _btnOpenSong.SetBounds(sbX, songBtnY, S(128), songBtnH); sbX += S(128) + sbGap;
+                _btnCopyLink.SetBounds(sbX, songBtnY, S(94), songBtnH); sbX += S(94) + sbGap;
+                _btnDelSong.SetBounds(sbX, songBtnY, S(94), songBtnH); sbX += S(94) + sbGap;
+                _btnClearAll.SetBounds(sbX, songBtnY, S(94), songBtnH);
+
+                // ---- Right Column: Overload (208px) + GDrive (116px) + Live Logs (Remaining) ----
+                int ovH = S(208);
+                int gdH = S(116);
+                int logH = Math.Max(S(110), workH - ovH - gdH - gap * 2);
+                _cardOverload.SetBounds(rightX, workY, rightW, ovH);
+                _cardGdrive.SetBounds(rightX, workY + ovH + gap, rightW, gdH);
+                _cardLogs.SetBounds(rightX, workY + ovH + gdH + gap * 2, rightW, logH);
+
+                // Inside _cardOverload
+                int rInner = rightW - cPad * 2;
+                _lblOverloadTitle.Location = new Point(cPad, S(12));
+                int mGap = S(8);
+                int mBtnW = (rInner - mGap * 2) / 3;
+                int mBtnWLast = rInner - (mBtnW + mGap) * 2;
+                _btnAuto.SetBounds(cPad, S(40), mBtnW, S(34));
+                _btnGpu.SetBounds(cPad + mBtnW + mGap, S(40), mBtnW, S(34));
+                _btnCpu.SetBounds(cPad + (mBtnW + mGap) * 2, S(40), mBtnWLast, S(34));
+                _btnPauseNew.SetBounds(cPad, S(82), rInner, S(34));
+
+                // 2x2 numeric grid
+                int halfW = (rInner - S(14)) / 2;
+                int col2X = cPad + halfW + S(14);
+                int numW = S(66);
+                int row1Y = S(126);
+                int row2Y = S(158);
+                _lblQCap.Location = new Point(cPad, row1Y + S(3));
+                _numMaxQueue.SetBounds(cPad + halfW - numW, row1Y, numW, S(25));
+                _lblRateCap.Location = new Point(col2X, row1Y + S(3));
+                _numRateLimit.SetBounds(col2X + halfW - numW, row1Y, numW, S(25));
+
+                _lblClientCap.Location = new Point(cPad, row2Y + S(3));
+                _numMaxClients.SetBounds(cPad + halfW - numW, row2Y, numW, S(25));
+                _lblDurCap.Location = new Point(col2X, row2Y + S(3));
+                _numMaxDurationMin.SetBounds(col2X + halfW - numW, row2Y, numW, S(25));
+
+                // Apply button sits cleanly in top-right of Overload header
+                _btnApplyLimits.SetBounds(rightW - cPad - S(126), S(8), S(126), S(26));
+                _btnApplyLimits.Font = new Font("Microsoft JhengHei UI", 8.8f, FontStyle.Bold);
+
+                // Inside _cardGdrive
+                _lblGdriveTitle.Location = new Point(cPad, S(12));
+                _lblGdriveStatus.SetBounds(cPad, S(38), rInner, S(22));
+                int gBtnW = (rInner - mGap * 2) / 3;
+                int gBtnWLast = rInner - (gBtnW + mGap) * 2;
+                _btnConnectGdrive.SetBounds(cPad, S(68), gBtnW, S(34));
+                _btnMigrateGdrive.SetBounds(cPad + gBtnW + mGap, S(68), gBtnW, S(34));
+                _btnToggleStorage.SetBounds(cPad + (gBtnW + mGap) * 2, S(68), gBtnWLast, S(34));
+
+                // Inside _cardLogs
+                _lblLogsTitle.Location = new Point(cPad, S(12));
+                _btnClearLogs.SetBounds(rightW - cPad - S(62), S(9), S(62), S(24));
+                _txtLogs.SetBounds(cPad, S(40), rInner, Math.Max(S(50), logH - S(54)));
+            }
+            finally
+            {
+                ResumeLayout(true);
+            }
         }
 
         private void BuildTray()
@@ -704,14 +1151,6 @@ namespace YtKaraokeTray
             });
         }
 
-        private void ToggleLogsDrawer()
-        {
-            _logsExpanded = !_logsExpanded;
-            _txtLogs.Visible = _logsExpanded;
-            _btnToggleLogs.Text = _logsExpanded ? "日誌 ▲" : "日誌 ▼";
-            ClientSize = new Size(ClientSize.Width, _logsExpanded ? S(984) : S(816));
-        }
-
         private void AppendLog(string line)
         {
             if (string.IsNullOrEmpty(line) || IsDisposed || !IsHandleCreated) return;
@@ -720,7 +1159,7 @@ namespace YtKaraokeTray
                 BeginInvoke((Action)(() =>
                 {
                     if (IsDisposed) return;
-                    if (_txtLogs.TextLength > 20000) _txtLogs.Text = _txtLogs.Text.Substring(_txtLogs.TextLength - 12000);
+                    if (_txtLogs.TextLength > 24000) _txtLogs.Text = _txtLogs.Text.Substring(_txtLogs.TextLength - 14000);
                     _txtLogs.AppendText(line + Environment.NewLine);
                 }));
             }
@@ -835,7 +1274,6 @@ namespace YtKaraokeTray
             {
                 _starting = false;
 
-                // 1) Ask any running backend (even if launched externally) to shut down cleanly via admin token
                 try
                 {
                     var req = (HttpWebRequest)WebRequest.Create(ApiBase + "/api/admin/shutdown");
@@ -850,7 +1288,6 @@ namespace YtKaraokeTray
                 }
                 catch { }
 
-                // 2) Terminate tracked child process tree if TrayApp spawned it
                 if (_backendProcess != null)
                 {
                     try
@@ -865,7 +1302,6 @@ namespace YtKaraokeTray
                     }
                 }
 
-                // 3) Structural fallback: if an externally-started/orphan python backend still holds port 18765, terminate it cleanly
                 foreach (int pid in FindListeningPidsOnPort(18765))
                 {
                     try
@@ -917,12 +1353,18 @@ namespace YtKaraokeTray
 
                 int activeClients = GetInt(h, "active_clients");
                 int activeSinging = GetInt(h, "active_singing");
+                int uniqueUsers = GetInt(h, "unique_users", activeClients);
+                int gwClients = GetInt(h, "gateway_clients");
+                int localClients = GetInt(h, "local_clients");
+                int roomCount = GetInt(h, "room_count");
+                bool gwOnline = GetBool(h, "gateway_online");
                 int queueCount = GetInt(h, "queue_count");
                 int cacheCount = GetInt(h, "cache_count");
                 double localMb = GetDbl(h, "local_cache_mb");
                 double gdriveMb = GetDbl(h, "gdrive_cache_mb");
                 double freeVram = GetDbl(h, "vram_free_mb");
                 double totalVram = GetDbl(h, "vram_total_mb");
+                string gpuName = GetStr(h, "gpu_name", "");
 
                 if (!_limitsInitialized)
                 {
@@ -933,24 +1375,41 @@ namespace YtKaraokeTray
                     _numMaxDurationMin.Value = Math.Max(1, Math.Min(180, GetInt(h, "max_video_duration_min", 15)));
                 }
 
-                _lblStatusPill.Text = "運行中";
-                _lblStatusPill.BackColor = AccentGreen;
+                _lblStatusPill.Text = "● 運行中";
+                _lblStatusPill.BackColor = StudioTheme.AccentGreen;
+                _lblStatusPill.ForeColor = Color.White;
+                string shortGpu = string.IsNullOrEmpty(gpuName) ? "CPU 模式" : gpuName.Replace("NVIDIA GeForce ", "");
+                _lblNodeSubtitle.Text = string.Format(
+                    "{0} · NAS 公網遙測：{1}",
+                    shortGpu,
+                    gwOnline ? "已同步" : "等待 NAS 連線"
+                );
+
                 _btnToggleServer.Text = "停止唱K 服務";
-                _btnToggleServer.BackColor = AccentRed;
+                _btnToggleServer.BackColor = StudioTheme.AccentRed;
                 _btnToggleServer.ForeColor = Color.White;
                 _trayToggleItem.Text = "停止唱K 服務";
                 _trayIcon.Icon = _iconRunning;
 
-                _lblUsersNum.Text = activeClients + " 人";
-                _lblUsersSub.Text = string.Format("{0} 唱K · 排隊 {1}", activeSinging, queueCount);
+                _lblUsersNum.Text = (uniqueUsers > 0 && uniqueUsers != activeClients)
+                    ? string.Format("{0} 人 ({1} 連線)", uniqueUsers, activeClients)
+                    : string.Format("{0} 人", activeClients);
+                _lblUsersSub.Text = string.Format("{0} 唱K · 公網 {1} / 本機 {2}", activeSinging, gwClients, localClients);
+
+                _lblJobsNum.Text = (queueCount > 0 || roomCount > 0)
+                    ? string.Format("{0} 排隊 · {1} K房", queueCount, roomCount)
+                    : "待機中";
+                _lblJobsSub.Text = _pauseNewJobs ? "已暫停新歌拆軌" : "接受新歌拆軌中";
 
                 _lblCacheNum.Text = cacheCount + " 首";
                 _lblCacheSub.Text = _gdriveConnected
-                    ? string.Format("GDrive {0:F0}MB · 本地 {1:F0}MB", gdriveMb, localMb)
+                    ? string.Format("GDrive {0:F2} GB · 本地 {1:F0} MB", gdriveMb / 1024.0, localMb)
                     : string.Format("本地 {0:F1} MB", localMb);
 
                 _lblVramNum.Text = totalVram > 0 ? string.Format("{0:F1} GB", freeVram / 1024.0) : "CPU";
-                _lblVramSub.Text = totalVram > 0 ? string.Format("總計 {0:F0} GB · 主服務 0 MB", totalVram / 1024.0) : "無 CUDA 顯卡";
+                _lblVramSub.Text = totalVram > 0
+                    ? string.Format("可用 / {0:F0} GB · 主服務 0 MB", totalVram / 1024.0)
+                    : "無 CUDA 顯卡";
 
                 bool migRunning = GetBool(h, "migration_running");
                 string migMsg = GetStr(h, "migration_message", "");
@@ -958,36 +1417,44 @@ namespace YtKaraokeTray
                 if (migRunning)
                 {
                     _lblGdriveStatus.Text = string.IsNullOrEmpty(migMsg) ? "正在遷移上 Google Drive..." : migMsg;
-                    _lblGdriveStatus.ForeColor = Color.FromArgb(250, 204, 21);
+                    _lblGdriveStatus.ForeColor = StudioTheme.AccentAmberBright;
                     _btnMigrateGdrive.Enabled = false;
                     _btnMigrateGdrive.Text = "遷移中...";
                 }
                 else
                 {
                     _lblGdriveStatus.Text = _gdriveConnected
-                        ? (_storageMode == "gdrive" ? "Google Drive：雲端模式 (0 本地)" : "Google Drive：已連接")
-                        : "Google Drive：未連接";
-                    _lblGdriveStatus.ForeColor = _gdriveConnected ? Color.FromArgb(74, 222, 128) : TextMuted;
+                        ? (_storageMode == "gdrive" ? "雲端模式已啟用（0 本地佔用）" : "Google Drive 已連接（本地優先）")
+                        : "Google Drive 未連接";
+                    _lblGdriveStatus.ForeColor = _gdriveConnected ? StudioTheme.AccentGreenBright : StudioTheme.TextMuted;
                     _btnMigrateGdrive.Enabled = _gdriveConnected && localMb > 0;
-                    _btnMigrateGdrive.Text = localMb > 0 ? "遷移本地上雲端" : "已全部上雲端";
+                    _btnMigrateGdrive.Text = localMb > 0 ? "遷移上雲端" : "已全部上雲端";
                 }
-                _btnConnectGdrive.Text = _gdriveConnected ? "重新同步 Drive" : "連接 Google Drive";
+                _btnConnectGdrive.Text = _gdriveConnected ? "重新同步 Drive" : "連接 Drive";
                 _btnToggleStorage.Enabled = _gdriveConnected;
                 _btnToggleStorage.Text = _storageMode == "gdrive" ? "雲端模式" : "本地模式";
 
                 _btnPauseNew.Text = _pauseNewJobs ? "已暫停新拆歌（僅播快取）" : "接受新歌拆軌中";
-                _btnPauseNew.BackColor = _pauseNewJobs ? AccentAmber : AccentGreen;
+                _btnPauseNew.BackColor = _pauseNewJobs ? StudioTheme.AccentAmber : StudioTheme.AccentGreen;
                 _trayPauseItem.Text = _pauseNewJobs ? "恢復接受新歌拆軌" : "暫停新歌拆軌（僅播快取）";
 
-                _trayStatsItem.Text = string.Format("連線：{0} 人 | 排隊：{1} | 快取：{2} 首", activeClients, queueCount, cacheCount);
-                SetTrayText(string.Format("YouTube 唱K — 連線 {0} 人 | 快取 {1} 首", activeClients, cacheCount));
+                _trayStatsItem.Text = string.Format("連線：{0} 人 | 唱K：{1} | 快取：{2} 首", activeClients, activeSinging, cacheCount);
+                SetTrayText(string.Format("YouTube 唱K — {0} 人在線 · {1} 唱K · {2} 首", activeClients, activeSinging, cacheCount));
                 UpdateModeButtons();
 
-                // Refresh cached songs list ONLY when catalog_version changes (zero wasted polling at 10,000+ songs!)
+                // Poll rich live activity feed (who is singing what, active AI jobs, Party Rooms)
+                string actRaw = await HttpRequestAsync("GET", "/api/admin/activity", null, 2000, true);
+                if (actRaw != null && actRaw != _lastActivitySig)
+                {
+                    _lastActivitySig = actRaw;
+                    PopulateActivityList(actRaw);
+                }
+
+                // Refresh cached songs list ONLY when catalog_version changes
                 string catVer = GetStr(h, "catalog_version", "");
                 if (string.IsNullOrEmpty(_lastCatalogVersion) || string.IsNullOrEmpty(catVer) || catVer != _lastCatalogVersion)
                 {
-                    string cacheRaw = await HttpRequestAsync("GET", "/api/cache?limit=250", null, 3000, false);
+                    string cacheRaw = await HttpRequestAsync("GET", "/api/cache?limit=500", null, 3000, false);
                     if (cacheRaw != null)
                     {
                         _lastCatalogVersion = catVer;
@@ -1006,19 +1473,166 @@ namespace YtKaraokeTray
             }
         }
 
+        private void PopulateActivityList(string actRaw)
+        {
+            try
+            {
+                var doc = _json.Deserialize<Dictionary<string, object>>(actRaw);
+                if (doc == null) return;
+
+                var jobs = doc.ContainsKey("jobs") ? doc["jobs"] as ArrayList : null;
+                var rooms = doc.ContainsKey("rooms") ? doc["rooms"] as ArrayList : null;
+                var sessions = doc.ContainsKey("sessions") ? doc["sessions"] as ArrayList : null;
+
+                int singingCnt = GetInt(doc, "active_singing");
+                int jobCnt = jobs != null ? jobs.Count : 0;
+                int roomCnt = rooms != null ? rooms.Count : 0;
+
+                if (singingCnt > 0 || jobCnt > 0 || roomCnt > 0)
+                {
+                    var parts = new List<string>();
+                    if (singingCnt > 0) parts.Add(singingCnt + " 唱緊");
+                    if (jobCnt > 0) parts.Add(jobCnt + " 任務");
+                    if (roomCnt > 0) parts.Add(roomCnt + " K房");
+                    _lblActivityBadge.Text = string.Join(" · ", parts);
+                    _lblActivityBadge.ForeColor = StudioTheme.AccentGreenBright;
+                    _lblActivityBadge.BackColor = Color.FromArgb(20, 48, 32);
+                }
+                else
+                {
+                    _lblActivityBadge.Text = "目前待機";
+                    _lblActivityBadge.ForeColor = StudioTheme.TextMuted;
+                    _lblActivityBadge.BackColor = StudioTheme.SurfaceBg;
+                }
+
+                _lvActivity.BeginUpdate();
+                _lvActivity.Items.Clear();
+
+                // 1) Active Separation & Lyrics Jobs first
+                if (jobs != null)
+                {
+                    foreach (var obj in jobs)
+                    {
+                        var j = obj as Dictionary<string, object>;
+                        if (j == null) continue;
+                        string kind = GetStr(j, "kind", "separate");
+                        string vid = GetStr(j, "video_id", "");
+                        string title = GetStr(j, "title", vid);
+                        int prog = GetInt(j, "progress", 0);
+                        string stage = GetStr(j, "stage_text", "處理中");
+                        string statusLabel = kind == "lyrics"
+                            ? string.Format("♪ 歌詞 {0}%", prog)
+                            : string.Format("⚙ 拆軌 {0}%", prog);
+
+                        var lvi = new ListViewItem(statusLabel);
+                        lvi.ForeColor = StudioTheme.AccentSky;
+                        lvi.Font = _fontListBold;
+                        lvi.SubItems.Add(title);
+                        lvi.SubItems.Add("AI 引擎");
+                        lvi.SubItems.Add(stage);
+                        lvi.SubItems[2].ForeColor = StudioTheme.TextMuted;
+                        lvi.SubItems[3].ForeColor = StudioTheme.AccentSky;
+                        lvi.Tag = vid;
+                        _lvActivity.Items.Add(lvi);
+                    }
+                }
+
+                // 2) Active Party Rooms
+                if (rooms != null)
+                {
+                    foreach (var obj in rooms)
+                    {
+                        var r = obj as Dictionary<string, object>;
+                        if (r == null) continue;
+                        string code = GetStr(r, "code", "");
+                        string src = GetStr(r, "source", "本機");
+                        string curTitle = GetStr(r, "current_title", "");
+                        string curVid = GetStr(r, "current_video_id", "");
+                        int peers = GetInt(r, "peer_count", 0);
+                        int qlen = GetInt(r, "queue_len", 0);
+                        string fmtCode = code.Length == 6 ? (code.Substring(0, 3) + " " + code.Substring(3)) : code;
+                        string desc = string.IsNullOrEmpty(curTitle)
+                            ? string.Format("K 房 {0}（待機點歌中）", fmtCode)
+                            : string.Format("K 房 {0} · {1}", fmtCode, curTitle);
+
+                        var lvi = new ListViewItem("● K 房");
+                        lvi.ForeColor = StudioTheme.AccentViolet;
+                        lvi.Font = _fontListBold;
+                        lvi.SubItems.Add(desc);
+                        lvi.SubItems.Add(src);
+                        lvi.SubItems.Add(string.Format("{0} 人在房 · 排隊 {1}", peers, qlen));
+                        lvi.SubItems[2].ForeColor = StudioTheme.TextMuted;
+                        lvi.SubItems[3].ForeColor = StudioTheme.TextSecondary;
+                        lvi.Tag = curVid;
+                        _lvActivity.Items.Add(lvi);
+                    }
+                }
+
+                // 3) Live Singing / Browsing Sessions
+                if (sessions != null)
+                {
+                    foreach (var obj in sessions)
+                    {
+                        var s = obj as Dictionary<string, object>;
+                        if (s == null) continue;
+                        bool singing = GetBool(s, "singing");
+                        string vid = GetStr(s, "video_id", "");
+                        string title = GetStr(s, "title", "");
+                        string src = GetStr(s, "source", "本機");
+                        string ipMasked = GetStr(s, "ip_masked", "");
+                        int idleSec = GetInt(s, "idle_sec", 0);
+
+                        string displaySong = !string.IsNullOrEmpty(title)
+                            ? title
+                            : (!string.IsNullOrEmpty(vid) ? ("YouTube: " + vid) : "瀏覽歌庫 / 首頁中");
+                        string statusTxt = singing ? "● 唱緊 K" : "○ 在線中";
+                        string detailTxt = string.IsNullOrEmpty(ipMasked)
+                            ? (idleSec <= 5 ? "剛剛活躍" : (idleSec + " 秒前"))
+                            : string.Format("{0} · {1}s", ipMasked, idleSec);
+
+                        var lvi = new ListViewItem(statusTxt);
+                        lvi.ForeColor = singing ? StudioTheme.AccentGreenBright : StudioTheme.TextMuted;
+                        if (singing) lvi.Font = _fontListBold;
+                        lvi.SubItems.Add(displaySong);
+                        lvi.SubItems.Add(src);
+                        lvi.SubItems.Add(detailTxt);
+                        lvi.SubItems[1].ForeColor = singing ? StudioTheme.TextPrimary : StudioTheme.TextSecondary;
+                        lvi.SubItems[2].ForeColor = src == "公網" ? StudioTheme.AccentSky : StudioTheme.TextMuted;
+                        lvi.SubItems[3].ForeColor = StudioTheme.TextMuted;
+                        lvi.Tag = vid;
+                        _lvActivity.Items.Add(lvi);
+                    }
+                }
+
+                if (_lvActivity.Items.Count == 0)
+                {
+                    var empty = new ListViewItem("—");
+                    empty.ForeColor = StudioTheme.TextMuted;
+                    empty.SubItems.Add("目前無人唱緊歌，亦無進行中任務（有新連線會即時顯示）");
+                    empty.SubItems.Add("待機");
+                    empty.SubItems.Add("每 2.5 秒更新");
+                    empty.SubItems[1].ForeColor = StudioTheme.TextMuted;
+                    empty.SubItems[2].ForeColor = StudioTheme.TextMuted;
+                    empty.SubItems[3].ForeColor = StudioTheme.TextMuted;
+                    empty.Tag = "";
+                    _lvActivity.Items.Add(empty);
+                }
+
+                _lvActivity.EndUpdate();
+            }
+            catch { }
+        }
+
         private void PopulateSongsList(string cacheRaw)
         {
             try
             {
                 var doc = _json.Deserialize<Dictionary<string, object>>(cacheRaw);
                 if (doc == null || !doc.ContainsKey("items")) return;
-                var items = doc["items"] as System.Collections.ArrayList;
+                var items = doc["items"] as ArrayList;
                 if (items == null) return;
 
-                string prevKey = _lvSongs.SelectedItems.Count > 0 ? Convert.ToString(_lvSongs.SelectedItems[0].Tag) : null;
-                _lvSongs.BeginUpdate();
-                _lvSongs.Items.Clear();
-
+                var list = new List<SongEntry>(items.Count);
                 foreach (var obj in items)
                 {
                     var d = obj as Dictionary<string, object>;
@@ -1029,23 +1643,65 @@ namespace YtKaraokeTray
                     string storage = GetStr(d, "storage", "local");
                     double sizeMb = GetDbl(d, "size_mb");
                     string url = GetStr(d, "url", "https://www.youtube.com/watch?v=" + vid);
-
-                    var lvi = new ListViewItem(title);
-                    lvi.SubItems.Add(mode == "pure" ? "純伴奏" : "保留和音");
-                    lvi.SubItems.Add(storage == "gdrive" ? "GDrive" : "本地");
-                    lvi.SubItems.Add(string.Format("{0:F1} MB", sizeMb));
-                    lvi.SubItems.Add(url);
-                    lvi.Tag = vid + "|" + mode + "|" + url;
-                    _lvSongs.Items.Add(lvi);
-
-                    if (prevKey != null && Convert.ToString(lvi.Tag) == prevKey)
+                    list.Add(new SongEntry
                     {
-                        lvi.Selected = true;
-                    }
+                        VideoId = vid,
+                        Mode = mode,
+                        Title = title,
+                        Storage = storage,
+                        SizeMb = sizeMb,
+                        Url = url
+                    });
                 }
-                _lvSongs.EndUpdate();
+                _allCachedSongs = list;
+                RenderFilteredSongs();
             }
             catch { }
+        }
+
+        private void RenderFilteredSongs()
+        {
+            string q = (_txtSongFilter != null ? _txtSongFilter.Text : "") ?? "";
+            q = q.Trim();
+
+            string prevKey = _lvSongs.SelectedItems.Count > 0 ? Convert.ToString(_lvSongs.SelectedItems[0].Tag) : null;
+            _lvSongs.BeginUpdate();
+            _lvSongs.Items.Clear();
+
+            int shown = 0;
+            foreach (var s in _allCachedSongs)
+            {
+                if (!string.IsNullOrEmpty(q))
+                {
+                    bool match = (s.Title != null && s.Title.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                              || (s.VideoId != null && s.VideoId.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
+                    if (!match) continue;
+                }
+                var lvi = new ListViewItem(s.Title);
+                lvi.ForeColor = StudioTheme.TextPrimary;
+                lvi.SubItems.Add(s.Storage == "gdrive" ? "GDrive" : "本地");
+                lvi.SubItems.Add(string.Format("{0:F1} MB", s.SizeMb));
+                lvi.SubItems.Add(s.VideoId);
+                lvi.SubItems[1].ForeColor = s.Storage == "gdrive" ? StudioTheme.AccentGreenBright : StudioTheme.AccentAmberBright;
+                lvi.SubItems[2].ForeColor = StudioTheme.TextMuted;
+                lvi.SubItems[3].ForeColor = StudioTheme.TextMuted;
+                lvi.Tag = s.VideoId + "|" + s.Mode + "|" + s.Url;
+                _lvSongs.Items.Add(lvi);
+                shown++;
+
+                if (prevKey != null && Convert.ToString(lvi.Tag) == prevKey)
+                {
+                    lvi.Selected = true;
+                }
+            }
+            _lvSongs.EndUpdate();
+
+            if (_lblSongsCount != null)
+            {
+                _lblSongsCount.Text = string.IsNullOrEmpty(q)
+                    ? string.Format("共 {0} 首 · 搜尋:", _allCachedSongs.Count)
+                    : string.Format("符合 {0}/{1} 首:", shown, _allCachedSongs.Count);
+            }
         }
 
         private void UpdateOfflineUI()
@@ -1058,10 +1714,11 @@ namespace YtKaraokeTray
             }
             if (_starting)
             {
-                _lblStatusPill.Text = "啟動中";
-                _lblStatusPill.BackColor = AccentAmber;
-                _btnToggleServer.Text = "啟動中（點擊取消）";
-                _btnToggleServer.BackColor = AccentAmber;
+                _lblStatusPill.Text = "● 啟動中";
+                _lblStatusPill.BackColor = StudioTheme.AccentAmber;
+                _lblNodeSubtitle.Text = "正在啟動本機 AI 後端服務...";
+                _btnToggleServer.Text = "取消啟動";
+                _btnToggleServer.BackColor = StudioTheme.AccentAmber;
                 _btnToggleServer.ForeColor = Color.White;
                 _trayToggleItem.Text = "取消啟動";
                 _trayIcon.Icon = _iconStopped;
@@ -1069,15 +1726,18 @@ namespace YtKaraokeTray
             }
             else
             {
-                _lblStatusPill.Text = "已停止";
-                _lblStatusPill.BackColor = BtnNeutral;
+                _lblStatusPill.Text = "● 已停止";
+                _lblStatusPill.BackColor = StudioTheme.BtnNeutral;
+                _lblNodeSubtitle.Text = "本機 AI 引擎已停止（NAS 歌庫仍 24/7 運作）";
                 _btnToggleServer.Text = "啟動唱K 服務";
-                _btnToggleServer.BackColor = AccentWhite;
-                _btnToggleServer.ForeColor = Color.FromArgb(15, 15, 15);
+                _btnToggleServer.BackColor = StudioTheme.AccentWhite;
+                _btnToggleServer.ForeColor = Color.FromArgb(12, 12, 16);
                 _trayToggleItem.Text = "啟動唱K 服務";
                 _trayIcon.Icon = _iconStopped;
                 _lblUsersNum.Text = "0 人";
                 _lblUsersSub.Text = "服務已停止";
+                _lblJobsNum.Text = "已停止";
+                _lblJobsSub.Text = "點擊啟動恢復 AI 拆軌";
                 _trayStatsItem.Text = "服務已停止";
                 SetTrayText("YouTube 唱K — 已停止");
             }
@@ -1089,15 +1749,15 @@ namespace YtKaraokeTray
             SetModeBtnStyle(_btnAuto, _deviceMode == "auto");
             SetModeBtnStyle(_btnGpu, _deviceMode == "gpu");
             SetModeBtnStyle(_btnCpu, _deviceMode == "cpu");
-            _trayModeAuto.Checked = _deviceMode == "auto";
-            _trayModeGpu.Checked = _deviceMode == "gpu";
-            _trayModeCpu.Checked = _deviceMode == "cpu";
+            if (_trayModeAuto != null) _trayModeAuto.Checked = _deviceMode == "auto";
+            if (_trayModeGpu != null) _trayModeGpu.Checked = _deviceMode == "gpu";
+            if (_trayModeCpu != null) _trayModeCpu.Checked = _deviceMode == "cpu";
         }
 
         private void SetModeBtnStyle(Button btn, bool selected)
         {
-            btn.BackColor = selected ? AccentWhite : BtnNeutral;
-            btn.ForeColor = selected ? Color.FromArgb(15, 15, 15) : TextPrimary;
+            btn.BackColor = selected ? StudioTheme.AccentWhite : StudioTheme.BtnNeutral;
+            btn.ForeColor = selected ? Color.FromArgb(12, 12, 16) : StudioTheme.TextPrimary;
             btn.Font = selected ? _fontModeActive : _fontModeNormal;
         }
 
@@ -1148,12 +1808,12 @@ namespace YtKaraokeTray
                 return;
             }
             _btnAutoUpdateExt.Enabled = false;
-            _btnAutoUpdateExt.Text = "正在通知 Chrome 自動更新...";
+            _btnAutoUpdateExt.Text = "通知中...";
             string resp = await HttpRequestAsync("POST", "/api/admin/reload-extension", "{}", 3000, true);
             await Task.Delay(1200);
-            _btnAutoUpdateExt.Text = resp != null ? "已觸發自動更新 ✓" : "更新失敗";
+            _btnAutoUpdateExt.Text = resp != null ? "已更新 ✓" : "更新失敗";
             await Task.Delay(1500);
-            _btnAutoUpdateExt.Text = "更新 Chrome 插件";
+            _btnAutoUpdateExt.Text = "更新插件";
             _btnAutoUpdateExt.Enabled = true;
         }
 
@@ -1285,7 +1945,7 @@ namespace YtKaraokeTray
                 if (_lblStatusPill != null && !IsDisposed)
                 {
                     _lblStatusPill.Text = "更新檢查";
-                    _lblStatusPill.BackColor = BtnNeutral;
+                    _lblStatusPill.BackColor = StudioTheme.BtnNeutral;
                 }
                 if (_btnCheckUpdate != null && !IsDisposed) _btnCheckUpdate.Enabled = false;
                 AppendLog("[Update] Checking GitHub (origin/main) before starting backend...");
@@ -1317,7 +1977,7 @@ namespace YtKaraokeTray
             if (_btnCheckUpdate != null && !IsDisposed)
             {
                 _btnCheckUpdate.Enabled = false;
-                _btnCheckUpdate.Text = "拉取更新中...";
+                _btnCheckUpdate.Text = "拉取中...";
             }
             try
             {
@@ -1333,7 +1993,7 @@ namespace YtKaraokeTray
                 if (!res.Updated)
                 {
                     AppendLog("[Update] Already on latest commit (" + res.AfterSha + ").");
-                    if (_btnCheckUpdate != null && !IsDisposed) _btnCheckUpdate.Text = "已是最新版 ✓";
+                    if (_btnCheckUpdate != null && !IsDisposed) _btnCheckUpdate.Text = "最新版 ✓";
                     await Task.Delay(1800);
                     return;
                 }
@@ -1342,7 +2002,6 @@ namespace YtKaraokeTray
                 bool shouldRestart = _backendOnline || _starting;
                 if (shouldRestart)
                 {
-                    // Respect active singing before restarting the local PC backend
                     int activeSinging = 0;
                     int queueCount = 0;
                     try
@@ -1370,13 +2029,13 @@ namespace YtKaraokeTray
                         );
                         if (dr != DialogResult.Yes)
                         {
-                            if (_btnCheckUpdate != null && !IsDisposed) _btnCheckUpdate.Text = "已拉取・待重啟";
+                            if (_btnCheckUpdate != null && !IsDisposed) _btnCheckUpdate.Text = "待重啟";
                             await Task.Delay(2000);
                             return;
                         }
                     }
 
-                    if (_btnCheckUpdate != null && !IsDisposed) _btnCheckUpdate.Text = "重啟後端中...";
+                    if (_btnCheckUpdate != null && !IsDisposed) _btnCheckUpdate.Text = "重啟中...";
                     await Task.Run(() => StopBackend());
                     await Task.Delay(500);
                     StartBackend();
@@ -1414,7 +2073,7 @@ namespace YtKaraokeTray
                 _updateInFlight = false;
                 if (_btnCheckUpdate != null && !IsDisposed)
                 {
-                    _btnCheckUpdate.Text = "檢查 GitHub 更新";
+                    _btnCheckUpdate.Text = "檢查更新";
                     _btnCheckUpdate.Enabled = true;
                 }
             }
@@ -1441,8 +2100,9 @@ namespace YtKaraokeTray
             if (_btnYoutubeAuth == null || IsDisposed) return;
             bool hasCookies = File.Exists(Path.Combine(FirefoxProfileDir, "cookies.sqlite"))
                            || File.Exists(Path.Combine(BackendDir, "cookies.txt"));
-            _btnYoutubeAuth.Text = hasCookies ? "YouTube 已驗證 ✓" : "YouTube 登入驗證";
-            _btnYoutubeAuth.BackColor = hasCookies ? Color.FromArgb(26, 78, 46) : BtnNeutral;
+            _btnYoutubeAuth.Text = hasCookies ? "YouTube 已驗證 ✓" : "YouTube 驗證";
+            _btnYoutubeAuth.BackColor = hasCookies ? Color.FromArgb(20, 68, 40) : StudioTheme.BtnNeutral;
+            _btnYoutubeAuth.ForeColor = hasCookies ? StudioTheme.AccentGreenBright : StudioTheme.TextPrimary;
         }
 
         private async Task OpenYouTubeFirefoxAuthAsync()
@@ -1457,7 +2117,7 @@ namespace YtKaraokeTray
             {
                 Directory.CreateDirectory(FirefoxProfileDir);
                 _btnYoutubeAuth.Enabled = false;
-                _btnYoutubeAuth.Text = "登入完請關閉 Firefox...";
+                _btnYoutubeAuth.Text = "登入完請關閉...";
 
                 await Task.Run(() =>
                 {
@@ -1519,13 +2179,12 @@ namespace YtKaraokeTray
 
             string rclone = FindRcloneExe();
             _btnConnectGdrive.Enabled = false;
-            _btnConnectGdrive.Text = "請喺瀏覽器授權...";
+            _btnConnectGdrive.Text = "授權中...";
 
             await Task.Run(() =>
             {
                 try
                 {
-                    // Least-privilege scope=drive.file: can ONLY access files created by YT Karaoke!
                     var p = Process.Start(new ProcessStartInfo
                     {
                         FileName = rclone,
@@ -1569,9 +2228,9 @@ namespace YtKaraokeTray
             string resp = await HttpRequestAsync("POST", "/api/admin/gdrive/migrate", "{}", 10000, true);
             if (resp == null)
             {
-                MessageBox.Show("啟動遷移失敗，請打開「日誌」查看原因。", "錯誤", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("啟動遷移失敗，請查看右側「系統實時日誌」。", "錯誤", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 _btnMigrateGdrive.Enabled = true;
-                _btnMigrateGdrive.Text = "遷移本地上雲端";
+                _btnMigrateGdrive.Text = "遷移上雲端";
                 return;
             }
             _lastCacheSig = ""; _lastCatalogVersion = "";
@@ -1594,13 +2253,26 @@ namespace YtKaraokeTray
             return tag.Split('|');
         }
 
+        private void OpenSafeYouTubeUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return;
+            if (!Regex.IsMatch(url, @"^https://www\.youtube\.com/watch\?v=[A-Za-z0-9_-]{11}$")) return;
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+        }
+
+        private void OpenSelectedActivityLink()
+        {
+            if (_lvActivity.SelectedItems.Count == 0) return;
+            string vid = Convert.ToString(_lvActivity.SelectedItems[0].Tag) ?? "";
+            if (!Regex.IsMatch(vid, @"^[A-Za-z0-9_-]{11}$")) return;
+            OpenSafeYouTubeUrl("https://www.youtube.com/watch?v=" + vid);
+        }
+
         private void OpenSelectedSongLink()
         {
             var parts = GetSelectedSongParts();
             if (parts == null || parts.Length < 3) return;
-            string url = parts[2] ?? "";
-            if (!Regex.IsMatch(url, @"^https://www\.youtube\.com/watch\?v=[A-Za-z0-9_-]{11}$")) return;
-            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+            OpenSafeYouTubeUrl(parts[2] ?? "");
         }
 
         private void CopySelectedSongLink()
@@ -1696,6 +2368,7 @@ namespace YtKaraokeTray
             Show();
             WindowState = FormWindowState.Normal;
             Activate();
+            LayoutWorkspace();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1745,17 +2418,6 @@ namespace YtKaraokeTray
         private readonly Func<string, string, string, int, bool, Task<string>> _httpReq;
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
 
-        private static readonly Color BgDark = Color.FromArgb(15, 15, 15);
-        private static readonly Color CardDark = Color.FromArgb(24, 24, 24);
-        private static readonly Color BorderSubtle = Color.FromArgb(46, 46, 46);
-        private static readonly Color BtnNeutral = Color.FromArgb(40, 40, 40);
-        private static readonly Color TextPrimary = Color.FromArgb(241, 241, 241);
-        private static readonly Color TextMuted = Color.FromArgb(156, 156, 156);
-        private static readonly Color AccentWhite = Color.FromArgb(241, 241, 241);
-        private static readonly Color AccentGreen = Color.FromArgb(34, 150, 72);
-        private static readonly Color AccentRed = Color.FromArgb(196, 42, 42);
-        private static readonly Color AccentBlue = Color.FromArgb(37, 99, 235);
-
         private Label _lblStats;
         private TextBox _txtLabel;
         private NumericUpDown _numCount;
@@ -1780,17 +2442,23 @@ namespace YtKaraokeTray
             AutoScaleMode = AutoScaleMode.None;
             Text = "邀請碼管理";
             Icon = owner.Icon;
-            ClientSize = new Size(S(800), S(590));
+            ClientSize = new Size(S(840), S(610));
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
-            BackColor = BgDark;
-            ForeColor = TextPrimary;
+            BackColor = StudioTheme.BgCanvas;
+            ForeColor = StudioTheme.TextPrimary;
             Font = new Font("Microsoft JhengHei UI", 10f);
 
             BuildUI();
             this.Shown += async (s, e) => await LoadCodesAsync(true);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            StudioTheme.ApplyDarkTitleBar(this.Handle);
         }
 
         private Button MakeBtn(string text, int x, int y, int w, int h, Color bg, Color fg)
@@ -1806,7 +2474,7 @@ namespace YtKaraokeTray
                 Cursor = Cursors.Hand,
                 Font = new Font("Microsoft JhengHei UI", 9.6f)
             };
-            b.FlatAppearance.BorderColor = BorderSubtle;
+            b.FlatAppearance.BorderColor = StudioTheme.BorderSubtle;
             b.FlatAppearance.BorderSize = 1;
             return b;
         }
@@ -1820,22 +2488,22 @@ namespace YtKaraokeTray
                 Minimum = min,
                 Maximum = max,
                 Value = val,
-                BackColor = Color.FromArgb(18, 18, 18),
-                ForeColor = TextPrimary,
+                BackColor = StudioTheme.SurfaceBg,
+                ForeColor = StudioTheme.TextPrimary,
                 Font = new Font("Microsoft JhengHei UI", 10f)
             };
         }
 
         private void BuildUI()
         {
-            int pad = 20;
-            int w = 760;
+            int pad = 22;
+            int w = 796;
 
             Controls.Add(new Label
             {
                 Text = "邀請碼管理（自動同步 Google Drive ＋ 24/7 NAS）",
                 Font = new Font("Microsoft JhengHei UI", 13.5f, FontStyle.Bold),
-                ForeColor = TextPrimary,
+                ForeColor = StudioTheme.TextPrimary,
                 Location = new Point(S(pad), S(14)),
                 AutoSize = true
             });
@@ -1844,99 +2512,105 @@ namespace YtKaraokeTray
             {
                 Text = "載入中...",
                 Font = new Font("Microsoft JhengHei UI", 9.5f),
-                ForeColor = TextMuted,
+                ForeColor = StudioTheme.TextMuted,
                 Location = new Point(S(pad), S(44)),
                 Size = new Size(S(w), S(22))
             };
             Controls.Add(_lblStats);
 
-            // Generator Card
             var cardGen = new Panel
             {
-                Location = new Point(S(pad), S(72)),
-                Size = new Size(S(w), S(82)),
-                BackColor = CardDark
+                Location = new Point(S(pad), S(74)),
+                Size = new Size(S(w), S(84)),
+                BackColor = StudioTheme.CardBg
             };
             cardGen.Paint += (s, e) =>
             {
-                using (var pen = new Pen(BorderSubtle, 1))
+                using (var pen = new Pen(StudioTheme.BorderSubtle, 1))
                     e.Graphics.DrawRectangle(pen, 0, 0, cardGen.Width - 1, cardGen.Height - 1);
             };
             cardGen.Controls.Add(new Label
             {
-                Text = "一鍵批量生成邀請碼（每條個人碼建議上限 2 部機；群組碼可設 30–100 部機）",
+                Text = "一鍵批量生成邀請碼（個人碼建議 2 部機；群組碼可設 30–100 部機）",
                 Font = new Font("Microsoft JhengHei UI", 9.2f),
-                ForeColor = TextMuted,
+                ForeColor = StudioTheme.TextMuted,
                 Location = new Point(S(14), S(10)),
                 AutoSize = true
             });
 
-            cardGen.Controls.Add(new Label { Text = "備註:", ForeColor = TextMuted, Location = new Point(S(14), S(42)), AutoSize = true });
+            cardGen.Controls.Add(new Label { Text = "備註:", ForeColor = StudioTheme.TextMuted, Location = new Point(S(14), S(44)), AutoSize = true });
             _txtLabel = new TextBox
             {
                 Text = "",
-                Location = new Point(S(60), S(39)),
-                Size = new Size(S(155), S(28)),
-                BackColor = Color.FromArgb(18, 18, 18),
-                ForeColor = TextPrimary,
+                Location = new Point(S(60), S(41)),
+                Size = new Size(S(165), S(28)),
+                BackColor = StudioTheme.SurfaceBg,
+                ForeColor = StudioTheme.TextPrimary,
                 BorderStyle = BorderStyle.FixedSingle,
                 Font = new Font("Microsoft JhengHei UI", 10f)
             };
 
-            cardGen.Controls.Add(new Label { Text = "數量:", ForeColor = TextMuted, Location = new Point(S(228), S(42)), AutoSize = true });
-            _numCount = MakeNum(274, 39, 64, 1, 500, 10);
+            cardGen.Controls.Add(new Label { Text = "數量:", ForeColor = StudioTheme.TextMuted, Location = new Point(S(238), S(44)), AutoSize = true });
+            _numCount = MakeNum(284, 41, 64, 1, 500, 10);
 
-            cardGen.Controls.Add(new Label { Text = "每碼裝置上限:", ForeColor = TextMuted, Location = new Point(S(350), S(42)), AutoSize = true });
-            _numMaxDevices = MakeNum(462, 39, 64, 1, 500, 2);
+            cardGen.Controls.Add(new Label { Text = "每碼裝置上限:", ForeColor = StudioTheme.TextMuted, Location = new Point(S(362), S(44)), AutoSize = true });
+            _numMaxDevices = MakeNum(474, 41, 64, 1, 500, 2);
 
-            _btnGenerate = MakeBtn("一鍵生成並複製", 542, 35, 204, 36, AccentWhite, Color.FromArgb(15, 15, 15));
+            _btnGenerate = MakeBtn("一鍵生成並複製", 556, 37, 224, 36, StudioTheme.AccentWhite, Color.FromArgb(12, 12, 16));
             _btnGenerate.Font = new Font("Microsoft JhengHei UI", 10f, FontStyle.Bold);
             _btnGenerate.Click += async (s, e) => await GenerateCodesAsync();
 
             cardGen.Controls.AddRange(new Control[] { _txtLabel, _numCount, _numMaxDevices, _btnGenerate });
             Controls.Add(cardGen);
 
-            // ListView of Invite Codes
+            var listHost = new Panel
+            {
+                Location = new Point(S(pad), S(170)),
+                Size = new Size(S(w), S(368)),
+                BackColor = StudioTheme.SurfaceBg,
+                Padding = new Padding(1)
+            };
+            listHost.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(StudioTheme.BorderSubtle, 1))
+                    e.Graphics.DrawRectangle(pen, 0, 0, listHost.Width - 1, listHost.Height - 1);
+            };
             _lvCodes = new ListView
             {
-                Location = new Point(S(pad), S(166)),
-                Size = new Size(S(w), S(356)),
+                Dock = DockStyle.Fill,
                 View = View.Details,
-                FullRowSelect = true,
                 MultiSelect = true,
-                GridLines = false,
-                BackColor = CardDark,
-                ForeColor = TextPrimary,
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Consolas", 10f)
+                Font = new Font("Consolas", 10f),
+                SmallImageList = new ImageList { ImageSize = new Size(1, S(26)) }
             };
-            _lvCodes.Columns.Add("邀請碼", S(168));
-            _lvCodes.Columns.Add("備註 / 群組", S(178));
-            _lvCodes.Columns.Add("狀態", S(90));
-            _lvCodes.Columns.Add("已綁裝置", S(112));
-            _lvCodes.Columns.Add("建立時間", S(186));
+            StudioTheme.StyleDarkListView(_lvCodes, new Font("Microsoft JhengHei UI", 8.8f, FontStyle.Bold));
+            _lvCodes.Columns.Add("邀請碼", S(172));
+            _lvCodes.Columns.Add("備註 / 群組", S(196));
+            _lvCodes.Columns.Add("狀態", S(94));
+            _lvCodes.Columns.Add("已綁裝置", S(116));
+            _lvCodes.Columns.Add("建立時間", S(190));
             _lvCodes.DoubleClick += (s, e) => CopySelectedCodes();
-            Controls.Add(_lvCodes);
+            listHost.Controls.Add(_lvCodes);
+            Controls.Add(listHost);
 
-            // Action Bar
-            int ay = 536;
-            _btnCopySel = MakeBtn("複製選取碼", pad, ay, 114, 36, AccentBlue, Color.White);
+            int ay = 552;
+            _btnCopySel = MakeBtn("複製選取碼", pad, ay, 118, 36, StudioTheme.AccentBlue, Color.White);
             _btnCopySel.Font = new Font("Microsoft JhengHei UI", 9.6f, FontStyle.Bold);
             _btnCopySel.Click += (s, e) => CopySelectedCodes();
 
-            _btnCopyUnused = MakeBtn("複製全部未使用", pad + 122, ay, 134, 36, BtnNeutral, TextPrimary);
+            _btnCopyUnused = MakeBtn("複製全部未使用", pad + 126, ay, 138, 36, StudioTheme.BtnNeutral, StudioTheme.TextPrimary);
             _btnCopyUnused.Click += (s, e) => CopyUnusedCodes();
 
-            _btnExport = MakeBtn("匯出 .txt", pad + 264, ay, 94, 36, BtnNeutral, TextPrimary);
+            _btnExport = MakeBtn("匯出 .txt", pad + 272, ay, 96, 36, StudioTheme.BtnNeutral, StudioTheme.TextPrimary);
             _btnExport.Click += (s, e) => ExportCodesTxt();
 
-            _btnToggle = MakeBtn("停用 / 啟用", pad + 366, ay, 110, 36, BtnNeutral, TextPrimary);
+            _btnToggle = MakeBtn("停用 / 啟用", pad + 376, ay, 112, 36, StudioTheme.BtnNeutral, StudioTheme.TextPrimary);
             _btnToggle.Click += async (s, e) => await ToggleSelectedAsync();
 
-            _btnDelete = MakeBtn("刪除", pad + 484, ay, 82, 36, AccentRed, Color.White);
+            _btnDelete = MakeBtn("刪除", pad + 496, ay, 86, 36, StudioTheme.AccentRed, Color.White);
             _btnDelete.Click += async (s, e) => await DeleteSelectedAsync();
 
-            _btnSync = MakeBtn("立即同步 NAS", pad + 574, ay, 186, 36, AccentGreen, Color.White);
+            _btnSync = MakeBtn("立即同步 NAS", pad + 590, ay, 206, 36, StudioTheme.AccentGreen, Color.White);
             _btnSync.Font = new Font("Microsoft JhengHei UI", 9.6f, FontStyle.Bold);
             _btnSync.Click += async (s, e) => await SyncNowAsync();
 
@@ -1965,7 +2639,7 @@ namespace YtKaraokeTray
                 int bound = doc.ContainsKey("total_bound_devices") ? Convert.ToInt32(doc["total_bound_devices"]) : 0;
                 _lblStats.Text = string.Format("總計 {0} 條邀請碼 · 啟用中 {1} 條 · 已綁定 {2} 部裝置（雙擊可複製）", total, active, bound);
 
-                var arr = doc["items"] as System.Collections.ArrayList;
+                var arr = doc["items"] as ArrayList;
                 _latestItems = new List<Dictionary<string, object>>();
                 _lvCodes.BeginUpdate();
                 _lvCodes.Items.Clear();
@@ -1992,7 +2666,11 @@ namespace YtKaraokeTray
                         lvi.SubItems.Add(enabled ? "啟用中" : "已停用");
                         lvi.SubItems.Add(string.Format("{0} / {1}", used, maxD));
                         lvi.SubItems.Add(timeStr);
-                        lvi.ForeColor = enabled ? (used >= maxD ? Color.FromArgb(250, 204, 21) : TextPrimary) : Color.FromArgb(248, 113, 113);
+                        lvi.ForeColor = enabled
+                            ? (used >= maxD ? StudioTheme.AccentAmberBright : StudioTheme.TextPrimary)
+                            : Color.FromArgb(248, 113, 113);
+                        lvi.SubItems[2].ForeColor = enabled ? StudioTheme.AccentGreenBright : Color.FromArgb(248, 113, 113);
+                        lvi.SubItems[4].ForeColor = StudioTheme.TextMuted;
                         lvi.Tag = code + "|" + (enabled ? "1" : "0");
                         _lvCodes.Items.Add(lvi);
                     }
@@ -2023,7 +2701,7 @@ namespace YtKaraokeTray
                 PopulateFromJson(resp);
 
                 var doc = _json.Deserialize<Dictionary<string, object>>(resp);
-                var created = doc != null && doc.ContainsKey("created") ? doc["created"] as System.Collections.ArrayList : null;
+                var created = doc != null && doc.ContainsKey("created") ? doc["created"] as ArrayList : null;
                 var newCodes = new List<string>();
                 if (created != null)
                 {

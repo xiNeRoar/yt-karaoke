@@ -81,6 +81,22 @@ def _is_allowed_origin(origin: Optional[str], request_host: str = "") -> bool:
     )
 
 
+def _mask_ip(ip: str) -> str:
+    s = (ip or "").strip()
+    if not s:
+        return ""
+    if s in ("127.0.0.1", "::1"):
+        return "本機"
+    if "." in s:
+        parts = s.split(".")
+        if len(parts) == 4:
+            return f"{parts[0]}.{parts[1]}.*.*"
+    if ":" in s:
+        parts = s.split(":")
+        return ":".join(parts[:2]) + ":*"
+    return s[:12]
+
+
 class ClientTracker:
     def __init__(self, ttl_sec: float = 40.0) -> None:
         self._lock = threading.Lock()
@@ -121,7 +137,44 @@ class ClientTracker:
                 self._clients.pop(cid, None)
             total = len(self._clients)
             singing = sum(1 for info in self._clients.values() if info.get("singing"))
-            return {"active_clients": total, "active_singing": singing}
+            unique_ips = {str(info.get("ip") or cid) for cid, info in self._clients.items()}
+            return {"active_clients": total, "active_singing": singing, "unique_users": len(unique_ips)}
+
+    def activity_snapshot(self, meta_lookup_fn) -> dict:
+        now = time.time()
+        with self._lock:
+            expired = [cid for cid, info in self._clients.items() if now - info.get("last_seen", 0) > self._ttl]
+            for cid in expired:
+                self._clients.pop(cid, None)
+            unique_ips = {str(info.get("ip") or cid) for cid, info in self._clients.items()}
+            raw_items = list(self._clients.values())
+            total = len(self._clients)
+            singing = sum(1 for info in self._clients.values() if info.get("singing"))
+        raw_items.sort(key=lambda v: (not bool(v.get("singing")), -float(v.get("last_seen") or 0.0)))
+        sessions = []
+        for info in raw_items[:60]:
+            vid = str(info.get("video_id") or "")
+            title = ""
+            if vid:
+                try:
+                    m = meta_lookup_fn(vid) or {}
+                    title = str(m.get("title") or "")[:120]
+                except Exception:
+                    title = ""
+            sessions.append({
+                "source": "本機",
+                "video_id": vid,
+                "title": title,
+                "singing": bool(info.get("singing")),
+                "ip_masked": _mask_ip(str(info.get("ip") or "")),
+                "idle_sec": max(0, int(round(now - float(info.get("last_seen") or now)))),
+            })
+        return {
+            "active_clients": total,
+            "active_singing": singing,
+            "unique_users": len(unique_ips),
+            "sessions": sessions,
+        }
 
 
 clients = ClientTracker()
@@ -265,7 +318,14 @@ def _catalog_version(items: list[dict]) -> str:
 
 
 _gw_telemetry_lock = threading.Lock()
-_gw_telemetry = {"clients": 0, "singing": 0, "updated_at": 0.0}
+_gw_telemetry: dict = {
+    "clients": 0,
+    "singing": 0,
+    "unique_users": 0,
+    "sessions": [],
+    "rooms": [],
+    "updated_at": 0.0,
+}
 _GW_TELEMETRY_TTL_SEC = 30.0
 
 
@@ -287,6 +347,8 @@ def _update_gateway_telemetry_if_authorized(request: Request) -> None:
     with _gw_telemetry_lock:
         _gw_telemetry["clients"] = gc
         _gw_telemetry["singing"] = gs
+        if not _gw_telemetry.get("sessions"):
+            _gw_telemetry["unique_users"] = gc
         _gw_telemetry["updated_at"] = time.time()
 
 
@@ -296,6 +358,96 @@ def _get_gateway_telemetry() -> tuple[int, int]:
         if now - _gw_telemetry["updated_at"] <= _GW_TELEMETRY_TTL_SEC:
             return int(_gw_telemetry["clients"]), int(_gw_telemetry["singing"])
     return 0, 0
+
+
+def _get_gateway_telemetry_full() -> dict:
+    now = time.time()
+    with _gw_telemetry_lock:
+        if now - _gw_telemetry["updated_at"] <= _GW_TELEMETRY_TTL_SEC:
+            return {
+                "online": True,
+                "clients": int(_gw_telemetry["clients"]),
+                "singing": int(_gw_telemetry["singing"]),
+                "unique_users": int(_gw_telemetry.get("unique_users") or 0),
+                "sessions": [dict(s) for s in _gw_telemetry.get("sessions") or []],
+                "rooms": [dict(r) for r in _gw_telemetry.get("rooms") or []],
+                "age_sec": max(0, int(round(now - _gw_telemetry["updated_at"]))),
+            }
+    return {
+        "online": False,
+        "clients": 0,
+        "singing": 0,
+        "unique_users": 0,
+        "sessions": [],
+        "rooms": [],
+        "age_sec": -1,
+    }
+
+
+class GatewayTelemetryRequest(BaseModel):
+    active_clients: int = 0
+    active_singing: int = 0
+    unique_users: int = 0
+    sessions: list[dict] = []
+    rooms: list[dict] = []
+
+
+@app.post("/api/internal/gateway-telemetry")
+def receive_gateway_telemetry(req: GatewayTelemetryRequest, request: Request):
+    peer = request.client.host if request.client else ""
+    if WORKER_SECRET:
+        provided = request.headers.get("x-worker-secret") or ""
+        if not provided or not secrets.compare_digest(provided, WORKER_SECRET):
+            raise HTTPException(status_code=403, detail="Unauthorized gateway telemetry")
+    elif peer not in ("127.0.0.1", "::1", "testclient"):
+        raise HTTPException(status_code=403, detail="Localhost only when WORKER_SECRET is unset")
+
+    clean_sessions = []
+    for s in (req.sessions or [])[:60]:
+        if not isinstance(s, dict):
+            continue
+        vid = str(s.get("video_id") or "")
+        if vid and not VIDEO_ID_RE.match(vid):
+            vid = ""
+        clean_sessions.append({
+            "source": "公網",
+            "video_id": vid,
+            "title": str(s.get("title") or "")[:120],
+            "singing": bool(s.get("singing")),
+            "ip_masked": str(s.get("ip_masked") or "")[:32],
+            "idle_sec": max(0, min(3600, int(s.get("idle_sec") or 0))),
+        })
+
+    clean_rooms = []
+    for r in (req.rooms or [])[:32]:
+        if not isinstance(r, dict):
+            continue
+        code = str(r.get("code") or "")
+        if not ROOM_CODE_RE.match(code):
+            continue
+        cvid = str(r.get("current_video_id") or "")
+        if cvid and not VIDEO_ID_RE.match(cvid):
+            cvid = ""
+        clean_rooms.append({
+            "source": "公網",
+            "code": code,
+            "host_online": bool(r.get("host_online")),
+            "guest_count": max(0, min(100, int(r.get("guest_count") or 0))),
+            "peer_count": max(0, min(100, int(r.get("peer_count") or 0))),
+            "current_video_id": cvid,
+            "current_title": str(r.get("current_title") or "")[:120],
+            "queue_len": max(0, min(200, int(r.get("queue_len") or 0))),
+            "idle_sec": max(0, min(86400, int(r.get("idle_sec") or 0))),
+        })
+
+    with _gw_telemetry_lock:
+        _gw_telemetry["clients"] = max(0, min(10000, int(req.active_clients)))
+        _gw_telemetry["singing"] = max(0, min(10000, int(req.active_singing)))
+        _gw_telemetry["unique_users"] = max(0, min(10000, int(req.unique_users or req.active_clients)))
+        _gw_telemetry["sessions"] = clean_sessions
+        _gw_telemetry["rooms"] = clean_rooms
+        _gw_telemetry["updated_at"] = time.time()
+    return {"status": "ok"}
 
 
 @app.get("/api/auth/verify")
@@ -315,7 +467,10 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
     gdrive_mb = round(sum(item["size_mb"] for item in cached if item.get("storage") == "gdrive"), 2)
     free_vram_mb, total_vram_mb = manager.get_vram_free_total_mb()
     csnap = clients.snapshot()
-    gw_clients, gw_singing = _get_gateway_telemetry()
+    gw_full = _get_gateway_telemetry_full()
+    gw_clients, gw_singing = gw_full["clients"], gw_full["singing"]
+    local_rooms_cnt = len(rooms.list_rooms_summary())
+    gw_rooms_cnt = len(gw_full["rooms"])
 
     is_admin = bool(
         request.headers.get("x-admin-token")
@@ -344,6 +499,9 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
         "max_cache_mb": manager.max_cache_mb,
         "active_clients": csnap["active_clients"] + gw_clients,
         "active_singing": csnap["active_singing"] + gw_singing,
+        "unique_users": csnap["unique_users"] + gw_full["unique_users"],
+        "room_count": local_rooms_cnt + gw_rooms_cnt,
+        "gateway_online": gw_full["online"],
         "local_clients": csnap["active_clients"],
         "local_singing": csnap["active_singing"],
         "gateway_clients": gw_clients,
@@ -459,6 +617,44 @@ def sync_logs_now(x_admin_token: Optional[str] = Header(default=None)):
 def get_recent_logs(lines: int = 120, x_admin_token: Optional[str] = Header(default=None)):
     _require_admin(x_admin_token)
     return {"status": "ok", "log": manager.log.tail(max(10, min(500, lines)))}
+
+
+@app.get("/api/admin/activity")
+def get_live_activity(x_admin_token: Optional[str] = Header(default=None)):
+    """Admin-only real-time activity feed: who is singing what, active AI jobs, and live Party Rooms."""
+    _require_admin(x_admin_token)
+    local_act = clients.activity_snapshot(lambda vid: manager.get_meta(vid, "pure"))
+    gw_full = _get_gateway_telemetry_full()
+
+    sessions = list(local_act["sessions"])
+    for gs in gw_full["sessions"]:
+        item = dict(gs)
+        vid = item.get("video_id") or ""
+        if vid and not item.get("title"):
+            try:
+                m = manager.get_meta(vid, "pure") or {}
+                item["title"] = str(m.get("title") or vid)[:120]
+            except Exception:
+                item["title"] = vid
+        sessions.append(item)
+    sessions.sort(key=lambda s: (not bool(s.get("singing")), s.get("source") != "公網", int(s.get("idle_sec") or 0)))
+
+    active_rooms = [{**r, "source": "本機"} for r in rooms.list_rooms_summary()]
+    active_rooms.extend(gw_full["rooms"])
+    active_jobs = manager.list_active_jobs()
+
+    return {
+        "status": "ok",
+        "gateway_online": gw_full["online"],
+        "active_clients": local_act["active_clients"] + gw_full["clients"],
+        "active_singing": local_act["active_singing"] + gw_full["singing"],
+        "unique_users": local_act["unique_users"] + gw_full["unique_users"],
+        "room_count": len(active_rooms),
+        "job_count": len(active_jobs),
+        "sessions": sessions[:80],
+        "rooms": active_rooms[:32],
+        "jobs": active_jobs[:24],
+    }
 
 
 @app.post("/api/admin/gdrive/sync")

@@ -577,6 +577,51 @@ class KaraokeSeparatorManager:
         with self._lock:
             return len(self._queued_keys)
 
+    def list_active_jobs(self) -> list[dict]:
+        """Return live separation and lyrics alignment jobs for admin monitoring."""
+        with self._lock:
+            sep_keys = sorted(self._queued_keys)
+            ly_vids = sorted(self._lyrics_in_progress)
+        jobs: list[dict] = []
+        for key in sep_keys:
+            parts = key.split("__", 1)
+            vid = parts[0]
+            mode = parts[1] if len(parts) > 1 else "pure"
+            st = self._read_job_status(vid, mode) or {}
+            title = str(st.get("title") or "").strip()
+            if not title:
+                meta = self.get_meta(vid, mode) or {}
+                title = str(meta.get("title") or vid)
+            jobs.append({
+                "kind": "separate",
+                "video_id": vid,
+                "mode": mode,
+                "title": title[:120],
+                "status": str(st.get("status") or "queued"),
+                "progress": max(0, min(100, int(st.get("progress") or 0))),
+                "stage_text": str(st.get("stage_text") or "排隊處理中...")[:80],
+            })
+        for vid in ly_vids:
+            st = {}
+            sf = self._lyrics_status_file(vid)
+            if sf.exists():
+                try:
+                    st = json.loads(sf.read_text(encoding="utf-8"))
+                except Exception:
+                    st = {}
+            meta = self.get_meta(vid, "pure") or {}
+            title = str(meta.get("title") or st.get("title") or vid)
+            jobs.append({
+                "kind": "lyrics",
+                "video_id": vid,
+                "mode": "pure",
+                "title": title[:120],
+                "status": str(st.get("status") or "running"),
+                "progress": max(0, min(100, int(st.get("progress") or 30))),
+                "stage_text": str(st.get("stage_text") or "AI 歌詞對齊中...")[:80],
+            })
+        return jobs
+
     def terminate_active_workers(self) -> None:
         """Gracefully terminate all active separation/lyrics worker subprocesses on shutdown."""
         with self._lock:

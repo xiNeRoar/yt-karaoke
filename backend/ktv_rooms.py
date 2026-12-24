@@ -783,6 +783,27 @@ class PartyRoomManager:
         with self._lock:
             return rm.snapshot()
 
+    def list_rooms_summary(self) -> list[dict]:
+        """Return compact live summaries of active Party Rooms for admin telemetry."""
+        now = time.time()
+        with self._lock:
+            self._gc_idle_rooms_locked()
+            ordered = sorted(self._rooms.values(), key=lambda r: r.last_activity, reverse=True)
+            out: list[dict] = []
+            for rm in ordered[:32]:
+                cur = rm.current or {}
+                out.append({
+                    "code": rm.code,
+                    "host_online": rm.has_host_online(),
+                    "guest_count": sum(1 for p in rm.peers.values() if p.role == "guest"),
+                    "peer_count": len(rm.peers),
+                    "current_video_id": str(cur.get("video_id") or ""),
+                    "current_title": str(cur.get("title") or "")[:120],
+                    "queue_len": len(rm.queue),
+                    "idle_sec": max(0, int(round(now - rm.last_activity))),
+                })
+            return out
+
     def close_room(self, code: str, host_secret: str) -> bool:
         with self._lock:
             rm = self._rooms.get(code)
