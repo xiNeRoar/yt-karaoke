@@ -28,6 +28,39 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+_APP_DIR = Path(__file__).resolve().parent
+_RAW_BASE = os.environ.get(
+    "GATEWAY_RAW_BASE",
+    "https://raw.githubusercontent.com/xiNeRoar/yt-karaoke/main/gateway",
+).rstrip("/")
+
+
+def _bootstrap_gateway_assets() -> None:
+    """Self-bootstrap companion module & PWA static assets in single-file Portainer containers."""
+    needed = [
+        "ktv_rooms.py",
+        "static/index.html",
+        "static/app.css",
+        "static/app.js",
+        "static/manifest.webmanifest",
+        "static/icon.svg",
+        "static/pitch-worklet.js",
+    ]
+    missing = [rel for rel in needed if not (_APP_DIR / rel).exists()]
+    if missing:
+        for rel in missing:
+            dst = _APP_DIR / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                r = httpx.get(f"{_RAW_BASE}/{rel}", timeout=15.0, follow_redirects=True)
+                if r.status_code == 200 and r.content:
+                    dst.write_bytes(r.content)
+            except Exception as exc:
+                print(f"[Gateway] Bootstrap fetch failed for {rel}: {exc}")
+
+
+_bootstrap_gateway_assets()
+
 from ktv_rooms import (
     PartyRoomManager,
     ROOM_CODE_RE,
