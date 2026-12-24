@@ -15,12 +15,19 @@ from pydantic import BaseModel
 
 from invites import InviteManager
 from ktv_rooms import (
+    BoundedRateLimiter,
     PartyRoomManager,
     ROOM_CODE_RE,
-    guess_lan_ipv4,
+    build_safe_room_base_url,
+    extract_client_ip,
+    is_allowed_origin,
     search_songs_unified,
 )
 from separator import BASE_DIR, MODELS, manager
+
+LISTEN_PORT = int(os.environ.get("KARAOKE_PORT", "18765"))
+ALLOW_LAN_PWA = os.environ.get("ALLOW_LAN_PWA", "").strip() == "1"
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
 
 # Strict canonical YouTube 11-char video ID (prevents SSRF, injection, and path traversal)
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -66,19 +73,12 @@ def _get_extension_reload_nonce() -> int:
 def _is_allowed_origin(origin: Optional[str], request_host: str = "") -> bool:
     if not origin:
         return True
-    if origin in ALLOWED_ORIGINS:
-        return True
-    if origin.startswith("chrome-extension://"):
-        return True
-    try:
-        netloc = (urlparse(origin).netloc or "").lower()
-        if request_host and netloc == request_host.lower():
-            return True
-        if netloc.startswith("127.0.0.1:") or netloc.startswith("localhost:"):
-            return True
-    except Exception:
-        pass
-    return False
+    return is_allowed_origin(
+        origin,
+        request_host=request_host,
+        public_base_url=PUBLIC_BASE_URL,
+        allow_local_port=LISTEN_PORT,
+    )
 
 
 class ClientTracker:
@@ -126,9 +126,11 @@ class ClientTracker:
 
 clients = ClientTracker()
 invites = InviteManager(BASE_DIR, manager.gdrive, manager.log, worker_secret=WORKER_SECRET)
+_rooms_limiter = BoundedRateLimiter(max_keys=4096)
+_search_limiter = BoundedRateLimiter(max_keys=4096)
 rooms = PartyRoomManager(
     get_status_fn=lambda vid: manager.get_status(vid, "pure"),
-    trigger_separate_fn=lambda vid: manager.start_separation(vid, "pure", client_ip="127.0.0.1"),
+    trigger_separate_fn=lambda vid, cip="": manager.start_separation(vid, "pure", client_ip=cip or "room_local"),
     trigger_lyrics_fn=lambda vid: manager.start_lyrics_generation(vid, "pure", force_ai=False),
     is_cached_fn=lambda vid: manager.get_status(vid, "pure").get("status") == "ready",
     get_song_meta_fn=lambda vid: manager.get_meta(vid, "pure") or {},
@@ -146,11 +148,11 @@ async def security_and_cors_middleware(request: Request, call_next):
         manager.log.warning("Security", f"Blocked untrusted Origin={origin} on {request.method} {request.url.path}")
         return Response(content='{"detail":"Origin not allowed"}', status_code=403, media_type="application/json")
 
-    # When KARAOKE_WORKER_SECRET is configured, all non-localhost requests (i.e. from NAS Gateway)
-    # must present the matching X-Worker-Secret header, EXCEPT direct LAN PWA / Party Room pages & room APIs.
+    # Fail-closed when KARAOKE_WORKER_SECRET is configured: ALL non-localhost requests (i.e. from NAS Gateway)
+    # must present matching X-Worker-Secret unless ALLOW_LAN_PWA=1 is explicitly enabled by the host operator.
     client_host = request.client.host if request.client else ""
     req_path = request.url.path
-    is_public_pwa_path = (
+    is_public_pwa_path = ALLOW_LAN_PWA and (
         req_path in ("/", "/m", "/manifest.webmanifest")
         or req_path.startswith("/r/")
         or req_path.startswith("/static/")
@@ -177,6 +179,15 @@ async def security_and_cors_middleware(request: Request, call_next):
 
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "img-src 'self' https://i.ytimg.com; frame-src https://www.youtube.com; "
+        "connect-src 'self' wss: ws:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    )
+    if req_path.startswith("/api/rooms"):
+        resp.headers["Cache-Control"] = "no-store"
     return resp
 
 
@@ -300,8 +311,12 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
     csnap = clients.snapshot()
     gw_clients, gw_singing = _get_gateway_telemetry()
 
+    is_admin = bool(
+        request.headers.get("x-admin-token")
+        and secrets.compare_digest(request.headers.get("x-admin-token") or "", ADMIN_TOKEN)
+    )
     mig = manager.get_migration_state()
-    return {
+    out = {
         "status": "ok",
         "gpu_online": not manager.pause_new_jobs,
         "gpu_offline_message": "AI 伺服器休息中，現有歌庫仍可免費唱" if manager.pause_new_jobs else "",
@@ -315,7 +330,6 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
         "storage_mode": manager.storage_mode,
         "gdrive_connected": manager.gdrive.is_configured(),
         "rclone_found": bool(manager.gdrive.refresh_binary()),
-        "cache_dir": str(manager.cache_dir),
         "cache_count": len(cached),
         "catalog_version": _catalog_version(cached),
         "cache_size_mb": round(local_mb + gdrive_mb, 2),
@@ -342,6 +356,9 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
         "migration_message": mig["message"],
         "migration_error": mig["error"],
     }
+    if is_admin:
+        out["cache_dir"] = str(manager.cache_dir)
+    return out
 
 
 @app.post("/api/heartbeat")
@@ -525,9 +542,9 @@ def get_audio(
     stem: Literal["instrumental", "vocals"],
 ):
     _validate_video_id(video_id)
-    # 1) Serve from local cache if present
+    # 1) Serve from local cache if present (strict Path.is_relative_to containment check!)
     audio_path = (manager.get_cache_dir(video_id, mode) / f"{stem}.mp3").resolve()
-    if str(audio_path).startswith(str(manager.cache_dir.resolve())) and audio_path.exists():
+    if audio_path.is_relative_to(manager.cache_dir.resolve()) and audio_path.exists():
         return FileResponse(
             path=str(audio_path),
             media_type="audio/mpeg",
@@ -567,8 +584,10 @@ def generate_lyrics(req: LyricsRequest, request: Request):
             return existing
     if manager.pause_new_jobs:
         raise HTTPException(status_code=503, detail="AI 伺服器休息中，現有歌庫仍可免費唱")
+    peer_host = request.client.host if request.client else "127.0.0.1"
+    is_direct_local = peer_host in ("127.0.0.1", "::1") and not (request.headers.get("x-worker-secret") or "")
     ip = _effective_client_ip(request)
-    if ip not in ("127.0.0.1", "::1") and not manager.check_lyrics_rate_limit(ip):
+    if not is_direct_local and not manager.check_lyrics_rate_limit(ip):
         raise HTTPException(
             status_code=429,
             detail="歌詞請求過於頻繁，請稍後再試。",
@@ -607,7 +626,6 @@ def get_cache(limit: int = 200, offset: int = 0, q: str = ""):
         "total_size_mb": total_size_mb,
         "max_cache_mb": manager.max_cache_mb,
         "storage_mode": manager.storage_mode,
-        "cache_dir": str(manager.cache_dir),
         "items": page,
     }
 
@@ -670,50 +688,58 @@ def serve_pwa_manifest():
 
 
 @app.get("/api/search")
-def search_songs(q: str = "", youtube: int = 1, limit: int = 16):
-    max_lim = 500 if (not (q or "").strip() or not youtube) else 30
+def search_songs(request: Request, q: str = "", youtube: int = 1, limit: int = 16):
+    q_clean = (q or "").strip()[:120]
+    ip = _effective_client_ip(request)
+    live_yt = bool(youtube) and bool(q_clean)
+    if not _search_limiter.allow(ip, limit=(25 if live_yt else 90), window_sec=60.0):
+        raise HTTPException(status_code=429, detail="搜尋過於頻繁，請稍後再試。")
+    max_lim = 500 if (not q_clean or not youtube) else 30
     safe_limit = max(1, min(max_lim, int(limit or 16)))
     items = search_songs_unified(
-        q,
+        q_clean,
         manager.list_cache(),
         include_youtube=bool(youtube),
         limit=safe_limit,
         max_duration_min=getattr(manager, "max_video_duration_min", 20),
     )
-    return {"query": q, "count": len(items), "items": items}
+    return {"query": q_clean, "count": len(items), "items": items}
 
 
 @app.post("/api/rooms")
 def create_party_room(req: CreateRoomRequest, request: Request):
+    ip = _effective_client_ip(request)
+    if not _rooms_limiter.allow(ip, limit=6, window_sec=600.0):
+        raise HTTPException(status_code=429, detail="開房次數過於頻繁，請稍後再試。")
     try:
         created = rooms.create_room(
             initial_video_id=req.video_id,
             initial_title=req.title,
             initial_artist=req.artist,
             initial_duration=req.duration,
+            creator_ip=ip,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
-    pub_base = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
-    if not pub_base:
-        proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
-        host = (request.headers.get("host") or "127.0.0.1:18765").strip()
-        if host.startswith("127.0.0.1:") or host.startswith("localhost:"):
-            port_s = host.split(":", 1)[1]
-            host = f"{guess_lan_ipv4()}:{port_s}"
-        pub_base = f"{proto}://{host}"
+    pub_base = build_safe_room_base_url(
+        PUBLIC_BASE_URL,
+        request.headers,
+        url_scheme=request.url.scheme or "http",
+        allow_lan_rewrite=ALLOW_LAN_PWA,
+    ) or f"http://127.0.0.1:{LISTEN_PORT}"
     created["room_url"] = f"{pub_base}/r/{created['code']}?k={created['guest_key']}"
     return {"status": "ok", **created}
 
 
 @app.get("/api/rooms/{room_code}")
-def get_party_room(room_code: str, k: str = ""):
+def get_party_room(room_code: str, request: Request, k: str = ""):
     if not ROOM_CODE_RE.match(room_code):
         raise HTTPException(status_code=400, detail="Invalid room code")
     if not rooms.get_room(room_code):
         raise HTTPException(status_code=404, detail="K 房不存在或已關閉")
-    if k and not rooms.verify_guest_key(room_code, k):
-        raise HTTPException(status_code=403, detail="K 房金鑰無效")
+    eff_key = (k or request.headers.get("x-room-key") or "").strip()
+    if not eff_key or not rooms.verify_guest_key(room_code, eff_key):
+        raise HTTPException(status_code=403, detail="K 房金鑰無效或缺少驗證")
     return {"status": "ok", "state": rooms.get_room_public_state(room_code)}
 
 
@@ -734,7 +760,19 @@ async def party_room_ws(
     key: str = "",
     name: str = "",
 ):
-    await rooms.handle_ws(ws, room_code, role=role, secret_or_key=key, name=name)
+    origin = ws.headers.get("origin")
+    req_host = (ws.headers.get("host") or "").strip()
+    if origin and not _is_allowed_origin(origin, req_host):
+        await ws.close(code=4403, reason="Origin not allowed")
+        return
+    peer = ws.client.host if ws.client else ""
+    if WORKER_SECRET and peer not in ("127.0.0.1", "::1", "testclient") and not ALLOW_LAN_PWA:
+        provided = ws.headers.get("x-worker-secret") or ""
+        if not secrets.compare_digest(provided, WORKER_SECRET):
+            await ws.close(code=4403, reason="Unauthorized worker websocket")
+            return
+    cip = extract_client_ip(ws.headers, peer or "127.0.0.1", trust_proxy_headers=False)
+    await rooms.handle_ws(ws, room_code, role=role, secret_or_key=key, name=name, client_ip=cip)
 
 
 if __name__ == "__main__":

@@ -2581,8 +2581,44 @@
   }
 
   // ==================== Party Room Host Mode (Living Room TV Host) ====================
-  const PARTY_SESSION_KEY = "ktv_party_host_v1";
-  const PARTY_AUTOSTART_KEY = "ktv_party_autostart_v1";
+  const ROOM_CODE_RE = /^[0-9]{4,6}$/;
+  const API_ORIGIN = (() => {
+    try { return new URL(API_BASE).origin; } catch (_e) { return API_BASE; }
+  })();
+
+  function isTrustedRoomUrl(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl) return false;
+    try {
+      const u = new URL(rawUrl);
+      if (u.origin === API_ORIGIN) return true;
+      // Allow RFC1918 LAN IPv4 room URLs when hosting from local dev backend on 127.0.0.1
+      if (API_ORIGIN.startsWith("http://127.0.0.1") || API_ORIGIN.startsWith("http://localhost")) {
+        if (u.protocol === "http:" && /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(u.hostname)) {
+          return true;
+        }
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  function partyStoreGet() {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({ type: "PARTY_SESSION_GET" }, (resp) => {
+          if (chrome.runtime.lastError || !resp || !resp.ok) resolve({ session: null, autoStart: "" });
+          else resolve({ session: resp.session || null, autoStart: resp.autoStart || "" });
+        });
+      } catch (_e) {
+        resolve({ session: null, autoStart: "" });
+      }
+    });
+  }
+
+  function partyStoreSet(patch) {
+    try {
+      chrome.runtime.sendMessage({ type: "PARTY_SESSION_SET", ...patch });
+    } catch (_e) {}
+  }
 
   function readYouTubeMeta() {
     const titleEl =
@@ -2619,48 +2655,46 @@
     endedVideoHandler: null,
 
     isHosting() {
-      return !!(this.session && this.session.code && this.session.hostSecret);
+      return !!(this.session && ROOM_CODE_RE.test(this.session.code || "") && this.session.hostSecret);
     },
 
-    loadSession() {
-      try {
-        if (typeof sessionStorage === "undefined") return null;
-        const raw = sessionStorage.getItem(PARTY_SESSION_KEY);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        if (parsed && parsed.code && parsed.hostSecret && parsed.roomUrl) {
-          return parsed;
-        }
-      } catch (_e) {}
+    async loadSessionAsync() {
+      const store = await partyStoreGet();
+      const parsed = store.session;
+      if (
+        parsed &&
+        ROOM_CODE_RE.test(String(parsed.code || "")) &&
+        typeof parsed.hostSecret === "string" &&
+        parsed.hostSecret.length >= 12 &&
+        typeof parsed.guestKey === "string" &&
+        parsed.guestKey.length >= 6
+      ) {
+        const candidateUrl = typeof parsed.roomUrl === "string" && isTrustedRoomUrl(parsed.roomUrl)
+          ? parsed.roomUrl
+          : `${API_BASE}/r/${parsed.code}?k=${parsed.guestKey}`;
+        return {
+          code: String(parsed.code),
+          hostSecret: parsed.hostSecret,
+          guestKey: parsed.guestKey,
+          roomUrl: candidateUrl,
+          minimized: !!parsed.minimized,
+          autoStart: typeof store.autoStart === "string" ? store.autoStart : "",
+        };
+      }
       return null;
     },
 
     saveSession() {
-      try {
-        if (typeof sessionStorage === "undefined") return;
-        if (this.session) {
-          sessionStorage.setItem(PARTY_SESSION_KEY, JSON.stringify(this.session));
-        } else {
-          sessionStorage.removeItem(PARTY_SESSION_KEY);
-        }
-      } catch (_e) {}
+      partyStoreSet({ session: this.session || null });
     },
 
     setAutoStartVideo(vid) {
-      try {
-        if (typeof sessionStorage === "undefined") return;
-        if (vid) sessionStorage.setItem(PARTY_AUTOSTART_KEY, vid);
-        else sessionStorage.removeItem(PARTY_AUTOSTART_KEY);
-      } catch (_e) {}
+      this._autoStartCache = vid || "";
+      partyStoreSet({ autoStart: this._autoStartCache });
     },
 
     getAutoStartVideo() {
-      try {
-        if (typeof sessionStorage === "undefined") return "";
-        return sessionStorage.getItem(PARTY_AUTOSTART_KEY) || "";
-      } catch (_e) {
-        return "";
-      }
+      return this._autoStartCache || "";
     },
 
     consumeAutoLyrics(vid) {
@@ -2687,11 +2721,14 @@
           setStatus((res.data && res.data.detail) || res.error || "無法開啟 K 房", true, null);
           return;
         }
+        const rawRoomUrl = String(res.data.room_url || "");
+        const safeCode = String(res.data.code);
+        const safeGuestKey = String(res.data.guest_key || "");
         this.session = {
-          code: String(res.data.code),
+          code: safeCode,
           hostSecret: String(res.data.host_secret || ""),
-          guestKey: String(res.data.guest_key || ""),
-          roomUrl: String(res.data.room_url || `${API_BASE}/r/${res.data.code}?k=${res.data.guest_key || ""}`),
+          guestKey: safeGuestKey,
+          roomUrl: isTrustedRoomUrl(rawRoomUrl) ? rawRoomUrl : `${API_BASE}/r/${safeCode}?k=${safeGuestKey}`,
           minimized: false,
         };
         this.lastState = res.data.state || null;
@@ -2767,7 +2804,8 @@
       if (!this.isHosting() || typeof WebSocket !== "function") return;
       this.disconnectWs();
       const { code, hostSecret } = this.session;
-      const url = `${WS_BASE}/ws/room/${encodeURIComponent(code)}?role=host&key=${encodeURIComponent(hostSecret)}&name=${encodeURIComponent("電視主機")}`;
+      // Zero secrets in WS URL — authenticate cleanly via first-frame JSON auth message!
+      const url = `${WS_BASE}/ws/room/${encodeURIComponent(code)}`;
       let ws;
       try {
         ws = new WebSocket(url);
@@ -2778,6 +2816,9 @@
 
       ws.onopen = () => {
         if (this.ws !== ws) return;
+        try {
+          ws.send(JSON.stringify({ type: "auth", role: "host", key: hostSecret, name: "電視主機" }));
+        } catch (_e) {}
         this.sendSync();
         this.pingTimer = setInterval(() => {
           if (this.ws === ws && ws.readyState === 1) {
@@ -3181,16 +3222,26 @@
       }, 7600);
     },
 
-    resumeIfSaved() {
-      if (this.isHosting()) return;
-      const saved = this.loadSession();
-      if (!saved) return;
-      this.session = saved;
-      this.ensureOverlay();
-      this.renderOverlay();
-      this.connectWs();
-      this.bindFallbackEndedListener();
-      updateUI();
+    async resumeIfSaved() {
+      if (this.isHosting() || this._resuming) return;
+      this._resuming = true;
+      try {
+        const saved = await this.loadSessionAsync();
+        if (!saved || this.isHosting()) return;
+        const { autoStart, ...sess } = saved;
+        this.session = sess;
+        if (autoStart) this._autoStartCache = autoStart;
+        this.ensureOverlay();
+        this.renderOverlay();
+        this.connectWs();
+        this.bindFallbackEndedListener();
+        updateUI();
+        if (this._autoStartCache && this._autoStartCache === state.videoId && state.backendOnline && !state.active && !state.busy) {
+          this.onStatusRefreshed();
+        }
+      } finally {
+        this._resuming = false;
+      }
     },
 
     onNavigate(newVideoId) {

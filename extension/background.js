@@ -9,15 +9,71 @@ let reloadTriggered = false;
 // Shared zero-spam catalog ID cache across all YouTube tabs (powers instant visual DB indicators)
 let _catalogCache = { ids: [], version: "", fetchedAt: 0, inFlight: null };
 
-function isSafeApiPath(path) {
+const ALLOWED_GET_API_RES = [
+  /^\/api\/health$/,
+  /^\/api\/auth\/verify$/,
+  /^\/api\/cache(?:\?limit=\d+)?$/,
+  /^\/api\/status\/[A-Za-z0-9_-]{11}\?mode=pure$/,
+  /^\/api\/lyrics\/[A-Za-z0-9_-]{11}\?mode=pure$/,
+  /^\/api\/rooms\/[0-9]{4,6}$/,
+  /^\/api\/audio\/[A-Za-z0-9_-]{11}\/pure\/(instrumental|vocals)(?:\?v=[A-Za-z0-9_.-]{1,48})?$/,
+];
+const ALLOWED_POST_API_RES = [
+  /^\/api\/heartbeat$/,
+  /^\/api\/separate$/,
+  /^\/api\/lyrics$/,
+  /^\/api\/rooms$/,
+  /^\/api\/rooms\/[0-9]{4,6}\/close$/,
+];
+
+function isSafeApiPath(path, method = "GET") {
   if (typeof path !== "string" || !path.startsWith("/api/")) return false;
-  if (/[\s\\]|\/\/|\.\./.test(path)) return false;
-  if (path.startsWith("/api/admin/") || path.startsWith("/api/internal/")) return false;
+  if (/[\s\\]|\/\/|\.\.|%2e|%2f|%5c/i.test(path)) return false;
   try {
     const resolved = new URL(path, API_BASE);
-    return resolved.origin === API_ORIGIN && resolved.pathname.startsWith("/api/");
+    if (resolved.origin !== API_ORIGIN || !resolved.pathname.startsWith("/api/")) return false;
   } catch (_e) {
     return false;
+  }
+  const allow = method === "POST" ? ALLOWED_POST_API_RES : ALLOWED_GET_API_RES;
+  return allow.some((re) => re.test(path));
+}
+
+// Isolated Party Room host session store (in chrome.storage.session, inaccessible to youtube.com page scripts!)
+let _memPartySession = null;
+let _memPartyAutoStart = "";
+
+async function getPartySessionStore() {
+  if (chrome.storage && chrome.storage.session) {
+    try {
+      const s = await chrome.storage.session.get(["ktv_party_host_v1", "ktv_party_autostart_v1"]);
+      return {
+        session: s.ktv_party_host_v1 || null,
+        autoStart: typeof s.ktv_party_autostart_v1 === "string" ? s.ktv_party_autostart_v1 : "",
+      };
+    } catch (_e) {}
+  }
+  return { session: _memPartySession, autoStart: _memPartyAutoStart };
+}
+
+async function setPartySessionStore(patch) {
+  if ("session" in patch) _memPartySession = patch.session || null;
+  if ("autoStart" in patch) _memPartyAutoStart = typeof patch.autoStart === "string" ? patch.autoStart : "";
+  if (chrome.storage && chrome.storage.session) {
+    try {
+      const toSet = {};
+      const toRem = [];
+      if ("session" in patch) {
+        if (patch.session) toSet.ktv_party_host_v1 = patch.session;
+        else toRem.push("ktv_party_host_v1");
+      }
+      if ("autoStart" in patch) {
+        if (patch.autoStart) toSet.ktv_party_autostart_v1 = patch.autoStart;
+        else toRem.push("ktv_party_autostart_v1");
+      }
+      if (Object.keys(toSet).length) await chrome.storage.session.set(toSet);
+      if (toRem.length) await chrome.storage.session.remove(toRem);
+    } catch (_e) {}
   }
 }
 
@@ -242,10 +298,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
+      if (message.type === "PARTY_SESSION_GET") {
+        const ps = await getPartySessionStore();
+        sendResponse({ ok: true, ...ps });
+        return;
+      }
+
+      if (message.type === "PARTY_SESSION_SET") {
+        const patch = {};
+        if ("session" in message) patch.session = message.session || null;
+        if ("autoStart" in message) patch.autoStart = message.autoStart || "";
+        await setPartySessionStore(patch);
+        sendResponse({ ok: true });
+        return;
+      }
+
       if (message.type === "API_REQUEST") {
         const { path, method = "GET", body = null, clientId = null } = message;
         const safeMethod = method === "POST" ? "POST" : "GET";
-        if (!isSafeApiPath(path)) {
+        if (!isSafeApiPath(path, safeMethod)) {
           sendResponse({ ok: false, error: "Invalid API path" });
           return;
         }
@@ -314,7 +385,7 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 
   port.onMessage.addListener(async (msg) => {
-    if (!msg || !isSafeApiPath(msg.path) || !/^\/api\/audio\/[A-Za-z0-9_-]{11}\/pure\/(instrumental|vocals)(?:\?v=[A-Za-z0-9_.-]{1,48})?$/.test(msg.path)) return;
+    if (!msg || !isSafeApiPath(msg.path, "GET") || !/^\/api\/audio\/[A-Za-z0-9_-]{11}\/pure\/(instrumental|vocals)(?:\?v=[A-Za-z0-9_.-]{1,48})?$/.test(msg.path)) return;
     const st = await getAuthState();
     const ctrl = new AbortController();
     activeCtrl = ctrl;

@@ -1598,7 +1598,9 @@ namespace YtKaraokeTray
         {
             var parts = GetSelectedSongParts();
             if (parts == null || parts.Length < 3) return;
-            try { Process.Start(new ProcessStartInfo(parts[2]) { UseShellExecute = true }); } catch { }
+            string url = parts[2] ?? "";
+            if (!Regex.IsMatch(url, @"^https://www\.youtube\.com/watch\?v=[A-Za-z0-9_-]{11}$")) return;
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
         }
 
         private void CopySelectedSongLink()

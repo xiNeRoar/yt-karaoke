@@ -51,16 +51,20 @@ class CloudSyncedLogger:
         t = threading.Thread(target=self._bg_sync_loop, daemon=True, name="cloud-log-sync")
         t.start()
 
+    @staticmethod
+    def _clean(s: str) -> str:
+        return " ".join(str(s or "").replace("\r", " ").replace("\n", " ").split())
+
     def info(self, component: str, msg: str) -> None:
-        self.logger.info(f"[{component}] {msg}")
+        self.logger.info(f"[{self._clean(component)}] {self._clean(msg)}")
         self._dirty = True
 
     def warning(self, component: str, msg: str) -> None:
-        self.logger.warning(f"[{component}] {msg}")
+        self.logger.warning(f"[{self._clean(component)}] {self._clean(msg)}")
         self._dirty = True
 
     def error(self, component: str, msg: str) -> None:
-        self.logger.error(f"[{component}] {msg}")
+        self.logger.error(f"[{self._clean(component)}] {self._clean(msg)}")
         self._dirty = True
         self.trigger_sync_async()
 

@@ -8,6 +8,7 @@ Supports:
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -21,6 +22,7 @@ RCLONE_REMOTE = "ytkaraoke_gdrive"
 RCLONE_FOLDER = "YT-Karaoke-Cache"
 CATALOG_FILENAME = "_catalog.json"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_VID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
 def find_rclone_exe() -> Optional[str]:
@@ -354,8 +356,18 @@ class GoogleDriveStorage:
                 songs = cat_doc.get("songs") if isinstance(cat_doc, dict) else None
                 valid_empty = isinstance(songs, dict) and len(songs) == 0 and cat_doc.get("version") == 1 and "updated_at" in cat_doc
                 if isinstance(songs, dict) and (len(songs) > 0 or valid_empty):
+                    sanitized: dict[str, dict] = {}
+                    for k_s, v_s in songs.items():
+                        if not isinstance(v_s, dict):
+                            continue
+                        vid_s = str(v_s.get("video_id") or "")
+                        if not _VID_RE.match(vid_s):
+                            continue
+                        clean_item = dict(v_s)
+                        clean_item["url"] = f"https://www.youtube.com/watch?v={vid_s}"
+                        sanitized[k_s] = clean_item
                     with self._lock:
-                        self._index = songs
+                        self._index = sanitized
                         self._save_index()
                         return len(self._index)
             except Exception:

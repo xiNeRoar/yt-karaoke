@@ -2,18 +2,20 @@
 
 Shared byte-identically between `backend/` (local PC GPU node) and `gateway/` (24/7 NAS Docker gateway):
 - Zero extra pip dependencies (stdlib + httpx + fastapi already installed in both runtimes).
-- Strictly bounded memory (MAX_ROOMS, MAX_PEERS_PER_ROOM, MAX_QUEUE_LEN, LRU search cache, idle room GC).
-- Zero-Trust per-room auth: `host_secret` for TV host actions, ephemeral `guest_key` in TV QR URL for sofa guests.
-- Automatic background pre-separation lookahead: silently triggers `/api/separate` + `/api/lyrics` on the next 2
-  queued uncached songs while the current song plays so friends experience 0-second transitions!
+- Strictly bounded memory: O(1) LRU `BoundedRateLimiter`, MAX_ROOMS, MAX_ROOMS_PER_IP, MAX_PEERS_PER_ROOM,
+  MAX_QUEUE_LEN, LRU search cache, idle WS receive timeout (90s), and idle room GC even with zombie peers.
+- Zero-Trust per-room auth: CSPRNG room codes, 144-bit `host_secret`, ephemeral `guest_key`, first-frame WS JSON
+  auth (zero secrets in WS URLs), strict Origin validation, and server-side metadata/ownership invariants.
+- Automatic background pre-separation lookahead: coalesced + rate-limited against creator IP on top 2 uncached songs.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
+import math
 import os
-import random
 import re
 import secrets
 import socket
@@ -29,23 +31,219 @@ from fastapi import WebSocket
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 ROOM_CODE_RE = re.compile(r"^[0-9]{4,6}$")
+SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+(?::\d{1,5})?$")
 
 MAX_ROOMS = 64
+MAX_ROOMS_PER_IP = 3
 MAX_PEERS_PER_ROOM = 24
 MAX_QUEUE_LEN = 50
 ROOM_IDLE_TTL_SEC = 10800.0  # 3 hours idle auto-GC
+WS_RECV_IDLE_TIMEOUT_SEC = 90.0  # clients ping every 25s
+WS_AUTH_TIMEOUT_SEC = 5.0
+WS_SEND_TIMEOUT_SEC = 1.5
+WS_MSG_WINDOW_SEC = 2.0
+WS_MSG_MAX_PER_WINDOW = 16
 DANMAKU_MIN_INTERVAL_SEC = 1.2
 SEARCH_CACHE_MAX = 200
 SEARCH_CACHE_TTL_SEC = 300.0
+SEARCH_QUERY_MAX_LEN = 120
+SEARCH_MAX_TOKENS = 12
+SEARCH_MAX_BODY_BYTES = 3 * 1024 * 1024
+REFRESH_COOLDOWN_SEC = 2.5
+
+_RESERVED_HOST_NAMES = {"房主", "電視主機", "host", "admin", "系統", "system"}
 
 _SEARCH_CACHE: "OrderedDict[str, tuple[float, list[dict]]]" = OrderedDict()
 _SEARCH_LOCK = threading.Lock()
+_YT_HTTP_SEM = threading.BoundedSemaphore(4)
+_YT_HTTP_CLIENT = httpx.Client(
+    timeout=httpx.Timeout(8.0, connect=4.0),
+    limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+    follow_redirects=False,
+)
+
+
+class BoundedRateLimiter:
+    """Thread-safe O(1) LRU sliding-window rate limiter (immune to O(N^2) spoofed-IP lock DoS)."""
+
+    def __init__(self, max_keys: int = 4096) -> None:
+        self._max_keys = max(64, int(max_keys))
+        self._lock = threading.Lock()
+        self._buckets: "OrderedDict[str, list[float]]" = OrderedDict()
+
+    def allow(self, key: str, limit: int, window_sec: float = 600.0) -> bool:
+        if limit <= 0:
+            return False
+        now = time.time()
+        cutoff = now - window_sec
+        k = (key or "unknown")[:96]
+        with self._lock:
+            hist = self._buckets.get(k)
+            if hist is not None:
+                hist = [t for t in hist if t > cutoff]
+                if len(hist) >= limit:
+                    self._buckets[k] = hist
+                    self._buckets.move_to_end(k)
+                    return False
+                hist.append(now)
+                self._buckets[k] = hist
+                self._buckets.move_to_end(k)
+                return True
+            while len(self._buckets) >= self._max_keys:
+                self._buckets.popitem(last=False)
+            self._buckets[k] = [now]
+            return True
+
+
+def _parse_ip_str(raw: str) -> Optional[str]:
+    s = (raw or "").strip()
+    if not s or len(s) > 64:
+        return None
+    try:
+        return str(ipaddress.ip_address(s))
+    except ValueError:
+        return None
+
+
+def is_private_or_loopback_ip(raw: str) -> bool:
+    s = (raw or "").strip()
+    if not s:
+        return False
+    try:
+        ip = ipaddress.ip_address(s)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+    except ValueError:
+        return False
+
+
+def _parse_trusted_proxy_nets() -> list:
+    raw = os.environ.get("TRUSTED_PROXY_CIDRS", "").strip()
+    nets = []
+    if raw:
+        for tok in raw.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                nets.append(ipaddress.ip_network(tok, strict=False))
+            except ValueError:
+                pass
+    return nets
+
+
+_TRUSTED_PROXY_NETS = _parse_trusted_proxy_nets()
+
+
+def _is_trusted_proxy_peer(peer_host: str) -> bool:
+    if not peer_host:
+        return False
+    try:
+        ip = ipaddress.ip_address(peer_host)
+    except ValueError:
+        return False
+    if _TRUSTED_PROXY_NETS:
+        return any(ip in net for net in _TRUSTED_PROXY_NETS)
+    # Default: trust proxy headers ONLY when the direct TCP peer is a local/private reverse proxy
+    # (Docker bridge, Nginx Proxy Manager, Synology proxy, loopback).
+    return bool(ip.is_private or ip.is_loopback)
+
+
+def extract_client_ip(headers: Any, peer_host: str, trust_proxy_headers: bool = True) -> str:
+    """Safely extract and validate client IP; never trust spoofed proxy headers from untrusted peers."""
+    clean_peer = _parse_ip_str(peer_host) or "127.0.0.1"
+    if not trust_proxy_headers or not _is_trusted_proxy_peer(clean_peer):
+        return clean_peer
+
+    for hdr in ("cf-connecting-ip", "x-real-ip"):
+        cand = _parse_ip_str(headers.get(hdr) or "")
+        if cand:
+            return cand
+
+    xff = (headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        # Pick rightmost untrusted hop (or first valid IP if all hops are private)
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        valid = [v for p in parts if (v := _parse_ip_str(p))]
+        for ip_s in reversed(valid):
+            if not _is_trusted_proxy_peer(ip_s):
+                return ip_s
+        if valid:
+            return valid[0]
+    return clean_peer
+
+
+def is_allowed_origin(
+    origin: Optional[str],
+    request_host: str = "",
+    public_base_url: str = "",
+    allowed_ext_ids: Optional[set[str]] = None,
+    allow_local_port: Optional[int] = None,
+) -> bool:
+    """Strict (scheme, netloc) Origin check shared by HTTP CORS middleware AND WebSocket handshakes."""
+    if not origin:
+        return False
+    orig = origin.strip().rstrip("/")
+    if orig == "https://www.youtube.com":
+        return True
+    if orig.startswith("chrome-extension://"):
+        ext_id = orig[len("chrome-extension://"):].split("/", 1)[0]
+        if allowed_ext_ids:
+            return ext_id in allowed_ext_ids
+        return bool(ext_id and re.match(r"^[a-p]{32}$", ext_id))
+    try:
+        u = urlparse(orig)
+        if u.scheme not in ("http", "https") or not u.netloc:
+            return False
+        orig_netloc = u.netloc.lower()
+        if public_base_url:
+            pu = urlparse(public_base_url)
+            if u.scheme == pu.scheme and orig_netloc == pu.netloc.lower():
+                return True
+            # When PUBLIC_BASE_URL is https, never allow http downgrade to the same host
+            if pu.scheme == "https" and orig_netloc == pu.netloc.lower():
+                return False
+        if request_host:
+            req_h = request_host.strip().lower()
+            if orig_netloc == req_h:
+                if public_base_url and urlparse(public_base_url).scheme == "https" and u.scheme != "https":
+                    return False
+                return True
+        if allow_local_port is not None:
+            if u.scheme == "http" and orig_netloc in (
+                f"127.0.0.1:{allow_local_port}",
+                f"localhost:{allow_local_port}",
+            ):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def build_safe_room_base_url(
+    public_base_url: str,
+    headers: Any,
+    url_scheme: str = "https",
+    allow_lan_rewrite: bool = False,
+) -> str:
+    """Construct validated base URL for QR links (immune to Host / X-Forwarded-Proto header injection)."""
+    pub = (public_base_url or "").strip().rstrip("/")
+    if pub:
+        return pub
+    raw_proto = (headers.get("x-forwarded-proto") or url_scheme or "http").split(",")[0].strip().lower()
+    proto = raw_proto if raw_proto in ("http", "https") else "http"
+    raw_host = (headers.get("host") or "").strip()
+    if not raw_host or not SAFE_HOST_RE.match(raw_host):
+        return ""
+    if allow_lan_rewrite and (raw_host.startswith("127.0.0.1:") or raw_host.startswith("localhost:")):
+        port_s = raw_host.split(":", 1)[1]
+        raw_host = f"{guess_lan_ipv4()}:{port_s}"
+    return f"{proto}://{raw_host}"
 
 
 def extract_youtube_video_id(raw: str) -> Optional[str]:
     """Extract an 11-char YouTube video ID from a raw ID or any YouTube URL (watch, youtu.be, shorts, music)."""
     s = (raw or "").strip()
-    if not s:
+    if not s or len(s) > 300:
         return None
     if VIDEO_ID_RE.match(s):
         return s
@@ -57,7 +255,7 @@ def extract_youtube_video_id(raw: str) -> Optional[str]:
         if host == "youtu.be":
             seg = u.path.strip("/").split("/")[0]
             return seg if VIDEO_ID_RE.match(seg) else None
-        if host.endswith("youtube.com"):
+        if host == "youtube.com" or host.endswith(".youtube.com"):
             qs = parse_qs(u.query)
             v = (qs.get("v") or [""])[0]
             if VIDEO_ID_RE.match(v):
@@ -71,7 +269,6 @@ def extract_youtube_video_id(raw: str) -> Optional[str]:
 
 
 def _parse_duration_text(text: str) -> int:
-    """Convert YouTube duration label ('3:45', '1:02:10') into integer seconds."""
     if not text:
         return 0
     parts = [p.strip() for p in str(text).split(":") if p.strip().isdigit()]
@@ -84,6 +281,8 @@ def _parse_duration_text(text: str) -> int:
 
 
 def _format_duration_sec(sec: float) -> str:
+    if not isinstance(sec, (int, float)) or not math.isfinite(sec):
+        return ""
     total = max(0, int(round(float(sec or 0))))
     if total <= 0:
         return ""
@@ -95,7 +294,6 @@ def _format_duration_sec(sec: float) -> str:
 
 
 def _extract_yt_initial_data(html_text: str) -> Optional[dict]:
-    """Extract YouTube's embedded `ytInitialData` JSON object using balanced-brace scanning."""
     markers = ("var ytInitialData = ", "window[\"ytInitialData\"] = ", "ytInitialData = ")
     idx = -1
     for m in markers:
@@ -108,7 +306,6 @@ def _extract_yt_initial_data(html_text: str) -> Optional[dict]:
     start = html_text.find("{", idx)
     if start < 0:
         return None
-    # Use raw_decode so embedded braces inside strings never break parsing
     try:
         dec = json.JSONDecoder()
         obj, _ = dec.raw_decode(html_text, start)
@@ -135,12 +332,11 @@ def _walk_video_renderers(node: Any, out: list[dict], limit: int) -> None:
                 channel = "".join(str(r.get("text") or "") for r in owner_runs).strip()
                 dur_txt = str(((vr.get("lengthText") or {}).get("simpleText") or "")).strip()
                 dur_sec = _parse_duration_text(dur_txt)
-                # Skip live streams (no duration) & tiny teasers (< 30s)
                 if title and dur_sec >= 30:
                     out.append({
                         "video_id": vid,
-                        "title": title,
-                        "artist": channel,
+                        "title": title[:160],
+                        "artist": channel[:80],
                         "duration": dur_sec,
                         "duration_text": dur_txt or _format_duration_sec(dur_sec),
                         "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
@@ -162,14 +358,20 @@ def _walk_video_renderers(node: Any, out: list[dict], limit: int) -> None:
 
 
 def _fetch_youtube_oembed(video_id: str) -> Optional[dict]:
-    """Fast zero-key metadata resolution for a pasted YouTube link / raw video ID."""
+    if not VIDEO_ID_RE.match(video_id):
+        return None
     url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json"
     try:
-        r = httpx.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6.0)
-        if r.status_code == 200:
+        if not _YT_HTTP_SEM.acquire(timeout=2.5):
+            return None
+        try:
+            r = _YT_HTTP_CLIENT.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5.0)
+        finally:
+            _YT_HTTP_SEM.release()
+        if r.status_code == 200 and len(r.content) < 65536:
             d = r.json()
-            title = str(d.get("title") or "").strip()
-            author = str(d.get("author_name") or "").strip()
+            title = sanitize_short_text(d.get("title"), 120)
+            author = sanitize_short_text(d.get("author_name"), 60)
             if title:
                 return {
                     "video_id": video_id,
@@ -182,20 +384,12 @@ def _fetch_youtube_oembed(video_id: str) -> Optional[dict]:
                 }
     except Exception:
         pass
-    return {
-        "video_id": video_id,
-        "title": f"YouTube 影片 ({video_id})",
-        "artist": "",
-        "duration": 0,
-        "duration_text": "",
-        "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
-        "cached": False,
-    }
+    return None
 
 
 def _fetch_youtube_search_results(query: str, max_results: int = 12) -> list[dict]:
-    """Pure-HTTP YouTube search via public watch results page with 5-minute bounded LRU cache."""
-    q_norm = re.sub(r"\s+", " ", (query or "").strip())
+    """Pure-HTTP YouTube search via public watch results page with 5-min LRU cache & concurrency cap."""
+    q_norm = re.sub(r"\s+", " ", (query or "").strip())[:SEARCH_QUERY_MAX_LEN]
     if not q_norm:
         return []
     cache_key = q_norm.lower()
@@ -207,6 +401,8 @@ def _fetch_youtube_search_results(query: str, max_results: int = 12) -> list[dic
             return [dict(x) for x in hit[1][:max_results]]
 
     results: list[dict] = []
+    if not _YT_HTTP_SEM.acquire(timeout=3.0):
+        return []
     try:
         search_url = f"https://www.youtube.com/results?search_query={quote_plus(q_norm)}&hl=zh-HK"
         headers = {
@@ -216,9 +412,18 @@ def _fetch_youtube_search_results(query: str, max_results: int = 12) -> list[dic
             ),
             "Accept-Language": "zh-HK,zh-TW;q=0.9,en;q=0.8",
         }
-        r = httpx.get(search_url, headers=headers, timeout=8.0, follow_redirects=True)
-        if r.status_code == 200 and r.text:
-            data = _extract_yt_initial_data(r.text)
+        chunks: list[bytes] = []
+        total_b = 0
+        with _YT_HTTP_CLIENT.stream("GET", search_url, headers=headers) as r:
+            if r.status_code == 200:
+                for ch in r.iter_bytes(65536):
+                    total_b += len(ch)
+                    if total_b > SEARCH_MAX_BODY_BYTES:
+                        break
+                    chunks.append(ch)
+        html_text = b"".join(chunks).decode("utf-8", errors="ignore")
+        if html_text:
+            data = _extract_yt_initial_data(html_text)
             if data:
                 raw_vids: list[dict] = []
                 _walk_video_renderers(data, raw_vids, max_results * 2)
@@ -232,6 +437,8 @@ def _fetch_youtube_search_results(query: str, max_results: int = 12) -> list[dic
                             break
     except Exception:
         results = []
+    finally:
+        _YT_HTTP_SEM.release()
 
     if results:
         with _SEARCH_LOCK:
@@ -250,7 +457,7 @@ def search_songs_unified(
     max_duration_min: int = 20,
 ) -> list[dict]:
     """Unified search combining instant 0ms cached song library + YouTube live search + direct URL paste."""
-    q_raw = (query or "").strip()
+    q_raw = (query or "").strip()[:SEARCH_QUERY_MAX_LEN]
     catalog_by_id: dict[str, dict] = {}
     for it in catalog_items:
         vid = str(it.get("video_id") or "")
@@ -270,21 +477,28 @@ def search_songs_unified(
             "cached": True,
         }
 
-    # Empty query: return all cached songs sorted newest-first for instant full-library browsing
     if not q_raw:
         ordered = sorted(catalog_items, key=lambda it: float(it.get("created_at") or 0), reverse=True)
         return [_fmt_cached(it) for it in ordered[:limit]]
 
-    # Direct pasted YouTube URL or 11-char video ID
     direct_vid = extract_youtube_video_id(q_raw)
     if direct_vid:
         if direct_vid in catalog_by_id:
             return [_fmt_cached(catalog_by_id[direct_vid])]
         meta = _fetch_youtube_oembed(direct_vid)
-        return [meta] if meta else []
+        if meta:
+            return [meta]
+        return [{
+            "video_id": direct_vid,
+            "title": f"YouTube 影片 ({direct_vid})",
+            "artist": "",
+            "duration": 0,
+            "duration_text": "",
+            "thumbnail": f"https://i.ytimg.com/vi/{direct_vid}/hqdefault.jpg",
+            "cached": False,
+        }]
 
-    # 1) Match local/cloud cached catalog first (0ms instant songs!)
-    tokens = [t for t in re.split(r"\s+", q_raw.lower()) if t]
+    tokens = [t for t in re.split(r"\s+", q_raw.lower()) if t][:SEARCH_MAX_TOKENS]
     cached_hits: list[dict] = []
     seen_vids: set[str] = set()
     for it in catalog_items:
@@ -300,7 +514,6 @@ def search_songs_unified(
     if not include_youtube or len(cached_hits) >= limit:
         return cached_hits[:limit]
 
-    # 2) Append YouTube live search results (marking any cached hit as `cached: True` and deduplicating)
     max_sec = max(120, int(max_duration_min or 20) * 60)
     yt_hits = _fetch_youtube_search_results(q_raw, max_results=max(8, limit))
     combined = list(cached_hits)
@@ -345,13 +558,38 @@ def sanitize_short_text(raw: Any, max_len: int = 40, default: str = "") -> str:
     return txt[:max_len]
 
 
+def _finite_float(raw: Any, lo: float, hi: float, default: float = 0.0) -> float:
+    try:
+        v = float(raw)
+        if not math.isfinite(v):
+            return default
+        return max(lo, min(hi, v))
+    except Exception:
+        return default
+
+
+def _safe_json_dumps(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, allow_nan=False)
+
+
 @dataclass
 class PeerConn:
     ws: WebSocket
     peer_id: str
     role: str  # "host" | "guest"
     name: str
+    client_ip: str = ""
     last_danmaku_at: float = 0.0
+    msg_times: list[float] = field(default_factory=list)
+
+    def allow_ws_message(self) -> bool:
+        now = time.time()
+        cutoff = now - WS_MSG_WINDOW_SEC
+        self.msg_times = [t for t in self.msg_times if t > cutoff]
+        if len(self.msg_times) >= WS_MSG_MAX_PER_WINDOW:
+            return False
+        self.msg_times.append(now)
+        return True
 
 
 @dataclass
@@ -359,8 +597,11 @@ class RoomState:
     code: str
     host_secret: str
     guest_key: str
+    creator_ip: str = "127.0.0.1"
     created_at: float = field(default_factory=time.time)
     last_activity: float = field(default_factory=time.time)
+    last_refresh_at: float = 0.0
+    refresh_inflight: bool = False
     current: Optional[dict] = None
     queue: list[dict] = field(default_factory=list)
     player: dict = field(default_factory=lambda: {
@@ -379,6 +620,10 @@ class RoomState:
 
     def snapshot(self) -> dict:
         guests = [p.name for p in self.peers.values() if p.role == "guest"]
+        pub_q = [
+            {k: v for k, v in q.items() if k != "added_by_peer_id"}
+            for q in self.queue
+        ]
         return {
             "code": self.code,
             "host_online": self.has_host_online(),
@@ -386,18 +631,18 @@ class RoomState:
             "guest_count": len(guests),
             "guests": guests[:12],
             "current": dict(self.current) if self.current else None,
-            "queue": [dict(q) for q in self.queue],
+            "queue": pub_q,
             "player": dict(self.player),
         }
 
 
 class PartyRoomManager:
-    """Async-safe production Party Room manager with automatic background pre-separation lookahead."""
+    """Async-safe production Party Room manager with hardened auth, quotas, and coalesced lookahead."""
 
     def __init__(
         self,
         get_status_fn: Callable[[str], dict],
-        trigger_separate_fn: Callable[[str], dict],
+        trigger_separate_fn: Callable[..., dict],
         trigger_lyrics_fn: Callable[[str], dict],
         is_cached_fn: Callable[[str], bool],
         get_song_meta_fn: Callable[[str], dict],
@@ -413,21 +658,32 @@ class PartyRoomManager:
         self._is_gpu_available = is_gpu_available_fn
         self._presep_inflight: set[str] = set()
 
-    def _gc_idle_rooms_locked(self) -> None:
+    def _call_trigger_separate(self, vid: str, client_ip: str) -> dict:
+        try:
+            return self._trigger_separate(vid, client_ip) or {}
+        except TypeError:
+            return self._trigger_separate(vid) or {}
+
+    def _gc_idle_rooms_locked(self) -> list[PeerConn]:
+        """Evict expired rooms (even if zombie peers remain attached) and return sockets to close."""
         now = time.time()
+        to_close: list[PeerConn] = []
         expired = [
             code for code, rm in self._rooms.items()
-            if (now - rm.last_activity) > ROOM_IDLE_TTL_SEC and not rm.peers
+            if (now - rm.last_activity) > ROOM_IDLE_TTL_SEC
         ]
         for code in expired:
-            self._rooms.pop(code, None)
-        # Hard cap safeguard: evict oldest idle room if at capacity
+            rm = self._rooms.pop(code, None)
+            if rm:
+                to_close.extend(rm.peers.values())
+                rm.peers.clear()
         while len(self._rooms) >= MAX_ROOMS:
             idle = [rm for rm in self._rooms.values() if not rm.peers]
             if not idle:
                 break
             oldest = min(idle, key=lambda r: r.last_activity)
             self._rooms.pop(oldest.code, None)
+        return to_close
 
     def create_room(
         self,
@@ -435,29 +691,46 @@ class PartyRoomManager:
         initial_title: str = "",
         initial_artist: str = "",
         initial_duration: float = 0.0,
+        creator_ip: str = "127.0.0.1",
     ) -> dict:
+        clean_ip = _parse_ip_str(creator_ip) or "127.0.0.1"
         with self._lock:
             self._gc_idle_rooms_locked()
+            ip_rooms = [rm for rm in self._rooms.values() if rm.creator_ip == clean_ip]
+            if len(ip_rooms) >= MAX_ROOMS_PER_IP:
+                # Reclaim oldest peerless room from same creator IP before rejecting
+                empty_own = [rm for rm in ip_rooms if not rm.peers]
+                if empty_own:
+                    oldest_own = min(empty_own, key=lambda r: r.last_activity)
+                    self._rooms.pop(oldest_own.code, None)
+                else:
+                    raise RuntimeError("你已開啟過多 K 房，請先關閉舊 K 房再試")
             if len(self._rooms) >= MAX_ROOMS:
                 raise RuntimeError("同時開啟嘅 K 房已達上限，請稍後再試")
             code = ""
             for _ in range(40):
-                cand = f"{random.randint(1000, 9999)}"
+                cand = f"{1000 + secrets.randbelow(9000)}"
                 if cand not in self._rooms:
                     code = cand
                     break
             if not code:
-                code = f"{random.randint(100000, 999999)}"
+                code = f"{100000 + secrets.randbelow(900000)}"
             host_secret = secrets.token_urlsafe(18)
-            guest_key = secrets.token_urlsafe(9)
-            rm = RoomState(code=code, host_secret=host_secret, guest_key=guest_key)
+            guest_key = secrets.token_urlsafe(12)
+            rm = RoomState(
+                code=code,
+                host_secret=host_secret,
+                guest_key=guest_key,
+                creator_ip=clean_ip,
+            )
             if initial_video_id and VIDEO_ID_RE.match(initial_video_id):
                 meta = self._get_song_meta(initial_video_id) or {}
+                eff_dur = int(round(_finite_float(meta.get("duration") or initial_duration, 0.0, 86400.0, 0.0)))
                 rm.current = {
                     "video_id": initial_video_id,
-                    "title": sanitize_short_text(initial_title or meta.get("title") or initial_video_id, 120),
-                    "artist": sanitize_short_text(initial_artist or meta.get("artist") or "", 60),
-                    "duration": int(round(float(initial_duration or meta.get("duration") or 0))),
+                    "title": sanitize_short_text(meta.get("title") or initial_title or initial_video_id, 120),
+                    "artist": sanitize_short_text(meta.get("artist") or initial_artist or "", 60),
+                    "duration": eff_dur,
                     "thumbnail": f"https://i.ytimg.com/vi/{initial_video_id}/hqdefault.jpg",
                     "added_by": "房主",
                 }
@@ -510,12 +783,18 @@ class PartyRoomManager:
         artist: str,
         duration: int,
         added_by: str,
+        added_by_peer_id: str = "",
     ) -> dict:
         cached = self._is_cached(video_id)
         meta = self._get_song_meta(video_id) or {}
-        eff_title = sanitize_short_text(title or meta.get("title") or video_id, 120)
-        eff_artist = sanitize_short_text(artist or meta.get("artist") or "", 60)
-        eff_dur = int(round(float(duration or meta.get("duration") or 0)))
+        if not meta.get("title"):
+            oe = _fetch_youtube_oembed(video_id)
+            if oe:
+                meta = oe
+        # Prefer server-verified metadata (catalog or YouTube oEmbed) over untrusted client title!
+        eff_title = sanitize_short_text(meta.get("title") or title or video_id, 120)
+        eff_artist = sanitize_short_text(meta.get("artist") or artist or "", 60)
+        eff_dur = int(round(_finite_float(meta.get("duration") or duration, 0.0, 86400.0, 0.0)))
         status_str = "ready" if cached else "idle"
         progress = 100 if cached else 0
         if not cached:
@@ -528,7 +807,7 @@ class PartyRoomManager:
                     progress = 100
                 elif s_val in ("queued", "running"):
                     status_str = s_val
-                    progress = int(st.get("progress") or 5)
+                    progress = int(_finite_float(st.get("progress"), 0.0, 99.0, 5.0))
             except Exception:
                 pass
         return {
@@ -539,104 +818,124 @@ class PartyRoomManager:
             "duration": eff_dur,
             "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
             "added_by": sanitize_short_text(added_by, 24, default="朋友"),
+            "added_by_peer_id": added_by_peer_id,
             "added_at": time.time(),
             "cached": cached,
             "sep_status": status_str,
             "sep_progress": progress,
         }
 
-    def refresh_queue_statuses(self, code: str) -> bool:
-        """Poll current separation status for non-ready items and trigger lookahead on top 2 uncached items."""
-        rm = self.get_room(code)
-        if not rm:
-            return False
+    def refresh_queue_statuses(self, code: str, force: bool = False) -> bool:
+        """Coalesced lookahead poller: checks top 8 queued songs & triggers separation on top 2 uncached items."""
+        now = time.time()
         with self._lock:
-            items_snap = [dict(q) for q in rm.queue]
-        if not items_snap:
-            return False
-
-        changed = False
-        gpu_ok = self._is_gpu_available()
-        to_trigger_sep: list[str] = []
-        to_trigger_lyrics: list[str] = []
-        updates: dict[str, tuple[bool, str, int]] = {}
-
-        for idx, it in enumerate(items_snap):
-            vid = it["video_id"]
-            if it.get("sep_status") == "ready" and it.get("cached"):
-                continue
-            try:
-                if self._is_cached(vid):
-                    updates[vid] = (True, "ready", 100)
-                    to_trigger_lyrics.append(vid)
-                    continue
-                st = self._get_status(vid) or {}
-                s_val = str(st.get("status") or "idle")
-                prog = int(st.get("progress") or 0)
-                if s_val == "ready":
-                    updates[vid] = (True, "ready", 100)
-                    to_trigger_lyrics.append(vid)
-                elif s_val in ("queued", "running"):
-                    updates[vid] = (False, s_val, max(2, min(99, prog)))
-                elif s_val == "error":
-                    updates[vid] = (False, "error", 0)
-                else:
-                    updates[vid] = (False, "idle", 0)
-                    if idx < 2 and gpu_ok:
-                        to_trigger_sep.append(vid)
-            except Exception:
-                pass
-
-        for vid in to_trigger_sep[:2]:
-            with self._lock:
-                if vid in self._presep_inflight:
-                    continue
-                self._presep_inflight.add(vid)
-            try:
-                res = self._trigger_separate(vid) or {}
-                s_val = str(res.get("status") or "queued")
-                prog = int(res.get("progress") or 5)
-                updates[vid] = (s_val == "ready", s_val, 100 if s_val == "ready" else max(2, prog))
-            except Exception:
-                pass
-            finally:
-                with self._lock:
-                    self._presep_inflight.discard(vid)
-
-        for vid in to_trigger_lyrics[:2]:
-            try:
-                self._trigger_lyrics(vid)
-            except Exception:
-                pass
-
-        with self._lock:
-            rm_cur = self._rooms.get(code)
-            if not rm_cur:
+            rm = self._rooms.get(code)
+            if not rm or not rm.queue:
                 return False
-            for q in rm_cur.queue:
-                u = updates.get(q["video_id"])
-                if u:
-                    c_new, st_new, p_new = u
-                    if q.get("cached") != c_new or q.get("sep_status") != st_new or q.get("sep_progress") != p_new:
-                        q["cached"] = c_new
-                        q["sep_status"] = st_new
-                        q["sep_progress"] = p_new
-                        changed = True
-        return changed
+            if rm.refresh_inflight:
+                return False
+            if not force and (now - rm.last_refresh_at) < REFRESH_COOLDOWN_SEC:
+                return False
+            rm.refresh_inflight = True
+            rm.last_refresh_at = now
+            creator_ip = rm.creator_ip
+            items_snap = [dict(q) for q in rm.queue[:8]]
 
-    async def broadcast(self, code: str, payload: dict, exclude_peer: Optional[str] = None) -> None:
-        rm = self.get_room(code)
-        if not rm:
+        try:
+            changed = False
+            gpu_ok = self._is_gpu_available()
+            to_trigger_sep: list[str] = []
+            to_trigger_lyrics: list[str] = []
+            updates: dict[str, tuple[bool, str, int]] = {}
+
+            for idx, it in enumerate(items_snap):
+                vid = it["video_id"]
+                if it.get("sep_status") == "ready" and it.get("cached"):
+                    continue
+                try:
+                    if self._is_cached(vid):
+                        updates[vid] = (True, "ready", 100)
+                        if gpu_ok:
+                            to_trigger_lyrics.append(vid)
+                        continue
+                    st = self._get_status(vid) or {}
+                    s_val = str(st.get("status") or "idle")
+                    prog = int(_finite_float(st.get("progress"), 0.0, 100.0, 0.0))
+                    if s_val == "ready":
+                        updates[vid] = (True, "ready", 100)
+                        if gpu_ok:
+                            to_trigger_lyrics.append(vid)
+                    elif s_val in ("queued", "running"):
+                        updates[vid] = (False, s_val, max(2, min(99, prog)))
+                    elif s_val == "error":
+                        updates[vid] = (False, "error", 0)
+                    else:
+                        updates[vid] = (False, "idle", 0)
+                        if idx < 2 and gpu_ok:
+                            to_trigger_sep.append(vid)
+                except Exception:
+                    pass
+
+            for vid in to_trigger_sep[:2]:
+                with self._lock:
+                    if vid in self._presep_inflight:
+                        continue
+                    self._presep_inflight.add(vid)
+                try:
+                    res = self._call_trigger_separate(vid, creator_ip)
+                    s_val = str(res.get("status") or "idle")
+                    prog = int(_finite_float(res.get("progress"), 0.0, 100.0, 5.0))
+                    if s_val == "ready":
+                        updates[vid] = (True, "ready", 100)
+                    elif s_val in ("queued", "running"):
+                        updates[vid] = (False, s_val, max(2, min(99, prog)))
+                except Exception:
+                    pass
+                finally:
+                    with self._lock:
+                        self._presep_inflight.discard(vid)
+
+            if gpu_ok:
+                for vid in to_trigger_lyrics[:2]:
+                    try:
+                        self._trigger_lyrics(vid)
+                    except Exception:
+                        pass
+
+            with self._lock:
+                rm_cur = self._rooms.get(code)
+                if not rm_cur:
+                    return False
+                for q in rm_cur.queue:
+                    u = updates.get(q["video_id"])
+                    if u:
+                        c_new, st_new, p_new = u
+                        if q.get("cached") != c_new or q.get("sep_status") != st_new or q.get("sep_progress") != p_new:
+                            q["cached"] = c_new
+                            q["sep_status"] = st_new
+                            q["sep_progress"] = p_new
+                            changed = True
+            return changed
+        finally:
+            with self._lock:
+                rm_fin = self._rooms.get(code)
+                if rm_fin:
+                    rm_fin.refresh_inflight = False
+
+    async def _send_parallel(self, code: str, targets: list[PeerConn], payload: dict) -> None:
+        if not targets:
             return
-        with self._lock:
-            targets = [p for pid, p in rm.peers.items() if pid != exclude_peer]
-        dead: list[str] = []
-        raw = json.dumps(payload, ensure_ascii=False)
-        for p in targets:
+        raw = _safe_json_dumps(payload)
+
+        async def _send_one(p: PeerConn) -> Optional[str]:
             try:
-                await asyncio.wait_for(p.ws.send_text(raw), timeout=4.0)
+                await asyncio.wait_for(p.ws.send_text(raw), timeout=WS_SEND_TIMEOUT_SEC)
+                return None
             except Exception:
-                dead.append(p.peer_id)
+                return p.peer_id
+
+        results = await asyncio.gather(*(_send_one(p) for p in targets), return_exceptions=True)
+        dead = [r for r in results if isinstance(r, str)]
         if dead:
             with self._lock:
                 rm_now = self._rooms.get(code)
@@ -644,18 +943,21 @@ class PartyRoomManager:
                     for pid in dead:
                         rm_now.peers.pop(pid, None)
 
+    async def broadcast(self, code: str, payload: dict, exclude_peer: Optional[str] = None) -> None:
+        rm = self.get_room(code)
+        if not rm:
+            return
+        with self._lock:
+            targets = [p for pid, p in rm.peers.items() if pid != exclude_peer]
+        await self._send_parallel(code, targets, payload)
+
     async def send_to_hosts(self, code: str, payload: dict) -> None:
         rm = self.get_room(code)
         if not rm:
             return
         with self._lock:
             targets = [p for p in rm.peers.values() if p.role == "host"]
-        raw = json.dumps(payload, ensure_ascii=False)
-        for p in targets:
-            try:
-                await asyncio.wait_for(p.ws.send_text(raw), timeout=4.0)
-            except Exception:
-                pass
+        await self._send_parallel(code, targets, payload)
 
     async def broadcast_state(self, code: str, toast: str = "") -> None:
         snap = self.get_room_public_state(code)
@@ -670,41 +972,77 @@ class PartyRoomManager:
         self,
         ws: WebSocket,
         code: str,
-        role: str,
-        secret_or_key: str,
-        name: str,
+        role: str = "guest",
+        secret_or_key: str = "",
+        name: str = "",
+        client_ip: str = "",
     ) -> None:
         rm = self.get_room(code)
         if not rm:
             await ws.close(code=4404, reason="Room not found")
             return
-        if role == "host":
-            if not self.verify_host_secret(code, secret_or_key):
-                await ws.close(code=4403, reason="Invalid host secret")
-                return
-        else:
-            role = "guest"
-            if not self.verify_guest_key(code, secret_or_key):
-                await ws.close(code=4403, reason="Invalid room key")
-                return
 
         with self._lock:
             if len(rm.peers) >= MAX_PEERS_PER_ROOM:
                 await ws.close(code=4429, reason="Room full")
                 return
 
-        await ws.accept()
+        # Support BOTH secure first-frame JSON auth (zero secrets in WS URL!) and legacy query-key auth
+        eff_role = role
+        eff_key = secret_or_key
+        eff_name = name
+
+        if eff_key:
+            if eff_role == "host":
+                if not self.verify_host_secret(code, eff_key):
+                    await ws.close(code=4403, reason="Invalid host secret")
+                    return
+            else:
+                eff_role = "guest"
+                if not self.verify_guest_key(code, eff_key):
+                    await ws.close(code=4403, reason="Invalid room key")
+                    return
+            await ws.accept()
+        else:
+            await ws.accept()
+            try:
+                raw_auth = await asyncio.wait_for(ws.receive_text(), timeout=WS_AUTH_TIMEOUT_SEC)
+                auth_msg = json.loads(raw_auth) if len(raw_auth) <= 2048 else None
+            except Exception:
+                await ws.close(code=4401, reason="Auth timeout")
+                return
+            if not isinstance(auth_msg, dict) or auth_msg.get("type") != "auth":
+                await ws.close(code=4401, reason="Auth required")
+                return
+            eff_role = str(auth_msg.get("role") or "guest")
+            eff_key = str(auth_msg.get("key") or "")
+            eff_name = str(auth_msg.get("name") or name or "")
+            if eff_role == "host":
+                if not self.verify_host_secret(code, eff_key):
+                    await ws.close(code=4403, reason="Invalid host secret")
+                    return
+            else:
+                eff_role = "guest"
+                if not self.verify_guest_key(code, eff_key):
+                    await ws.close(code=4403, reason="Invalid room key")
+                    return
+
         peer_id = secrets.token_hex(6)
-        clean_name = sanitize_short_text(name, 20, default=("電視主機" if role == "host" else "朋友"))
-        peer = PeerConn(ws=ws, peer_id=peer_id, role=role, name=clean_name)
+        clean_name = sanitize_short_text(eff_name, 20, default=("電視主機" if eff_role == "host" else "朋友"))
+        if eff_role == "guest" and clean_name.lower() in _RESERVED_HOST_NAMES:
+            clean_name = "朋友"
+        peer = PeerConn(ws=ws, peer_id=peer_id, role=eff_role, name=clean_name, client_ip=client_ip)
 
         with self._lock:
-            rm.peers[peer_id] = peer
-            rm.last_activity = time.time()
+            rm_now = self._rooms.get(code)
+            if not rm_now or len(rm_now.peers) >= MAX_PEERS_PER_ROOM:
+                await ws.close(code=4429, reason="Room unavailable")
+                return
+            rm_now.peers[peer_id] = peer
+            rm_now.last_activity = time.time()
 
-        await self.broadcast_state(code, toast=(f"📱 {clean_name} 加入咗 K 房" if role == "guest" else ""))
+        await self.broadcast_state(code, toast=(f"📱 {clean_name} 加入咗 K 房" if eff_role == "guest" else ""))
 
-        # Periodic status watcher task (only runs while connected; updates queue pre-separation progress)
         stop_bg = asyncio.Event()
 
         async def _status_poller() -> None:
@@ -714,23 +1052,24 @@ class PartyRoomManager:
                     break
                 except asyncio.TimeoutError:
                     pass
-                # Only first peer in room drives background polling to avoid duplicate work
-                rm_now = self.get_room(code)
-                if not rm_now:
+                rm_check = self.get_room(code)
+                if not rm_check:
                     break
                 with self._lock:
-                    first_pid = next(iter(rm_now.peers), None)
-                    has_pending = any(q.get("sep_status") != "ready" for q in rm_now.queue)
+                    first_pid = next(iter(rm_check.peers), None)
+                    has_pending = any(q.get("sep_status") != "ready" for q in rm_check.queue[:8])
                 if first_pid == peer_id and has_pending:
-                    changed = await asyncio.to_thread(self.refresh_queue_statuses, code)
+                    changed = await asyncio.to_thread(self.refresh_queue_statuses, code, False)
                     if changed:
                         await self.broadcast_state(code)
 
         poller_task = asyncio.create_task(_status_poller())
         try:
             while True:
-                raw_msg = await ws.receive_text()
+                raw_msg = await asyncio.wait_for(ws.receive_text(), timeout=WS_RECV_IDLE_TIMEOUT_SEC)
                 if len(raw_msg) > 8192:
+                    continue
+                if not peer.allow_ws_message():
                     continue
                 try:
                     data = json.loads(raw_msg)
@@ -761,14 +1100,14 @@ class PartyRoomManager:
 
         if mtype == "ping":
             try:
-                await peer.ws.send_text('{"type":"pong"}')
+                await asyncio.wait_for(peer.ws.send_text('{"type":"pong"}'), timeout=WS_SEND_TIMEOUT_SEC)
             except Exception:
                 pass
             return
 
         if mtype == "set_name":
             new_n = sanitize_short_text(msg.get("name"), 20)
-            if new_n:
+            if new_n and (peer.role == "host" or new_n.lower() not in _RESERVED_HOST_NAMES):
                 with self._lock:
                     peer.name = new_n
                 await self.broadcast_state(code)
@@ -784,8 +1123,9 @@ class PartyRoomManager:
                 vid,
                 str(msg.get("title") or ""),
                 str(msg.get("artist") or ""),
-                int(msg.get("duration") or 0),
+                int(_finite_float(msg.get("duration"), 0.0, 86400.0, 0.0)),
                 peer.name,
+                peer.peer_id,
             )
             with self._lock:
                 if len(rm.queue) >= MAX_QUEUE_LEN:
@@ -800,8 +1140,7 @@ class PartyRoomManager:
                 else f"🎵 {peer.name} 點了《{entry['title']}》"
             )
             await self.broadcast_state(code, toast=toast)
-            # Trigger background lookahead immediately off the event loop!
-            changed = await asyncio.to_thread(self.refresh_queue_statuses, code)
+            changed = await asyncio.to_thread(self.refresh_queue_statuses, code, True)
             if changed:
                 await self.broadcast_state(code)
             return
@@ -817,7 +1156,7 @@ class PartyRoomManager:
                     promoted_title = item.get("title", "")
             if promoted_title:
                 await self.broadcast_state(code, toast=f"⬆️ {peer.name} 插播了《{promoted_title}》")
-                changed = await asyncio.to_thread(self.refresh_queue_statuses, code)
+                changed = await asyncio.to_thread(self.refresh_queue_statuses, code, False)
                 if changed:
                     await self.broadcast_state(code)
             return
@@ -828,16 +1167,15 @@ class PartyRoomManager:
             with self._lock:
                 idx = next((i for i, q in enumerate(rm.queue) if q.get("uid") == uid), -1)
                 if idx >= 0:
-                    removed_title = rm.queue.pop(idx).get("title", "")
+                    owner_pid = rm.queue[idx].get("added_by_peer_id", "")
+                    if peer.role == "host" or not owner_pid or owner_pid == peer.peer_id:
+                        removed_title = rm.queue.pop(idx).get("title", "")
             if removed_title:
                 await self.broadcast_state(code, toast=f"✕ {peer.name} 移除了《{removed_title}》")
             return
 
         if mtype == "set_vocal_volume":
-            try:
-                val = max(0, min(100, int(round(float(msg.get("value", 0))))))
-            except Exception:
-                return
+            val = int(round(_finite_float(msg.get("value"), 0.0, 100.0, 0.0)))
             with self._lock:
                 rm.player["vocal_volume"] = val
             lbl = "純伴奏 0%" if val == 0 else (f"導唱 {val}%" if val < 95 else "原唱 100%")
@@ -846,10 +1184,7 @@ class PartyRoomManager:
             return
 
         if mtype == "set_semitones":
-            try:
-                val = max(-6, min(6, int(round(float(msg.get("value", 0))))))
-            except Exception:
-                return
+            val = int(round(_finite_float(msg.get("value"), -6.0, 6.0, 0.0)))
             with self._lock:
                 rm.player["semitones"] = val
             lbl = "原調" if val == 0 else (f"+{val} Key" if val > 0 else f"{val} Key")
@@ -882,10 +1217,7 @@ class PartyRoomManager:
             return
 
         if mtype == "set_lyrics_offset":
-            try:
-                off = max(-5.0, min(5.0, round(float(msg.get("value", 0.0)), 1)))
-            except Exception:
-                return
+            off = round(_finite_float(msg.get("value"), -5.0, 5.0, 0.0), 1)
             with self._lock:
                 rm.player["lyrics_offset"] = off
             await self.send_to_hosts(code, {"type": "cmd", "action": "set_lyrics_offset", "value": off, "by": peer.name})
@@ -898,7 +1230,6 @@ class PartyRoomManager:
             next_item = None
             with self._lock:
                 if rm.queue:
-                    # Prefer first ready song if head is still separating so the room never stalls!
                     r_idx = next((i for i, q in enumerate(rm.queue) if q.get("sep_status") == "ready"), 0)
                     next_item = rm.queue.pop(r_idx)
                     rm.current = {
@@ -930,7 +1261,7 @@ class PartyRoomManager:
                     else f"🎵 自動播放下一首：《{next_item['title']}》"
                 )
                 await self.broadcast_state(code, toast=toast)
-                changed = await asyncio.to_thread(self.refresh_queue_statuses, code)
+                changed = await asyncio.to_thread(self.refresh_queue_statuses, code, False)
                 if changed:
                     await self.broadcast_state(code)
             elif mtype == "skip_next":
@@ -945,13 +1276,15 @@ class PartyRoomManager:
             if not txt:
                 return
             peer.last_danmaku_at = now
+            raw_col = sanitize_short_text(msg.get("color"), 16, default="#ffffff")
+            safe_col = raw_col if re.match(r"^#[0-9a-fA-F]{3,6}$", raw_col) else "#ffffff"
             await self.broadcast(
                 code,
                 {
                     "type": "danmaku",
                     "text": txt,
                     "by": peer.name,
-                    "color": sanitize_short_text(msg.get("color"), 16, default="#ffffff"),
+                    "color": safe_col,
                 },
             )
             return
@@ -966,26 +1299,26 @@ class PartyRoomManager:
                             "video_id": vid,
                             "title": sanitize_short_text(msg.get("title") or vid, 120),
                             "artist": sanitize_short_text(msg.get("artist") or "", 60),
-                            "duration": int(round(float(msg.get("duration") or 0))),
+                            "duration": int(round(_finite_float(msg.get("duration"), 0.0, 86400.0, 0.0))),
                             "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
                             "added_by": (rm.current or {}).get("added_by", "房主"),
                         }
                     elif msg.get("title") and rm.current:
                         rm.current["title"] = sanitize_short_text(msg.get("title"), 120)
                 if "vocal_volume" in msg:
-                    rm.player["vocal_volume"] = max(0, min(100, int(round(float(msg.get("vocal_volume") or 0)))))
+                    rm.player["vocal_volume"] = int(round(_finite_float(msg.get("vocal_volume"), 0.0, 100.0, 0.0)))
                 if "semitones" in msg:
-                    rm.player["semitones"] = max(-6, min(6, int(round(float(msg.get("semitones") or 0)))))
+                    rm.player["semitones"] = int(round(_finite_float(msg.get("semitones"), -6.0, 6.0, 0.0)))
                 if "paused" in msg:
                     rm.player["paused"] = bool(msg.get("paused"))
                 if "lyrics_enabled" in msg:
                     rm.player["lyrics_enabled"] = bool(msg.get("lyrics_enabled"))
                 if "lyrics_offset" in msg:
-                    rm.player["lyrics_offset"] = round(float(msg.get("lyrics_offset") or 0.0), 1)
+                    rm.player["lyrics_offset"] = round(_finite_float(msg.get("lyrics_offset"), -5.0, 5.0, 0.0), 1)
                 if "current_time" in msg:
-                    rm.player["current_time"] = max(0.0, round(float(msg.get("current_time") or 0.0), 1))
+                    rm.player["current_time"] = round(_finite_float(msg.get("current_time"), 0.0, 86400.0, 0.0), 1)
                 if "duration" in msg:
-                    rm.player["duration"] = max(0.0, round(float(msg.get("duration") or 0.0), 1))
+                    rm.player["duration"] = round(_finite_float(msg.get("duration"), 0.0, 86400.0, 0.0), 1)
             await self.broadcast_state(code)
             return
 

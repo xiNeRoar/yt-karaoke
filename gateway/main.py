@@ -36,7 +36,9 @@ _RAW_BASE = os.environ.get(
 
 
 def _bootstrap_gateway_assets() -> None:
-    """Self-bootstrap companion module & PWA static assets in single-file Portainer containers."""
+    """Optional opt-in asset bootstrap for legacy single-file containers (disabled by default for supply-chain safety)."""
+    if os.environ.get("GATEWAY_ALLOW_BOOTSTRAP", "").strip() != "1":
+        return
     needed = [
         "ktv_rooms.py",
         "static/index.html",
@@ -52,7 +54,7 @@ def _bootstrap_gateway_assets() -> None:
             dst = _APP_DIR / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             try:
-                r = httpx.get(f"{_RAW_BASE}/{rel}", timeout=15.0, follow_redirects=True)
+                r = httpx.get(f"{_RAW_BASE}/{rel}", timeout=15.0, follow_redirects=False)
                 if r.status_code == 200 and r.content:
                     dst.write_bytes(r.content)
             except Exception as exc:
@@ -62,8 +64,13 @@ def _bootstrap_gateway_assets() -> None:
 _bootstrap_gateway_assets()
 
 from ktv_rooms import (
+    BoundedRateLimiter,
     PartyRoomManager,
     ROOM_CODE_RE,
+    build_safe_room_base_url,
+    extract_client_ip,
+    is_allowed_origin,
+    is_private_or_loopback_ip,
     search_songs_unified,
 )
 
@@ -111,22 +118,12 @@ OFFLINE_MSG = "AI 伺服器休息中，現有歌庫仍可免費唱"
 def _is_allowed_origin(origin: Optional[str], request_host: str = "") -> bool:
     if not origin:
         return True
-    if origin == "https://www.youtube.com":
-        return True
-    if origin.startswith("chrome-extension://"):
-        if not ALLOWED_EXT_IDS:
-            return True
-        ext_id = origin.replace("chrome-extension://", "").split("/")[0]
-        return ext_id in ALLOWED_EXT_IDS
-    try:
-        netloc = (urlparse(origin).netloc or "").lower()
-        if request_host and netloc == request_host.lower():
-            return True
-        if PUBLIC_BASE_URL and netloc == (urlparse(PUBLIC_BASE_URL).netloc or "").lower():
-            return True
-    except Exception:
-        pass
-    return False
+    return is_allowed_origin(
+        origin,
+        request_host=request_host,
+        public_base_url=PUBLIC_BASE_URL,
+        allowed_ext_ids=ALLOWED_EXT_IDS,
+    )
 
 
 class GatewayState:
@@ -139,12 +136,21 @@ class GatewayState:
         self._lyrics_missing: "OrderedDict[str, float]" = OrderedDict()
         self._lyrics_missing_max = 2000
         self._lyrics_missing_ttl = 60.0
-        self._lyrics_refreshing: dict[str, float] = {}
+        self._lyrics_refreshing: "OrderedDict[str, float]" = OrderedDict()
+        self._lyrics_refreshing_max = 200
         self._lyrics_refresh_ttl = 1200.0
+        self._lyrics_force_cooldown_sec = 300.0
         self._clients: dict[str, dict] = {}
-        self._rate_hist: dict[str, list[float]] = {}
-        self._lyrics_rate_hist: dict[str, list[float]] = {}
-        self._activate_rate_hist: dict[str, list[float]] = {}
+        self._max_clients_per_ip = 10
+        self._sep_limiter = BoundedRateLimiter(max_keys=4096)
+        self._lyrics_limiter = BoundedRateLimiter(max_keys=4096)
+        self._activate_limiter = BoundedRateLimiter(max_keys=4096)
+        self._rooms_limiter = BoundedRateLimiter(max_keys=4096)
+        self._search_limiter = BoundedRateLimiter(max_keys=4096)
+        self._internal_limiter = BoundedRateLimiter(max_keys=256)
+        self._rclone_sem = threading.BoundedSemaphore(8)
+        self._keys_sync_lock = threading.Lock()
+        self._bindings_boot_synced = False
         self._access_codes: dict[str, dict] = {}
         self._device_bindings: dict[str, dict] = {}
         self._last_keys_sync: float = 0.0
@@ -153,6 +159,11 @@ class GatewayState:
         self._bindings_push_running = False
         self._http = httpx.Client(
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            follow_redirects=False,
+        )
+        self._stream_http = httpx.Client(
+            timeout=httpx.Timeout(120.0, connect=8.0),
+            limits=httpx.Limits(max_connections=24, max_keepalive_connections=8),
             follow_redirects=False,
         )
 
@@ -164,6 +175,11 @@ class GatewayState:
 
         self._load_index()
         self._load_auth_files()
+        # Cold-start fail-closed safeguard: if running in Docker with rclone configured and no local auth cache yet,
+        # pull _access_keys.json & _device_bindings.json synchronously before serving requests so auth never fails open.
+        if _rclone_cfg_path.exists() and not ACCESS_KEYS_FILE.exists():
+            self.sync_access_keys_from_gdrive()
+            self.pull_bindings_from_gdrive_if_empty()
         threading.Thread(target=self._bg_gpu_probe_loop, daemon=True, name="gpu-probe").start()
         threading.Thread(target=self._bg_index_sync_loop, daemon=True, name="gdrive-sync").start()
         threading.Thread(target=self._bg_auth_sync_loop, daemon=True, name="auth-sync").start()
@@ -183,6 +199,13 @@ class GatewayState:
             while len(self._lyrics_missing) > self._lyrics_missing_max:
                 self._lyrics_missing.popitem(last=False)
 
+    def _mark_lyrics_refreshing(self, video_id: str) -> None:
+        with self._lock:
+            self._lyrics_refreshing[video_id] = time.time()
+            self._lyrics_refreshing.move_to_end(video_id)
+            while len(self._lyrics_refreshing) > self._lyrics_refreshing_max:
+                self._lyrics_refreshing.popitem(last=False)
+
     def _is_lyrics_refreshing(self, video_id: str) -> bool:
         now = time.time()
         with self._lock:
@@ -193,6 +216,12 @@ class GatewayState:
                 self._lyrics_refreshing.pop(video_id, None)
                 return False
             return True
+
+    def _can_force_ai_lyrics(self, video_id: str) -> bool:
+        now = time.time()
+        with self._lock:
+            ts = self._lyrics_refreshing.get(video_id)
+            return ts is None or (now - ts) >= self._lyrics_force_cooldown_sec
 
     def _load_index(self) -> None:
         if INDEX_FILE.exists():
@@ -268,13 +297,51 @@ class GatewayState:
             return len(self._access_codes) > 0
 
     def _bg_auth_sync_loop(self) -> None:
-        self.sync_access_keys_from_gdrive()
+        if self._last_keys_sync <= 0.0:
+            self.sync_access_keys_from_gdrive()
+            self.pull_bindings_from_gdrive_if_empty()
         while True:
             time.sleep(60)
             self.sync_access_keys_from_gdrive()
 
-    def sync_access_keys_from_gdrive(self) -> int:
+    def pull_bindings_from_gdrive_if_empty(self) -> bool:
+        """Disaster-recovery pull on fresh container boot so device_bindings.json is NEVER wiped on redeploy!"""
+        with self._lock:
+            if self._bindings_boot_synced or self._device_bindings:
+                self._bindings_boot_synced = True
+                return True
         try:
+            res = subprocess.run(
+                ["rclone", "cat", f"{RCLONE_REMOTE}:{RCLONE_FOLDER}/_device_bindings.json", "--drive-pacer-min-sleep", "200ms"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                doc = json.loads(res.stdout)
+                toks = doc.get("tokens") if isinstance(doc, dict) else None
+                if isinstance(toks, dict):
+                    with self._lock:
+                        if not self._device_bindings:
+                            self._device_bindings = toks
+                            self._save_bindings_local()
+                        self._bindings_boot_synced = True
+                    return True
+        except Exception:
+            pass
+        with self._lock:
+            self._bindings_boot_synced = True
+        return False
+
+    def sync_access_keys_from_gdrive(self) -> int:
+        # Single-flight lock prevents thundering-herd rclone spawns on concurrent requests
+        if not self._keys_sync_lock.acquire(blocking=False):
+            with self._lock:
+                return len(self._access_codes)
+        try:
+            with self._lock:
+                self._last_keys_sync = time.time()
             res = subprocess.run(
                 ["rclone", "cat", f"{RCLONE_REMOTE}:{RCLONE_FOLDER}/_access_keys.json", "--drive-pacer-min-sleep", "200ms"],
                 capture_output=True,
@@ -293,8 +360,9 @@ class GatewayState:
                     return len(codes)
         except Exception:
             pass
+        finally:
+            self._keys_sync_lock.release()
         with self._lock:
-            self._last_keys_sync = time.time()
             return len(self._access_codes)
 
     def push_bindings_to_gdrive(self) -> bool:
@@ -345,21 +413,7 @@ class GatewayState:
         threading.Thread(target=_worker, daemon=True, name="bindings-push").start()
 
     def _check_activate_rate_limit(self, ip: str) -> bool:
-        now = time.time()
-        with self._lock:
-            if len(self._activate_rate_hist) > 2000:
-                self._activate_rate_hist = {
-                    k: [t for t in v if now - t < 600.0]
-                    for k, v in self._activate_rate_hist.items()
-                    if any(now - t < 600.0 for t in v)
-                }
-            hist = [t for t in self._activate_rate_hist.get(ip, []) if now - t < 600.0]
-            if len(hist) >= 8:
-                self._activate_rate_hist[ip] = hist
-                return False
-            hist.append(now)
-            self._activate_rate_hist[ip] = hist
-            return True
+        return self._activate_limiter.allow(ip, limit=8, window_sec=600.0)
 
     def activate_invite_code(self, raw_code: str, device_id: str, ip: str) -> dict:
         if not self._check_activate_rate_limit(ip):
@@ -369,9 +423,9 @@ class GatewayState:
             raise HTTPException(status_code=400, detail="邀請碼格式不正確")
         clean_dev = device_id.strip() if (device_id and DEVICE_ID_RE.match(device_id.strip())) else f"dev_{secrets.token_hex(8)}"
 
-        # On-demand Drive refresh if code is newly generated in Tray App
+        # Single-flight bounded refresh (at most once per 30s) so invalid codes NEVER trigger rclone floods
         with self._lock:
-            need_sync = (code not in self._access_codes) and (time.time() - self._last_keys_sync > 5.0)
+            need_sync = (code not in self._access_codes) and (time.time() - self._last_keys_sync > 30.0)
         if need_sync:
             self.sync_access_keys_from_gdrive()
 
@@ -664,6 +718,14 @@ class GatewayState:
         if MAX_NAS_CACHE_MB <= 0:
             return
         try:
+            now = time.time()
+            # Sweep abandoned .tmp files (>10 min old) so parallel aborts never bypass disk quota
+            for tf in AUDIO_CACHE_DIR.glob(".*.tmp"):
+                try:
+                    if tf.is_file() and (now - tf.stat().st_mtime) > 600.0:
+                        tf.unlink(missing_ok=True)
+                except Exception:
+                    pass
             files = [f for f in AUDIO_CACHE_DIR.glob("*.mp3") if f.is_file()]
             total = sum(f.stat().st_size for f in files)
             limit = MAX_NAS_CACHE_MB * 1024 * 1024
@@ -683,13 +745,19 @@ class GatewayState:
             pass
 
     def open_gdrive_audio_stream(self, video_id: str, mode: str, stem: str) -> Iterator[bytes]:
-        """Pre-reads the first chunk before returning an iterator so Drive errors never poison cache with HTTP 200 0-byte MP3."""
+        """Pre-reads the first chunk under bounded rclone concurrency so Drive errors never poison cache or exhaust threads."""
+        if not self._rclone_sem.acquire(timeout=10.0):
+            raise RuntimeError("Cloud audio stream busy")
         remote_file = f"{RCLONE_REMOTE}:{RCLONE_FOLDER}/{video_id}/{mode}/{stem}.mp3"
         dest = AUDIO_CACHE_DIR / f"{video_id}_{mode}_{stem}.mp3"
         tmp = AUDIO_CACHE_DIR / f".{video_id}_{mode}_{stem}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
-        proc = subprocess.Popen(["rclone", "cat", remote_file], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        assert proc.stdout is not None
-        first_chunk = proc.stdout.read(65536)
+        try:
+            proc = subprocess.Popen(["rclone", "cat", remote_file], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            assert proc.stdout is not None
+            first_chunk = proc.stdout.read(65536)
+        except Exception:
+            self._rclone_sem.release()
+            raise
         if not first_chunk:
             try:
                 proc.stdout.close()
@@ -703,6 +771,7 @@ class GatewayState:
                     proc.kill()
                 except Exception:
                     pass
+            self._rclone_sem.release()
             raise FileNotFoundError(f"Empty or missing Drive audio stream: {video_id}/{mode}/{stem}.mp3")
 
         def _gen() -> Iterator[bytes]:
@@ -758,6 +827,7 @@ class GatewayState:
                         proc.kill()
                     except Exception:
                         pass
+                self._rclone_sem.release()
 
         return _gen()
 
@@ -798,8 +868,17 @@ class GatewayState:
             expired = [k for k, v in self._clients.items() if now - v.get("last_seen", 0) > 40.0]
             for k in expired:
                 self._clients.pop(k, None)
-            if client_id not in self._clients and len(self._clients) >= MAX_CLIENTS:
-                return False
+            if client_id not in self._clients:
+                if len(self._clients) >= MAX_CLIENTS:
+                    return False
+                same_ip_count = sum(1 for v in self._clients.values() if v.get("ip") == ip)
+                if same_ip_count >= self._max_clients_per_ip:
+                    # Evict oldest tab from same IP rather than rejecting or starving other users
+                    oldest_same = min(
+                        ((k, v) for k, v in self._clients.items() if v.get("ip") == ip),
+                        key=lambda kv: kv[1].get("last_seen", 0),
+                    )[0]
+                    self._clients.pop(oldest_same, None)
             e = self._clients.get(client_id, {"ip": ip, "video_id": "", "singing": False})
             e["ip"] = ip
             e["last_seen"] = now
@@ -828,40 +907,21 @@ class GatewayState:
             }
 
     def check_rate_limit(self, ip: str) -> bool:
-        now = time.time()
-        with self._lock:
-            if len(self._rate_hist) > 2000:
-                self._rate_hist = {
-                    k: [t for t in v if now - t < 600.0]
-                    for k, v in self._rate_hist.items()
-                    if any(now - t < 600.0 for t in v)
-                }
-            hist = [t for t in self._rate_hist.get(ip, []) if now - t < 600.0]
-            if len(hist) >= RATE_LIMIT_PER_10MIN:
-                self._rate_hist[ip] = hist
-                return False
-            hist.append(now)
-            self._rate_hist[ip] = hist
-            return True
+        return self._sep_limiter.allow(ip, limit=RATE_LIMIT_PER_10MIN, window_sec=600.0)
 
     def check_lyrics_rate_limit(self, ip: str) -> bool:
         """Dedicated lyrics rate-limit bucket (separate from /api/separate)."""
-        now = time.time()
         cap = max(15, RATE_LIMIT_PER_10MIN * 3)
-        with self._lock:
-            if len(self._lyrics_rate_hist) > 2000:
-                self._lyrics_rate_hist = {
-                    k: [t for t in v if now - t < 600.0]
-                    for k, v in self._lyrics_rate_hist.items()
-                    if any(now - t < 600.0 for t in v)
-                }
-            hist = [t for t in self._lyrics_rate_hist.get(ip, []) if now - t < 600.0]
-            if len(hist) >= cap:
-                self._lyrics_rate_hist[ip] = hist
-                return False
-            hist.append(now)
-            self._lyrics_rate_hist[ip] = hist
-            return True
+        return self._lyrics_limiter.allow(ip, limit=cap, window_sec=600.0)
+
+    def check_room_create_rate_limit(self, ip: str) -> bool:
+        return self._rooms_limiter.allow(ip, limit=6, window_sec=600.0)
+
+    def check_search_rate_limit(self, ip: str, live_yt: bool) -> bool:
+        return self._search_limiter.allow(ip, limit=(25 if live_yt else 90), window_sec=60.0)
+
+    def check_internal_rate_limit(self, ip: str) -> bool:
+        return self._internal_limiter.allow(ip, limit=10, window_sec=600.0)
 
 
 gw = GatewayState()
@@ -885,15 +945,18 @@ def _gw_room_get_status(vid: str) -> dict:
     return {"video_id": vid, "status": "idle", "progress": 0}
 
 
-def _gw_room_trigger_separate(vid: str) -> dict:
+def _gw_room_trigger_separate(vid: str, client_ip: str = "") -> dict:
     if gw.has_song(vid, "pure"):
         return {"video_id": vid, "status": "ready", "progress": 100}
+    eff_ip = client_ip or "room_unknown"
+    if not gw.check_rate_limit(eff_ip):
+        return {"video_id": vid, "status": "idle", "progress": 0}
     if gw.gpu_online and not gw.gpu_pause_new and GPU_NODE_URL:
         try:
             r = gw._http.post(
                 f"{GPU_NODE_URL}/api/separate",
                 json={"video_id": vid, "mode": "pure"},
-                headers=gw._worker_headers(),
+                headers={**gw._worker_headers(), "X-Forwarded-For": eff_ip},
                 timeout=8.0,
             )
             if r.status_code == 200:
@@ -948,6 +1011,15 @@ async def cors_and_security(request: Request, call_next):
             resp.headers["Access-Control-Allow-Private-Network"] = "true"
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "img-src 'self' https://i.ytimg.com; frame-src https://www.youtube.com; "
+            "connect-src 'self' wss: ws:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        )
+        if request.url.path.startswith("/api/auth/") or request.url.path.startswith("/api/rooms"):
+            resp.headers["Cache-Control"] = "no-store"
         return resp
 
     if request.method == "OPTIONS":
@@ -955,7 +1027,7 @@ async def cors_and_security(request: Request, call_next):
 
     # Enforce invite code + device-binding auth on protected API paths.
     # Sofa guests holding a valid ephemeral TV QR room key (X-Room-Code + X-Room-Key) are scoped strictly
-    # to song search & their own room state (zero audio download bypass, zero cross-room access).
+    # to GET /api/search & GET /api/rooms/{exact_code} (zero audio download bypass, zero cross-room prefix bypass).
     path = request.url.path
     request.state.auth_info = None
     if gw.is_auth_required() and path.startswith("/api/"):
@@ -967,8 +1039,10 @@ async def cors_and_security(request: Request, call_next):
             rc = (request.headers.get("x-room-code") or "").strip()
             rk = (request.headers.get("x-room-key") or "").strip()
             guest_allowed = (
-                (path == "/api/search" or path.startswith(f"/api/rooms/{rc}"))
-                and bool(rc and rk and rooms.verify_guest_key(rc, rk))
+                request.method == "GET"
+                and bool(rc and rk and ROOM_CODE_RE.match(rc))
+                and path in ("/api/search", f"/api/rooms/{rc}")
+                and rooms.verify_guest_key(rc, rk)
             )
             if not guest_allowed:
                 payload = json.dumps({"detail": err_msg, "auth_required": True}, ensure_ascii=False)
@@ -1008,17 +1082,8 @@ def _validate_vid(video_id: str) -> str:
 
 
 def _client_ip(request: Request) -> str:
-    # Prefer Cloudflare's verified edge header (cannot be spoofed when behind Cloudflare Proxy)
-    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
-    if cf_ip:
-        return cf_ip
-    real_ip = (request.headers.get("x-real-ip") or "").strip()
-    if real_ip:
-        return real_ip
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "127.0.0.1"
+    peer = request.client.host if request.client else "127.0.0.1"
+    return extract_client_ip(request.headers, peer, trust_proxy_headers=True)
 
 
 @app.post("/api/auth/activate")
@@ -1038,7 +1103,12 @@ def verify_auth(request: Request):
 
 
 @app.post("/api/internal/sync-auth")
-def internal_sync_auth(x_worker_secret: Optional[str] = Header(default=None)):
+def internal_sync_auth(request: Request, x_worker_secret: Optional[str] = Header(default=None)):
+    peer = request.client.host if request.client else ""
+    if not is_private_or_loopback_ip(peer):
+        raise HTTPException(status_code=403, detail="Internal endpoint restricted to LAN")
+    if not gw.check_internal_rate_limit(peer):
+        raise HTTPException(status_code=429, detail="Too many sync requests")
     if not WORKER_SECRET or not x_worker_secret or not secrets.compare_digest(x_worker_secret, WORKER_SECRET):
         raise HTTPException(status_code=403, detail="Unauthorized")
     codes_n = gw.sync_access_keys_from_gdrive()
@@ -1199,13 +1269,20 @@ def separate(req: SeparateRequest, request: Request):
             timeout=8.0,
         )
         if r.status_code >= 400:
-            detail = r.json().get("detail") if r.headers.get("content-type", "").startswith("application/json") else r.text
+            detail = None
+            if r.status_code < 500 and r.headers.get("content-type", "").startswith("application/json"):
+                try:
+                    detail = r.json().get("detail")
+                except Exception:
+                    detail = None
             raise HTTPException(status_code=r.status_code, detail=detail or OFFLINE_MSG)
         return r.json()
     except HTTPException:
         raise
-    except Exception:
+    except httpx.TransportError:
         gw.gpu_online = False
+        raise HTTPException(status_code=503, detail=OFFLINE_MSG)
+    except Exception:
         raise HTTPException(status_code=503, detail=OFFLINE_MSG)
 
 
@@ -1237,18 +1314,15 @@ def get_audio(video_id: str, mode: Literal["pure"], stem: Literal["instrumental"
     # Fallback proxy to GPU PC if just finished separating before index synced.
     # Verify upstream HTTP 200 BEFORE starting StreamingResponse so errors NEVER return a 200 OK 0-byte MP3!
     if gw.gpu_online and GPU_NODE_URL:
-        client = httpx.Client(timeout=120.0)
         try:
-            req = client.build_request("GET", f"{GPU_NODE_URL}/api/audio/{video_id}/{mode}/{stem}", headers=gw._worker_headers())
-            upstream = client.send(req, stream=True)
+            req = gw._stream_http.build_request("GET", f"{GPU_NODE_URL}/api/audio/{video_id}/{mode}/{stem}", headers=gw._worker_headers())
+            upstream = gw._stream_http.send(req, stream=True)
             if upstream.status_code != 200:
                 upstream.close()
-                client.close()
                 raise HTTPException(status_code=upstream.status_code if upstream.status_code in (404, 503) else 502, detail="Audio stem not ready")
         except HTTPException:
             raise
         except Exception:
-            client.close()
             raise HTTPException(status_code=502, detail="Upstream audio unavailable")
 
         dest = AUDIO_CACHE_DIR / f"{video_id}_{mode}_{stem}.mp3"
@@ -1288,7 +1362,6 @@ def get_audio(video_id: str, mode: Literal["pure"], stem: Literal["instrumental"
                 elif tmp.exists():
                     tmp.unlink(missing_ok=True)
                 upstream.close()
-                client.close()
 
         return StreamingResponse(_proxy_stream(), media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
     raise HTTPException(status_code=404, detail="Audio stem not found")
@@ -1349,10 +1422,14 @@ def generate_lyrics(req: LyricsRequest, request: Request):
         raise HTTPException(status_code=429, detail="歌詞請求過於頻繁，請稍後再試。")
 
     if req.force_ai:
+        if not gw.has_song(req.video_id, req.mode):
+            raise HTTPException(status_code=404, detail="請先完成伴奏分軌再對齊歌詞")
+        if not gw._can_force_ai_lyrics(req.video_id):
+            raise HTTPException(status_code=429, detail="此曲啱啱先對齊完歌詞，請稍等幾分鐘再試。")
         with gw._lock:
             gw._lyrics_ram.pop(req.video_id, None)
             gw._lyrics_missing.pop(req.video_id, None)
-            gw._lyrics_refreshing[req.video_id] = time.time()
+        gw._mark_lyrics_refreshing(req.video_id)
 
     try:
         r = gw._http.post(
@@ -1422,47 +1499,52 @@ def serve_pwa_manifest():
 
 
 @app.get("/api/search")
-def search_songs(q: str = "", youtube: int = 1, limit: int = 16):
-    max_lim = 500 if (not (q or "").strip() or not youtube) else 30
+def search_songs(request: Request, q: str = "", youtube: int = 1, limit: int = 16):
+    q_clean = (q or "").strip()[:120]
+    live_yt = bool(youtube) and bool(q_clean)
+    if not gw.check_search_rate_limit(_client_ip(request), live_yt=live_yt):
+        raise HTTPException(status_code=429, detail="搜尋過於頻繁，請稍後再試。")
+    max_lim = 500 if (not q_clean or not youtube) else 30
     safe_limit = max(1, min(max_lim, int(limit or 16)))
     items = search_songs_unified(
-        q,
+        q_clean,
         gw.list_songs(),
         include_youtube=bool(youtube),
         limit=safe_limit,
         max_duration_min=20,
     )
-    return {"query": q, "count": len(items), "items": items}
+    return {"query": q_clean, "count": len(items), "items": items}
 
 
 @app.post("/api/rooms")
 def create_party_room(req: CreateRoomRequest, request: Request):
+    ip = _client_ip(request)
+    if not gw.check_room_create_rate_limit(ip):
+        raise HTTPException(status_code=429, detail="開房次數過於頻繁，請稍後再試。")
     try:
         created = rooms.create_room(
             initial_video_id=req.video_id,
             initial_title=req.title,
             initial_artist=req.artist,
             initial_duration=req.duration,
+            creator_ip=ip,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
-    pub_base = PUBLIC_BASE_URL
-    if not pub_base:
-        proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
-        host = (request.headers.get("host") or "").strip()
-        pub_base = f"{proto}://{host}" if host else ""
+    pub_base = build_safe_room_base_url(PUBLIC_BASE_URL, request.headers, url_scheme=request.url.scheme or "https")
     created["room_url"] = f"{pub_base}/r/{created['code']}?k={created['guest_key']}"
     return {"status": "ok", **created}
 
 
 @app.get("/api/rooms/{room_code}")
-def get_party_room(room_code: str, k: str = ""):
+def get_party_room(room_code: str, request: Request, k: str = ""):
     if not ROOM_CODE_RE.match(room_code):
         raise HTTPException(status_code=400, detail="Invalid room code")
     if not rooms.get_room(room_code):
         raise HTTPException(status_code=404, detail="K 房不存在或已關閉")
-    if k and not rooms.verify_guest_key(room_code, k):
-        raise HTTPException(status_code=403, detail="K 房金鑰無效")
+    eff_key = (k or request.headers.get("x-room-key") or "").strip()
+    if not eff_key or not rooms.verify_guest_key(room_code, eff_key):
+        raise HTTPException(status_code=403, detail="K 房金鑰無效或缺少驗證")
     return {"status": "ok", "state": rooms.get_room_public_state(room_code)}
 
 
@@ -1483,4 +1565,11 @@ async def party_room_ws(
     key: str = "",
     name: str = "",
 ):
-    await rooms.handle_ws(ws, room_code, role=role, secret_or_key=key, name=name)
+    origin = ws.headers.get("origin")
+    req_host = (ws.headers.get("host") or "").strip()
+    if origin and not _is_allowed_origin(origin, req_host):
+        await ws.close(code=4403, reason="Origin not allowed")
+        return
+    peer = ws.client.host if ws.client else "127.0.0.1"
+    cip = extract_client_ip(ws.headers, peer, trust_proxy_headers=True)
+    await rooms.handle_ws(ws, room_code, role=role, secret_or_key=key, name=name, client_ip=cip)

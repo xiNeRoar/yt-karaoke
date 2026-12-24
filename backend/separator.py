@@ -597,42 +597,44 @@ class KaraokeSeparatorManager:
                     pass
 
     def check_rate_limit(self, client_ip: str) -> bool:
-        """Returns True if allowed, False if IP exceeded rate_limit_per_10min."""
+        """Returns True if allowed, False if IP exceeded rate_limit_per_10min (O(1) bounded LRU)."""
         now = time.time()
         window = 600.0
+        k = (client_ip or "unknown")[:96]
         with self._lock:
-            if len(self._rate_history) > 500:
-                self._rate_history = {
-                    k: [t for t in v if now - t < window]
-                    for k, v in self._rate_history.items()
-                    if any(now - t < window for t in v)
-                }
-            hist = [t for t in self._rate_history.get(client_ip, []) if now - t < window]
-            if len(hist) >= self.rate_limit_per_10min:
-                self._rate_history[client_ip] = hist
-                return False
-            hist.append(now)
-            self._rate_history[client_ip] = hist
+            hist = self._rate_history.get(k)
+            if hist is not None:
+                hist = [t for t in hist if now - t < window]
+                if len(hist) >= self.rate_limit_per_10min:
+                    self._rate_history[k] = hist
+                    return False
+                hist.append(now)
+                self._rate_history[k] = hist
+                return True
+            if len(self._rate_history) >= 4096:
+                self._rate_history.pop(next(iter(self._rate_history)))
+            self._rate_history[k] = [now]
             return True
 
     def check_lyrics_rate_limit(self, client_ip: str) -> bool:
-        """Dedicated lyrics rate-limit bucket (separate from /api/separate so opening lyrics never eats new-song quota!)."""
+        """Dedicated lyrics rate-limit bucket (O(1) bounded LRU, separate from /api/separate)."""
         now = time.time()
         window = 600.0
         cap = max(15, self.rate_limit_per_10min * 3)
+        k = (client_ip or "unknown")[:96]
         with self._lock:
-            if len(self._lyrics_rate_history) > 500:
-                self._lyrics_rate_history = {
-                    k: [t for t in v if now - t < window]
-                    for k, v in self._lyrics_rate_history.items()
-                    if any(now - t < window for t in v)
-                }
-            hist = [t for t in self._lyrics_rate_history.get(client_ip, []) if now - t < window]
-            if len(hist) >= cap:
-                self._lyrics_rate_history[client_ip] = hist
-                return False
-            hist.append(now)
-            self._lyrics_rate_history[client_ip] = hist
+            hist = self._lyrics_rate_history.get(k)
+            if hist is not None:
+                hist = [t for t in hist if now - t < window]
+                if len(hist) >= cap:
+                    self._lyrics_rate_history[k] = hist
+                    return False
+                hist.append(now)
+                self._lyrics_rate_history[k] = hist
+                return True
+            if len(self._lyrics_rate_history) >= 4096:
+                self._lyrics_rate_history.pop(next(iter(self._lyrics_rate_history)))
+            self._lyrics_rate_history[k] = [now]
             return True
 
     def get_status(self, video_id: str, mode: str) -> dict:
@@ -1378,6 +1380,16 @@ class KaraokeSeparatorManager:
             if existing.get("status") == "ready":
                 _cleanup_hints()
                 return existing
+
+        if self.pause_new_jobs:
+            _cleanup_hints()
+            return {
+                "video_id": video_id,
+                "status": "error",
+                "progress": 0,
+                "stage_text": "AI 伺服器休息中，現有歌庫仍可免費唱",
+                "error": "AI 伺服器休息中，現有歌庫仍可免費唱",
+            }
 
         with self._lock:
             # Check in-progress BEFORE evicting RAM cache / unlinking disk lyrics (prevents double-click race!)

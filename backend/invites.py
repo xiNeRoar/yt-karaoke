@@ -53,7 +53,7 @@ class InviteManager:
         self.worker_secret = worker_secret
         self.keys_file = base_dir / "access_keys.json"
         self.bindings_file = base_dir / "device_bindings.json"
-        self.gateway_url = os.environ.get("KARAOKE_GATEWAY_URL", "http://192.168.1.112:18766").rstrip("/")
+        self.gateway_url = os.environ.get("KARAOKE_GATEWAY_URL", "").strip().rstrip("/")
 
         self._lock = threading.RLock()
         self._push_lock = threading.Lock()

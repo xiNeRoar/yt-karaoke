@@ -1189,7 +1189,7 @@ def test_question_mark_sanitization_ui_and_security_invariants() -> None:
             assert forbidden not in src, f"Forbidden XSS sink {forbidden} found in {name}!"
 
     assert bg_src.count("sender.id !== chrome.runtime.id") >= 2, "background.js must verify sender.id on both onMessage and onConnect!"
-    assert "isSafeApiPath" in bg_src and "/api/admin/" in bg_src and "/api/internal/" in bg_src
+    assert "isSafeApiPath" in bg_src and "ALLOWED_GET_API_RES" in bg_src and "ALLOWED_POST_API_RES" in bg_src and "%2e|%2f|%5c" in bg_src
     assert 'method === "POST" ? "POST" : "GET"' in bg_src and "CATALOG_GET_IDS" in bg_src
     assert r"/^\/api\/audio\/[A-Za-z0-9_-]{11}\/pure\/(instrumental|vocals)(?:\?v=[A-Za-z0-9_.-]{1,48})?$/" in bg_src
     assert 'rel = "noopener noreferrer"' in popup_src and "validVidRe" in popup_src and "encodeURIComponent" in popup_src
@@ -3925,17 +3925,19 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
     # 5) Full FastAPI + WebSocket E2E against backend/main.py
     import main as backend_main
     orig_rooms = backend_main.rooms
+    orig_ws_top = backend_main.WORKER_SECRET
     sep_triggered: list[str] = []
     lyrics_triggered: list[str] = []
     test_rm = kr.PartyRoomManager(
         get_status_fn=lambda vid: {"status": "ready", "progress": 100} if vid == "aaaaaaaaaaa" else {"status": "idle", "progress": 0},
-        trigger_separate_fn=lambda vid: (sep_triggered.append(vid) or {"status": "queued", "progress": 8}),
+        trigger_separate_fn=lambda vid, cip="": (sep_triggered.append(vid) or {"status": "queued", "progress": 8}),
         trigger_lyrics_fn=lambda vid: (lyrics_triggered.append(vid) or {"status": "ready"}),
         is_cached_fn=lambda vid: vid == "aaaaaaaaaaa",
         get_song_meta_fn=lambda vid: {"title": "浮誇" if vid == "aaaaaaaaaaa" else "新歌測試", "duration": 240},
         is_gpu_available_fn=lambda: True,
     )
     backend_main.rooms = test_rm
+    backend_main.WORKER_SECRET = ""
     try:
         client = TestClient(backend_main.app)
         # Static PWA routes
@@ -4033,19 +4035,41 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
                         break
                 assert got_play and got_play["video_id"] == "aaaaaaaaaaa", f"Auto-advance failed: {got_play}"
 
+        # Verify room enumeration protection (missing ?k= / X-Room-Key MUST return 403!)
+        assert client.get(f"/api/rooms/{code}").status_code == 403
+        assert client.get(f"/api/rooms/{code}", headers={"X-Room-Key": gkey}).status_code == 200
+        # Verify first-frame JSON WebSocket auth (zero secret in WS URL!) + evil WS Origin rejection
+        try:
+            with client.websocket_connect(f"/ws/room/{code}", headers={"Origin": "https://evil.example.com"}):
+                raise AssertionError("Evil WS origin should have been closed!")
+        except Exception:
+            pass
+        with client.websocket_connect(f"/ws/room/{code}") as ws_ff:
+            ws_ff.send_json({"type": "auth", "role": "guest", "key": gkey, "name": "首幀認證"})
+            st_ff = ws_ff.receive_json()
+            assert st_ff["type"] == "state" and st_ff["state"]["guest_count"] >= 1
+
         # Close room auth check
         assert client.post(f"/api/rooms/{code}/close", json={"host_secret": "bad"}).status_code == 403
         assert client.post(f"/api/rooms/{code}/close", json={"host_secret": hsec}).status_code == 200
-        assert client.get(f"/api/rooms/{code}").status_code == 404
+        assert client.get(f"/api/rooms/{code}", headers={"X-Room-Key": gkey}).status_code == 404
 
-        # Gateway-to-PC online user telemetry piggyback (Zero-Trust + TTL expiry)
-        orig_ws = backend_main.WORKER_SECRET
+        # Security headers & no cache_dir path disclosure to non-admin callers
+        r_m_hdrs = client.get("/m").headers
+        assert "content-security-policy" in r_m_hdrs and r_m_hdrs.get("referrer-policy") == "no-referrer"
+        assert "cache_dir" not in client.get("/api/health").json()
+        assert "cache_dir" not in client.get("/api/cache").json()
+        assert "cache_dir" in client.get("/api/health", headers={"X-Admin-Token": backend_main.ADMIN_TOKEN}).json()
+
+        # Gateway-to-PC online user telemetry piggyback + Fail-Closed X-Worker-Secret on ALL remote routes!
         try:
             backend_main.WORKER_SECRET = "test_worker_secret_123"
             backend_main._gw_telemetry["updated_at"] = 0.0
-            # Unauthenticated header MUST be rejected (403) and telemetry MUST stay (0, 0)!
+            # Unauthenticated calls from non-localhost (testclient) MUST be rejected (403), incl. /api/rooms & /api/search!
             r_spoof = client.get("/api/health", headers={"X-Gateway-Active-Clients": "99", "X-Gateway-Active-Singing": "88"})
             assert r_spoof.status_code == 403 and backend_main._get_gateway_telemetry() == (0, 0)
+            assert client.post("/api/rooms", json={}).status_code == 403
+            assert client.get("/api/search?q=test&youtube=0").status_code == 403
             # Authenticated worker probe MUST update active_clients + active_singing!
             r_auth = client.get(
                 "/api/health",
@@ -4060,10 +4084,22 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
             r_exp = client.get("/api/health", headers={"X-Worker-Secret": "test_worker_secret_123"}).json()
             assert r_exp["gateway_clients"] == 0 and r_exp["gateway_singing"] == 0
         finally:
-            backend_main.WORKER_SECRET = orig_ws
             backend_main._gw_telemetry["updated_at"] = 0.0
     finally:
         backend_main.rooms = orig_rooms
+        backend_main.WORKER_SECRET = orig_ws_top
+
+    # 5B) Core Security Primitives: Trusted Proxy IP, Bounded O(1) Rate Limiter, Static Hardening Contracts
+    assert kr.extract_client_ip({"cf-connecting-ip": "1.2.3.4"}, peer_host="8.8.8.8") == "8.8.8.8"
+    assert kr.extract_client_ip({"cf-connecting-ip": "not-an-ip\r\n"}, peer_host="172.18.0.1") == "172.18.0.1"
+    assert kr.extract_client_ip({"cf-connecting-ip": "203.0.113.5"}, peer_host="172.18.0.1") == "203.0.113.5"
+    lim_t = kr.BoundedRateLimiter(max_keys=64)
+    for i in range(150):
+        assert lim_t.allow(f"10.0.0.{i}", limit=2, window_sec=60.0) is True
+    assert len(lim_t._buckets) <= 64, f"Rate limiter exceeded max_keys: {len(lim_t._buckets)}"
+    assert "192.168.1.112" not in (ROOT / "backend" / "invites.py").read_text(encoding="utf-8")
+    assert "sessionStorage" not in (ROOT / "extension" / "content.js").read_text(encoding="utf-8")
+    assert "%2e|%2f|%5c" in (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
 
     # 6) Gateway Zero-Trust Auth & Same-Origin CORS Boundary Verification
     gw_dir = str(ROOT / "gateway")
@@ -4080,18 +4116,22 @@ def test_party_room_and_mobile_pwa_production_invariants() -> None:
         spec.loader.exec_module(gw_mod)
 
         assert gw_mod._is_allowed_origin("https://karaoke.xinehub.com", "karaoke.xinehub.com") is True
+        assert gw_mod._is_allowed_origin("http://karaoke.xinehub.com", "karaoke.xinehub.com") is False
         assert gw_mod._is_allowed_origin("https://evil.example.com", "karaoke.xinehub.com") is False
 
         gw_client = TestClient(gw_mod.app)
         # Public HTML shell loads even when REQUIRE_AUTH=true (client shows invite gate or joins room with key)
-        assert gw_client.get("/m").status_code == 200
+        r_gw_m = gw_client.get("/m")
+        assert r_gw_m.status_code == 200 and "content-security-policy" in r_gw_m.headers
         # Untrusted third-party origin rejected on API
         assert gw_client.get("/api/health", headers={"Origin": "https://evil.example.com"}).status_code == 403
-        # Create a room directly in gateway manager and verify scoped guest key:
-        # Allowed on /api/rooms/{code} & /api/search, BLOCKED on /api/audio/* & /api/separate!
+        # Create a room directly in gateway manager and verify STRICT scoped guest key:
+        # Allowed ONLY on exact GET /api/rooms/{code} & GET /api/search; BLOCKED on prefix/POST/close/audio/separate!
         rm_g = gw_mod.rooms.create_room(initial_video_id="aaaaaaaaaaa", initial_title="Test")
         hdr_guest = {"X-Room-Code": rm_g["code"], "X-Room-Key": rm_g["guest_key"]}
         assert gw_client.get(f"/api/rooms/{rm_g['code']}", headers=hdr_guest).status_code == 200
+        assert gw_client.get(f"/api/rooms/{rm_g['code']}99", headers=hdr_guest).status_code == 401
+        assert gw_client.post(f"/api/rooms/{rm_g['code']}/close", json={"host_secret": "x"}, headers=hdr_guest).status_code == 401
         assert gw_client.get("/api/search?q=test&youtube=0", headers=hdr_guest).status_code == 200
         assert gw_client.get("/api/audio/aaaaaaaaaaa/pure/instrumental", headers=hdr_guest).status_code == 401
         assert gw_client.post("/api/separate", json={"video_id": "aaaaaaaaaaa"}, headers=hdr_guest).status_code == 401

@@ -68,10 +68,25 @@
 
   const routeMatch = ROOM_PATH_RE.exec(location.pathname);
   const urlParams = new URLSearchParams(location.search);
+  const roomCode = routeMatch ? routeMatch[1] : "";
+  let roomKey = urlParams.get("k") || "";
+  if (roomCode) {
+    const skey = `ktv_room_key_${roomCode}`;
+    if (roomKey) {
+      try {
+        sessionStorage.setItem(skey, roomKey);
+        if (window.history && history.replaceState) {
+          history.replaceState(null, "", location.pathname);
+        }
+      } catch (_e) {}
+    } else {
+      try { roomKey = sessionStorage.getItem(skey) || ""; } catch (_e) {}
+    }
+  }
   const ctx = {
     mode: routeMatch ? "room" : "solo",
-    roomCode: routeMatch ? routeMatch[1] : "",
-    roomKey: urlParams.get("k") || "",
+    roomCode,
+    roomKey,
     nickname: localStorage.getItem("ktv_nickname") || "朋友",
   };
 
@@ -172,16 +187,15 @@
       try { roomState.ws.close(); } catch (_e) {}
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const qs = new URLSearchParams({
-      role: "guest",
-      key: ctx.roomKey,
-      name: ctx.nickname,
-    });
-    const url = `${proto}//${location.host}/ws/room/${ctx.roomCode}?${qs.toString()}`;
+    // Zero guest_key in WS URL — authenticate cleanly via first-frame JSON auth message!
+    const url = `${proto}//${location.host}/ws/room/${ctx.roomCode}`;
     const ws = new WebSocket(url);
     roomState.ws = ws;
 
     ws.onopen = () => {
+      try {
+        ws.send(JSON.stringify({ type: "auth", role: "guest", key: ctx.roomKey, name: ctx.nickname }));
+      } catch (_e) {}
       roomState.connected = true;
       roomState.reconnectDelay = 1000;
       $("header-sub").textContent = `房號 ${ctx.roomCode} · 已連線`;

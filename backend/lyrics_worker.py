@@ -2488,7 +2488,16 @@ def _download_json3_subtitles(json3_url: str, chosen_lang: str) -> Optional[list
     if not json3_url:
         return None
     try:
-        r = httpx.get(json3_url, timeout=10)
+        from urllib.parse import urlparse
+        u = urlparse(json3_url)
+        host = (u.hostname or "").lower()
+        if u.scheme != "https" or not (
+            host == "youtube.com"
+            or host.endswith(".youtube.com")
+            or host.endswith(".googlevideo.com")
+        ):
+            return None
+        r = httpx.get(json3_url, timeout=10, follow_redirects=False)
         if r.status_code != 200:
             return None
         data = r.json()
