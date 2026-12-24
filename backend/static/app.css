@@ -804,59 +804,94 @@ html, body {
   color: var(--accent);
 }
 
-/* HK KTV Dual-Line Staggered Lyrics */
+/* HK KTV Dual-Line Staggered Lyrics — Battle-Tested 2-Layer clip-path Engine (Zero background-clip bugs!) */
 .lyrics-stage {
   flex: 1;
   display: flex;
   flex-direction: column;
   justify-content: center;
   padding: 20px 16px;
-  min-height: 210px;
+  min-height: 220px;
+  user-select: none;
+  -webkit-user-select: none;
+  overflow: hidden;
 }
 
 .lyrics-empty {
   text-align: center;
-  color: rgba(255, 255, 255, 0.6);
-  font-size: 13.5px;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 14px;
 }
 
 .lyrics-dual {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 22px;
+  width: 100%;
+}
+
+.ktv-row-slot {
+  width: 100%;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  overflow: visible;
 }
 
 .ktv-row-slot.top {
-  text-align: left;
+  justify-content: flex-start;
 }
 
 .ktv-row-slot.bot {
-  text-align: right;
+  justify-content: flex-end;
 }
 
 .ktv-line {
+  position: relative;
   display: inline-block;
-  font-size: clamp(22px, 6.2vw, 30px);
-  font-weight: 800;
-  line-height: 1.32;
-  letter-spacing: 0.4px;
-  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.92), 0 0 2px rgba(0, 0, 0, 0.95);
+  font-size: clamp(24px, 6.2vw, 34px);
+  font-weight: 700;
+  line-height: 1.28;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  transform-origin: left center;
 }
 
-.ktv-w {
-  display: inline;
-  color: #ffffff;
-  --p: 0%;
-  --c: #38bdf8;
-  background-image: linear-gradient(90deg, var(--c) var(--p), #ffffff var(--p));
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
+.ktv-row-slot.bot .ktv-line {
+  transform-origin: right center;
 }
 
-.ktv-line.spk-female .ktv-w { --c: #f472b6; }
-.ktv-line.spk-all .ktv-w { --c: #facc15; }
-.ktv-line.spk-male .ktv-w { --c: #38bdf8; }
+.ktv-layer-base {
+  display: block;
+  color: rgba(244, 246, 250, 0.94);
+  -webkit-text-stroke: 1.2px rgba(0, 0, 0, 0.78);
+  paint-order: stroke fill;
+  text-shadow:
+    0 2px 10px rgba(0, 0, 0, 0.88),
+    0 4px 18px rgba(0, 0, 0, 0.55);
+  will-change: clip-path;
+}
+
+.ktv-layer-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: block;
+  color: #4da3ff;
+  -webkit-text-stroke: 1.2px rgba(0, 0, 0, 0.78);
+  paint-order: stroke fill;
+  text-shadow:
+    0 2px 10px rgba(0, 0, 0, 0.88),
+    0 4px 18px rgba(0, 0, 0, 0.55);
+  clip-path: inset(-24px 100% -24px -24px);
+  will-change: clip-path;
+}
+
+.ktv-line.spk-male .ktv-layer-fill { color: #4da3ff; }
+.ktv-line.spk-female .ktv-layer-fill { color: #ff7eb6; }
+.ktv-line.spk-all .ktv-layer-fill { color: #ffd95a; }
 
 .stage-lyrics-tools {
   display: flex;

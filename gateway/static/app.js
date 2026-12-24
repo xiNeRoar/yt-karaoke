@@ -938,39 +938,104 @@
     }
   }
 
-  // -------------------- 60fps HK KTV Lyrics Renderer (Solo Mode) --------------------
+  // -------------------- 60fps HK KTV Lyrics Renderer (2-Layer clip-path Engine) --------------------
+  function computeSoloLineProgress(line, now) {
+    if (!line) return 0;
+    const start = Number(line.start || 0);
+    const end = Math.max(start + 0.2, Number(line.end || start + 3));
+    if (now <= start) return 0;
+    if (now >= end) return 1;
+
+    const words = Array.isArray(line.words) ? line.words : [];
+    if (words.length > 0) {
+      const visualW = (s) => {
+        let u = 0;
+        for (const ch of String(s || "")) {
+          if (/\s/.test(ch)) u += 0.35;
+          else if (/[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]/.test(ch)) u += 1.0;
+          else u += 0.56;
+        }
+        return Math.max(0.4, u);
+      };
+      const hasSpaces = /\s/.test(line.text || "");
+      let totalW = 0;
+      const weights = [];
+      const gaps = [];
+      for (let i = 0; i < words.length; i++) {
+        const wt = visualW(words[i].word || "");
+        let gw = 0;
+        if (hasSpaces && i + 1 < words.length) {
+          const a = String(words[i].word || "").trim();
+          const b = String(words[i + 1].word || "").trim();
+          if (a && b) {
+            const aCjk = /[\u4e00-\u9fff\u3040-\u30ff]/.test(a[a.length - 1]);
+            const bCjk = /[\u4e00-\u9fff\u3040-\u30ff]/.test(b[0]);
+            if (!(aCjk && bCjk)) gw = 0.35;
+          }
+        }
+        weights.push(wt);
+        gaps.push(gw);
+        totalW += wt + gw;
+      }
+      let acc = 0;
+      for (let i = 0; i < words.length; i++) {
+        const w = words[i];
+        const ws = Number(w.start || 0);
+        const we = Math.min(end, Number(w.end || ws + 0.05));
+        if (now < ws) return totalW > 0 ? acc / totalW : 0;
+        if (now <= we) {
+          const frac = Math.max(0, Math.min(1, (now - ws) / Math.max(0.012, we - ws)));
+          return totalW > 0 ? (acc + weights[i] * frac) / totalW : 0;
+        }
+        acc += weights[i] + gaps[i];
+      }
+      return 1;
+    }
+    return Math.max(0, Math.min(1, (now - start) / Math.max(0.2, end - start)));
+  }
+
   function buildLineDom(container, line) {
     container.textContent = "";
+    container.style.transform = "";
     const spk = line.speaker || "male";
     container.className = `ktv-line spk-${spk}`;
-    const ws = Array.isArray(line.words) && line.words.length > 0
-      ? line.words
-      : [{ start: line.start, end: line.end, word: line.text || "" }];
-    const hasSpaces = /\s/.test(line.text || "");
-    ws.forEach((w, idx) => {
-      const isAsciiWord = /^[A-Za-z0-9'’.,!?-]+$/.test(w.word || "");
-      const suffix = (hasSpaces && isAsciiWord && idx + 1 < ws.length) ? " " : "";
-      const span = el("span", {
-        className: "ktv-w",
-        textContent: (w.word || "") + suffix,
-      });
-      span.dataset.s = String(w.start);
-      span.dataset.e = String(w.end);
-      container.appendChild(span);
-    });
+    const txt = String(line.text || "").trim();
+    const baseEl = el("span", { className: "ktv-layer-base", textContent: txt });
+    const fillEl = el("span", { className: "ktv-layer-fill", textContent: txt });
+    container.appendChild(baseEl);
+    container.appendChild(fillEl);
+    container._baseEl = baseEl;
+    container._fillEl = fillEl;
+    container._line = line;
+
+    // Auto-fit single-row KTV line cleanly within mobile viewport width (zero overflow/clipping)
+    const slotW = container.parentElement ? container.parentElement.clientWidth : 0;
+    const natW = container.scrollWidth;
+    if (slotW > 40 && natW > slotW) {
+      const scale = Math.max(0.58, (slotW - 4) / natW);
+      container.style.transform = `scale(${scale.toFixed(3)})`;
+    }
   }
 
   function paintLineProgress(container, t) {
-    const spans = container.children;
-    for (let i = 0; i < spans.length; i++) {
-      const sp = spans[i];
-      const s = Number(sp.dataset.s || 0);
-      const e = Math.max(s + 0.02, Number(sp.dataset.e || s + 0.02));
-      let p = 0;
-      if (t >= e) p = 100;
-      else if (t > s) p = ((t - s) / (e - s)) * 100;
-      sp.style.setProperty("--p", `${p.toFixed(1)}%`);
+    if (!container._baseEl || !container._fillEl || !container._line) return;
+    const p = computeSoloLineProgress(container._line, t);
+    let baseClip;
+    let fillClip;
+    if (p <= 0) {
+      baseClip = "inset(-24px -24px -24px 0%)";
+      fillClip = "inset(-24px 100% -24px -24px)";
+    } else if (p >= 1) {
+      baseClip = "inset(-24px -24px -24px 100%)";
+      fillClip = "inset(-24px 0% -24px -24px)";
+    } else {
+      const leftPct = (p * 100).toFixed(2);
+      const rightPct = (100 - Number(leftPct)).toFixed(2);
+      baseClip = `inset(-24px -24px -24px ${leftPct}%)`;
+      fillClip = `inset(-24px ${rightPct}% -24px -24px)`;
     }
+    container._baseEl.style.clipPath = baseClip;
+    container._fillEl.style.clipPath = fillClip;
   }
 
   function renderSoloFrame() {
