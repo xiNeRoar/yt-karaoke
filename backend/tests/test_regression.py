@@ -4447,6 +4447,24 @@ def test_qwen3_semantic_probe_and_post_ctc_arbiter() -> None:
         )
         out_pres, rej_pres, pat_pres = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(hybrid_lines, audio_fake, db_fake, 0.1, "auto", 2.0)
         assert rej_pres is False and pat_pres == 0 and [x["text"] for x in out_pres] == [x["text"] for x in hybrid_lines]
+
+        # 3f) Wordless vocalizing ('I I I yeah I I I') MUST NEVER be spliced into lyrics;
+        #     on a trailing phantom outro (final lines), trim phantom lines cleanly!
+        assert lw_a._is_genuine_lyric_span_text("I I I yeah I I I yeah I I I", song_is_cjk=True) is False
+        assert lw_a._is_genuine_lyric_span_text("oh ah oh ah la la la", song_is_cjk=False) is False
+        assert lw_a._is_genuine_lyric_span_text("現場即興新唱廣東話第一句", song_is_cjk=True) is True
+        assert lw_a._is_genuine_lyric_span_text("walking down the quiet street tonight", song_is_cjk=False) is True
+        outro_phantom = _mk_lines(
+            [0.24] * 10 + [0.03, 0.04, 0.03],
+            [f"正版粵語歌詞第{i}句" for i in range(10)] + ["誤填歌尾第一句", "誤填歌尾第二句", "誤填歌尾第三句"],
+        )
+        lw_a._transcribe_with_qwen3_asr = lambda *a, **k: (
+            [{"start": 0.4, "end": 7.0, "text": "I I I yeah I I I yeah I I I", "words": []}],
+            "cuda:qwen3_asr",
+        )
+        out_trim, rej_trim, pat_trim = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(outro_phantom, audio_fake, db_fake, 0.1, "auto", 2.0)
+        assert rej_trim is False and pat_trim == 1 and len(out_trim) == 10
+        assert all("yeah" not in x["text"].lower() for x in out_trim), f"Vocalizing leaked into lyrics: {out_trim}"
     finally:
         lw_a.query_free_vram_mb = orig_vram
         lw_a._qwen3_probe_windows = orig_probe
