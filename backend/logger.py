@@ -17,12 +17,19 @@ RCLONE_LOG_FOLDER = "YT-Karaoke-Cache/_logs"
 
 
 class CloudSyncedLogger:
-    def __init__(self, temp_dir: Path, rclone_finder: Callable[[], Optional[str]], gdrive_check: Callable[[], bool]) -> None:
+    def __init__(
+        self,
+        temp_dir: Path,
+        rclone_finder: Callable[[], Optional[str]],
+        gdrive_check: Callable[[], bool],
+        enable_cloud_sync: bool = True,
+    ) -> None:
         self.temp_dir = temp_dir
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self.log_file = self.temp_dir / "karaoke_live.log"
         self._find_rclone = rclone_finder
         self._is_gdrive_ready = gdrive_check
+        self._enable_cloud_sync = bool(enable_cloud_sync)
         self._sync_lock = threading.Lock()
         self._sync_sched_lock = threading.Lock()
         self._sync_pending = False
@@ -47,9 +54,10 @@ class CloudSyncedLogger:
             sh.setFormatter(fmt)
             self.logger.addHandler(sh)
 
-        # Gentle background sync every 90s when new logs arrive
-        t = threading.Thread(target=self._bg_sync_loop, daemon=True, name="cloud-log-sync")
-        t.start()
+        if self._enable_cloud_sync:
+            # Gentle background sync every 90s when new logs arrive
+            t = threading.Thread(target=self._bg_sync_loop, daemon=True, name="cloud-log-sync")
+            t.start()
 
     @staticmethod
     def _clean(s: str) -> str:
@@ -70,6 +78,8 @@ class CloudSyncedLogger:
 
     def trigger_sync_async(self) -> None:
         """Coalesced background log flush — never spawns a thread storm during error bursts."""
+        if not self._enable_cloud_sync:
+            return
         with self._sync_sched_lock:
             self._sync_pending = True
             if self._sync_running:
@@ -102,6 +112,8 @@ class CloudSyncedLogger:
                 pass
 
     def sync_to_gdrive(self) -> bool:
+        if not self._enable_cloud_sync:
+            return False
         if not self.log_file.exists() or self.log_file.stat().st_size == 0:
             return False
         if not self._is_gdrive_ready():

@@ -47,10 +47,11 @@ def find_rclone_exe() -> Optional[str]:
 class GoogleDriveStorage:
     """Manages Google Drive cloud cache via rclone with a lightweight local JSON index."""
 
-    def __init__(self, index_file: Path) -> None:
+    def __init__(self, index_file: Path, enable_remote: bool = True) -> None:
         self.index_file = index_file
+        self._enable_remote = bool(enable_remote)
         self._lock = threading.Lock()
-        self.rclone_exe = find_rclone_exe()
+        self.rclone_exe = find_rclone_exe() if self._enable_remote else None
         self._index: dict[str, dict] = {}
         self._configured_cache: Optional[bool] = None
         self._configured_checked_at: float = 0.0
@@ -78,6 +79,8 @@ class GoogleDriveStorage:
             pass
 
     def is_configured(self, force_refresh: bool = False) -> bool:
+        if not self._enable_remote:
+            return False
         now = time.time()
         if not force_refresh and self._configured_cache is not None and (now - self._configured_checked_at) < 60.0:
             return self._configured_cache

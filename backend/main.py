@@ -24,7 +24,7 @@ from ktv_rooms import (
     is_allowed_origin,
     search_songs_unified,
 )
-from separator import BASE_DIR, MODELS, manager
+from separator import BASE_DIR, MODELS, RUNTIME_DIR, manager
 
 LISTEN_PORT = int(os.environ.get("KARAOKE_PORT", "18765"))
 ALLOW_LAN_PWA = os.environ.get("ALLOW_LAN_PWA", "").strip() == "1"
@@ -35,7 +35,7 @@ VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 # Per-session local admin token used ONLY by the Desktop Tray Controller EXE
-TOKEN_FILE = BASE_DIR / ".admin_token"
+TOKEN_FILE = RUNTIME_DIR / ".admin_token"
 ADMIN_TOKEN = secrets.token_hex(32)
 if os.environ.get("KARAOKE_TEST_MODE") != "1":
     TOKEN_FILE.write_text(ADMIN_TOKEN, encoding="utf-8")
@@ -180,7 +180,7 @@ class ClientTracker:
 
 
 clients = ClientTracker()
-invites = InviteManager(BASE_DIR, manager.gdrive, manager.log, worker_secret=WORKER_SECRET)
+invites = InviteManager(RUNTIME_DIR, manager.gdrive, manager.log, worker_secret=WORKER_SECRET)
 _rooms_limiter = BoundedRateLimiter(max_keys=4096)
 _join_limiter = BoundedRateLimiter(max_keys=4096)
 _search_limiter = BoundedRateLimiter(max_keys=4096)

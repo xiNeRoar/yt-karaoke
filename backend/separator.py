@@ -1,9 +1,12 @@
+import atexit
+import ctypes
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -25,11 +28,19 @@ MODELS: Dict[str, Dict[str, str]] = {
 }
 
 BASE_DIR = Path(__file__).resolve().parent
-CONFIG_FILE = BASE_DIR / "config.json"
-GDRIVE_INDEX_FILE = BASE_DIR / "gdrive_index.json"
-DEFAULT_CACHE_DIR = BASE_DIR / "cache"
+_IS_TEST_MODE = os.environ.get("KARAOKE_TEST_MODE", "").strip() == "1"
+if _IS_TEST_MODE:
+    _TEST_RUNTIME_DIR = Path(tempfile.mkdtemp(prefix="ytk_test_"))
+    atexit.register(lambda: shutil.rmtree(_TEST_RUNTIME_DIR, ignore_errors=True))
+    RUNTIME_DIR = _TEST_RUNTIME_DIR
+else:
+    RUNTIME_DIR = BASE_DIR
+
+CONFIG_FILE = RUNTIME_DIR / "config.json"
+GDRIVE_INDEX_FILE = RUNTIME_DIR / "gdrive_index.json"
+DEFAULT_CACHE_DIR = RUNTIME_DIR / "cache"
 MODEL_DIR = BASE_DIR / "models"
-TEMP_DIR = BASE_DIR / "tmp"
+TEMP_DIR = RUNTIME_DIR / "tmp"
 JOBS_DIR = TEMP_DIR / "jobs"
 WORKER_SCRIPT = BASE_DIR / "worker.py"
 LYRICS_WORKER_SCRIPT = BASE_DIR / "lyrics_worker.py"
@@ -39,6 +50,48 @@ BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 
 for d in (DEFAULT_CACHE_DIR, MODEL_DIR, TEMP_DIR, JOBS_DIR):
     d.mkdir(parents=True, exist_ok=True)
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if an OS process with the given PID is currently running."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _is_active_worker_dir(work_dir: Path) -> bool:
+    """Protect live worker temp directories from startup cleanup via .worker.pid liveness."""
+    pid_file = work_dir / ".worker.pid"
+    if not pid_file.exists():
+        return False
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        return _is_pid_alive(pid)
+    except Exception:
+        return False
 
 
 def find_ffmpeg_dir() -> Optional[str]:
@@ -124,8 +177,13 @@ class KaraokeSeparatorManager:
         self.max_clients = 100
         self.max_video_duration_min = 15
 
-        self.gdrive = GoogleDriveStorage(GDRIVE_INDEX_FILE)
-        self.log = CloudSyncedLogger(TEMP_DIR, find_rclone_exe, self.gdrive.is_configured)
+        self.gdrive = GoogleDriveStorage(GDRIVE_INDEX_FILE, enable_remote=not _IS_TEST_MODE)
+        self.log = CloudSyncedLogger(
+            TEMP_DIR,
+            find_rclone_exe,
+            self.gdrive.is_configured,
+            enable_cloud_sync=not _IS_TEST_MODE,
+        )
         self._migration_state = {
             "running": False,
             "done": 0,
@@ -153,30 +211,40 @@ class KaraokeSeparatorManager:
             f"Backend ready | gpu={self.gpu_name} device_mode={self.device_mode} storage={self.storage_mode} gdrive={self.gdrive.is_configured()}",
         )
 
-        # Clean stale temp jobs & orphaned stem/meta files from prior session (never touch karaoke_live.log*)
-        for p in TEMP_DIR.iterdir():
-            if p.name != "jobs" and p.is_dir():
-                shutil.rmtree(p, ignore_errors=True)
-            elif p.is_file() and p.name.startswith((
-                "voc_", "inst_", "pre_voc_", "pre_inst_", "hq_voc_", "hq_inst_", "meta_", "hq_upgrade_", "ul_lyrics_"
-            )):
+        # Clean stale temp jobs & orphaned stem/meta files from prior session (never touch karaoke_live.log* or active workers)
+        if not _IS_TEST_MODE:
+            active_job_stems: set[str] = set()
+            for p in TEMP_DIR.iterdir():
+                if p.name != "jobs" and p.is_dir():
+                    if _is_active_worker_dir(p):
+                        parts = p.name.rsplit("_", 2)
+                        if len(parts) == 3:
+                            active_job_stems.add(f"{parts[0]}__{parts[1]}.json")
+                        self.log.warning("Startup", f"Preserved live worker temp dir: {p.name}")
+                        continue
+                    shutil.rmtree(p, ignore_errors=True)
+                elif p.is_file() and p.name.startswith((
+                    "voc_", "inst_", "pre_voc_", "pre_inst_", "hq_voc_", "hq_inst_", "meta_", "hq_upgrade_", "ul_lyrics_"
+                )):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            for p in JOBS_DIR.glob("*.json"):
+                if p.name in active_job_stems:
+                    continue
                 try:
-                    p.unlink(missing_ok=True)
+                    p.unlink()
                 except Exception:
                     pass
-        for p in JOBS_DIR.glob("*.json"):
-            try:
-                p.unlink()
-            except Exception:
-                pass
 
-        # Background zero-local-disk reaper: automatically retries & migrates any song stranded on local disk
-        # (e.g. after a transient Google Drive 403 rate-limit spike) so local disk ALWAYS returns to 0.0 MB!
-        threading.Thread(target=self._bg_gdrive_reaper_loop, daemon=True, name="gdrive-auto-reaper").start()
+            # Background zero-local-disk reaper: automatically retries & migrates any song stranded on local disk
+            # (e.g. after a transient Google Drive 403 rate-limit spike) so local disk ALWAYS returns to 0.0 MB!
+            threading.Thread(target=self._bg_gdrive_reaper_loop, daemon=True, name="gdrive-auto-reaper").start()
 
-        # Background idle HQ upgrader: when GPU has ample free VRAM (>= 3.5 GB) and no user jobs are active,
-        # silently re-separates older/CPU songs with MelBand RoFormer Inst FVX and replaces them in cache!
-        threading.Thread(target=self._bg_gpu_hq_upgrader_loop, daemon=True, name="hq-idle-upgrader").start()
+            # Background idle HQ upgrader: when GPU has ample free VRAM (>= 3.5 GB) and no user jobs are active,
+            # silently re-separates older/CPU songs with MelBand RoFormer Inst FVX and replaces them in cache!
+            threading.Thread(target=self._bg_gpu_hq_upgrader_loop, daemon=True, name="hq-idle-upgrader").start()
 
     def _put_lyrics_mem(self, video_id: str, data: dict) -> None:
         with self._lock:

@@ -340,6 +340,10 @@ def main() -> int:
 
     work_dir = TEMP_DIR / f"{args.video_id}_{args.mode}_{int(started)}"
     work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        (work_dir / ".worker.pid").write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
     update()
 
     try:

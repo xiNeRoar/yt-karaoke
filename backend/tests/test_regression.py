@@ -4561,6 +4561,36 @@ def test_full_stack_hardening_invariants() -> None:
     lw_body = tray_cs.split("private void LayoutWorkspace()")[1].split("private void BuildTray()")[0]
     assert "new Font(" not in lw_body, "GDI Font handle leak inside LayoutWorkspace()!"
 
+    # 6) Hermetic KARAOKE_TEST_MODE=1 isolation & live worker PID cleanup protection
+    import main as bmain_iso
+    assert sep_mod._IS_TEST_MODE is True
+    assert sep_mod.RUNTIME_DIR != sep_mod.BASE_DIR
+    assert sep_mod.TEMP_DIR.parent == sep_mod.RUNTIME_DIR
+    assert sep_mod.JOBS_DIR.parent == sep_mod.TEMP_DIR
+    assert sep_mod.CONFIG_FILE.parent == sep_mod.RUNTIME_DIR
+    assert sep_mod.GDRIVE_INDEX_FILE.parent == sep_mod.RUNTIME_DIR
+    assert bmain_iso.invites.keys_file.parent == sep_mod.RUNTIME_DIR
+    assert sep_mod.manager.log._enable_cloud_sync is False
+    assert sep_mod.manager.gdrive._enable_remote is False
+    prod_log = sep_mod.BASE_DIR / "tmp" / "karaoke_live.log"
+    before_log_size = prod_log.stat().st_size if prod_log.exists() else None
+    sep_mod.manager.log.info("TestIsolation", "Must stay inside isolated test temp dir")
+    after_log_size = prod_log.stat().st_size if prod_log.exists() else None
+    assert before_log_size == after_log_size, "KARAOKE_TEST_MODE=1 polluted live production karaoke_live.log!"
+    with tempfile.TemporaryDirectory() as td_pid:
+        wdir_live = Path(td_pid) / "dQw4w9WgXcQ_pure_123456"
+        wdir_live.mkdir()
+        (wdir_live / ".worker.pid").write_text(str(os.getpid()), encoding="utf-8")
+        assert sep_mod._is_active_worker_dir(wdir_live) is True, "Live worker PID must be protected from startup GC!"
+        wdir_dead = Path(td_pid) / "dead_pure_123456"
+        wdir_dead.mkdir()
+        (wdir_dead / ".worker.pid").write_text("99999999", encoding="utf-8")
+        assert sep_mod._is_active_worker_dir(wdir_dead) is False, "Dead PID dir must be eligible for cleanup!"
+        wdir_nopid = Path(td_pid) / "nopid_pure_123456"
+        wdir_nopid.mkdir()
+        assert sep_mod._is_active_worker_dir(wdir_nopid) is False
+    assert ".worker.pid" in (ROOT / "backend" / "worker.py").read_text(encoding="utf-8")
+
     print("[PASS] Full-Stack 5-Layer Hardening Invariants (PWA, Extension, Storage, Gateway, Lyrics, TrayApp)")
 
 
