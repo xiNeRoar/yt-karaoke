@@ -37,7 +37,8 @@ CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 # Per-session local admin token used ONLY by the Desktop Tray Controller EXE
 TOKEN_FILE = BASE_DIR / ".admin_token"
 ADMIN_TOKEN = secrets.token_hex(32)
-TOKEN_FILE.write_text(ADMIN_TOKEN, encoding="utf-8")
+if os.environ.get("KARAOKE_TEST_MODE") != "1":
+    TOKEN_FILE.write_text(ADMIN_TOKEN, encoding="utf-8")
 
 # Optional shared secret between NAS Gateway and PC GPU Node when bound to LAN/Tailscale
 WORKER_SECRET_FILE = BASE_DIR / ".worker_secret"

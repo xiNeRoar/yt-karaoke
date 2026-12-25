@@ -26,6 +26,7 @@ import threading
 import time
 from pathlib import Path
 
+os.environ["KARAOKE_TEST_MODE"] = "1"
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "backend"
 GATEWAY = ROOT / "gateway"

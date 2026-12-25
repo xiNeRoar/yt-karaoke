@@ -37,7 +37,8 @@ MAX_ROOMS = 64
 MAX_ROOMS_PER_IP = 3
 MAX_PEERS_PER_ROOM = 24
 MAX_QUEUE_LEN = 50
-ROOM_IDLE_TTL_SEC = 10800.0  # 3 hours idle auto-GC
+ROOM_IDLE_TTL_SEC = 10800.0  # 3 hours idle auto-GC for active rooms
+EMPTY_ROOM_TTL_SEC = 300.0  # 5 minutes GC when 0 peers are connected
 WS_RECV_IDLE_TIMEOUT_SEC = 90.0  # clients ping every 25s
 WS_AUTH_TIMEOUT_SEC = 5.0
 WS_SEND_TIMEOUT_SEC = 1.5
@@ -674,7 +675,7 @@ class PartyRoomManager:
         to_close: list[PeerConn] = []
         expired = [
             code for code, rm in self._rooms.items()
-            if (now - rm.last_activity) > ROOM_IDLE_TTL_SEC
+            if (now - rm.last_activity) > (EMPTY_ROOM_TTL_SEC if not rm.peers else ROOM_IDLE_TTL_SEC)
         ]
         for code in expired:
             rm = self._rooms.pop(code, None)
@@ -795,6 +796,10 @@ class PartyRoomManager:
             ordered = sorted(self._rooms.values(), key=lambda r: r.last_activity, reverse=True)
             out: list[dict] = []
             for rm in ordered[:32]:
+                idle_sec = max(0, int(round(now - rm.last_activity)))
+                # Hide abandoned 0-peer rooms from live activity once past initial 60s join grace window
+                if len(rm.peers) == 0 and idle_sec > 60:
+                    continue
                 cur = rm.current or {}
                 out.append({
                     "code": rm.code,
@@ -804,7 +809,7 @@ class PartyRoomManager:
                     "current_video_id": str(cur.get("video_id") or ""),
                     "current_title": str(cur.get("title") or "")[:120],
                     "queue_len": len(rm.queue),
-                    "idle_sec": max(0, int(round(now - rm.last_activity))),
+                    "idle_sec": idle_sec,
                 })
             return out
 
