@@ -4465,6 +4465,25 @@ def test_qwen3_semantic_probe_and_post_ctc_arbiter() -> None:
         out_trim, rej_trim, pat_trim = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(outro_phantom, audio_fake, db_fake, 0.1, "auto", 2.0)
         assert rej_trim is False and pat_trim == 1 and len(out_trim) == 10
         assert all("yeah" not in x["text"].lower() for x in out_trim), f"Vocalizing leaked into lyrics: {out_trim}"
+
+        # 3g) Missing `_ctc_conf` (CTC failed on block!) MUST be treated as 0.0 collapsed (NOT 1.0!),
+        #     and unsung language/vocal tags ('（國）'/'（粵）'/'(國/粵)'/'(Cantonese)') MUST be stripped!
+        assert lw_a._clean_inline_lyric_markup("（國）去嗎 去啊 以最卑微的夢") == "去嗎 去啊 以最卑微的夢"
+        assert lw_a._clean_inline_lyric_markup("（粵）去吧 戰吧 （國/粵）竭力以一敵眾") == "去吧 戰吧 竭力以一敵眾"
+        assert lw_a._clean_inline_lyric_markup("(Cantonese) 就算污泥滿身") == "就算污泥滿身"
+        assert lw_a._tokenize_line_for_ctc("（國）誰說站在光裏的") == ["誰", "說", "站", "在", "光", "裏", "的"]
+        # Duet speaker tags MUST remain intact for speaker-color extraction!
+        assert lw_a._clean_inline_lyric_markup("（男）沒有一聲再見") == "（男）沒有一聲再見"
+        unrefined_block = _mk_lines([0.32] * 3 + [0.05] * 3 + [0.34] * 3, [f"正句{i}" for i in range(9)])
+        # Simulate CTC failing completely on lines 3..5 (no '_ctc_conf' key!)
+        for k in (3, 4, 5):
+            unrefined_block[k].pop("_ctc_conf", None)
+        lw_a._transcribe_with_qwen3_asr = lambda *a, **k: (
+            [{"start": 0.3, "end": 7.0, "text": "真實唱出嘅新段落完全唔同", "words": lw_a._even_words_for_line("真實唱出嘅新段落完全唔同", 0.3, 7.0)}],
+            "cuda:qwen3_cantonese_hk",
+        )
+        out_unr, rej_unr, pat_unr = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(unrefined_block, audio_fake, db_fake, 0.1, "auto", 2.0)
+        assert rej_unr is False and pat_unr == 1 and any("真實唱出嘅新段落" in x["text"] for x in out_unr)
     finally:
         lw_a.query_free_vram_mb = orig_vram
         lw_a._qwen3_probe_windows = orig_probe

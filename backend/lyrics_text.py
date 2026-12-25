@@ -293,6 +293,21 @@ _CC_STAGE_CUE_RE = re.compile(
 )
 
 
+# Unsung language & vocal-mode annotation tags (e.g. '（國）', '（粵）', '(國/粵)', '(Cantonese)', '(Mandarin)', '（獨白）')
+# — stripped from display text AND skipped by CTC tokenization so they NEVER appear on screen or steal word timestamps!
+_LANG_ATOM_PAT = (
+    r"(?:國語?|国语?|粵語?|粤语?|普通話|普通话|廣東話|广东话|中文|英文|日文|韓文|韩文|閩南語?|闽南语?|台語|台语|"
+    r"國|国|粵|粤|中|英|日|韓|韩|cantonese|mandarin|english|japanese|korean)"
+)
+_LANG_OR_VOCAL_TAG_RE = re.compile(
+    rf"[\(\[（【]\s*(?:"
+    rf"{_LANG_ATOM_PAT}(?:\s*[/／・,&＆+＋]\s*{_LANG_ATOM_PAT})*"
+    rf"|rap|獨白|独白|念白|口白|和聲|和声|合聲|合声|間奏|间奏"
+    rf")\s*[\)\]）】]",
+    re.IGNORECASE,
+)
+
+
 def _strip_unmatched_brackets_on_line(text: str) -> str:
     """Strip unmatched/orphan brackets ('【', '】', '[', ']', '(', ')', '（', '）') on a single line
     and unwrap outer chorus lenticular brackets '【...】' while preserving balanced inline/duet parens!
@@ -340,6 +355,7 @@ def _clean_inline_lyric_markup(text: str, strip_unmatched: bool = True) -> str:
         s = _INLINE_HTML_TAG_RE.sub(" ", s)
     if any(b in s for b in "[【(（"):
         s = _CC_STAGE_CUE_RE.sub(" ", s)
+        s = _LANG_OR_VOCAL_TAG_RE.sub(" ", s)
     s = re.sub(r"^[♪♫♬♩\s]+|[♪♫♬♩\s]+$", "", s)
     if strip_unmatched:
         s = _strip_unmatched_brackets_on_line(s)
@@ -1301,9 +1317,12 @@ _CTC_TOKEN_RE = re.compile(
 
 def _tokenize_line_for_ctc(text: str) -> list[str]:
     """Tokenize a lyric line into alignable KTV units (per Hanzi/Kana-mora, per Latin/Hangul word).
-    Automatically skips unsung leading & inline duet speaker labels (e.g. '男：', '女：', '合：', '（男：', 'Chorus:').
+    Automatically skips unsung leading & inline duet speaker labels (e.g. '男：', '女：', '合：', '（男：', 'Chorus:')
+    and unsung language/vocal annotations (e.g. '（國）', '（粵）', '(國/粵)', '(Cantonese)').
     """
     body = INLINE_SPEAKER_TAG_RE.sub("", text or "")
+    if any(b in body for b in "[【(（"):
+        body = _LANG_OR_VOCAL_TAG_RE.sub(" ", body)
     return _CTC_TOKEN_RE.findall(body)
 
 

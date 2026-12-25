@@ -9059,14 +9059,23 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
     is_global_collapse = (med_sc < 0.10) and (low_global_cnt >= int(0.50 * len(vals)))
 
     # Detect contiguous local collapsed runs (>=3 lines, >=6.0s) in otherwise healthy songs
-    # using a conservative signal-derived threshold relative to the song's own median CTC confidence!
+    # using a signal-derived threshold relative to the song's own median CTC confidence!
+    # Structural invariant: when CTC ran on the song (`len(scored) >= 6`), a line MISSING `_ctc_conf`
+    # means CTC alignment FAILED completely on that block -> score = 0.0 (NOT 1.0!).
     local_spans: list[tuple[int, int]] = []
     if not is_global_collapse and med_sc >= 0.14:
-        local_thr = min(0.08, max(0.05, 0.40 * med_sc))
+        local_thr = min(0.14, max(0.06, 0.42 * med_sc))
+        bridge_thr = min(0.16, max(0.08, 0.48 * med_sc))
+        n_ln = len(lines)
+        sc_arr = [float(ln["_ctc_conf"]) if "_ctc_conf" in ln else 0.0 for ln in lines]
+        is_low = [sc < local_thr for sc in sc_arr]
+        # Bridge isolated single borderline lines (< bridge_thr) flanked by collapsed lines
+        for i in range(1, n_ln - 1):
+            if not is_low[i] and sc_arr[i] < bridge_thr and is_low[i - 1] and is_low[i + 1]:
+                is_low[i] = True
         run_s = -1
-        for i, ln in enumerate(lines):
-            sc = float(ln.get("_ctc_conf", 1.0))
-            if sc < local_thr:
+        for i, low_i in enumerate(is_low):
+            if low_i:
                 if run_s < 0:
                     run_s = i
             else:
@@ -9074,8 +9083,8 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
                     if (i - run_s) >= 3 and (float(lines[i - 1]["end"]) - float(lines[run_s]["start"])) >= 6.0:
                         local_spans.append((run_s, i - 1))
                     run_s = -1
-        if run_s >= 0 and (len(lines) - run_s) >= 3 and (float(lines[-1]["end"]) - float(lines[run_s]["start"])) >= 6.0:
-            local_spans.append((run_s, len(lines) - 1))
+        if run_s >= 0 and (n_ln - run_s) >= 3 and (float(lines[-1]["end"]) - float(lines[run_s]["start"])) >= 6.0:
+            local_spans.append((run_s, n_ln - 1))
 
     if not is_global_collapse and not local_spans:
         return lines, False, 0
@@ -9128,6 +9137,12 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
     for a, b in local_spans[:3]:
         sp_s = max(0.0, float(lines[a]["start"]) - 0.25)
         sp_e = min(audio_dur, float(lines[b]["end"]) + 0.25)
+        # If there is an immediately trailing uncovered active singing gap right before the next healthy line
+        # (e.g. extra sung lines missing from NetEase right after a mismatched block), absorb it into [sp_s, sp_e]!
+        if b + 1 < len(lines):
+            nxt_s = float(lines[b + 1]["start"]) - 0.10
+            if nxt_s > sp_e + 1.5 and (nxt_s - sp_s) <= 30.0 and segment_has_vocal_energy(db_profile, step_sec, sp_e, nxt_s):
+                sp_e = min(audio_dur, nxt_s)
         if sp_e - sp_s < 5.0 or sp_e - sp_s > 30.0:
             continue
         if not segment_has_vocal_energy(db_profile, step_sec, sp_s, sp_e):
@@ -10255,7 +10270,22 @@ def main() -> int:
                         sub_lang=yt_lang, meta_lang=yt_video_lang, detected_lang=lang_out_r.get("lang", ""),
                         title_hint=full_title_hint,
                     )
-                    src = "ctc_phrase_rescue_align" if s2_eng_r == "ctc" else ("qwen3_phrase_rescue_align" if s2_eng_r == "qwen3" else "phrase_rescue_align")
+                    if s2_eng_r == "ctc":
+                        ai_lines, arb_rej_r, _ = _arbitrate_low_confidence_spans_with_qwen3_asr(
+                            ai_lines, audio_16k, db_profile, step_sec, args.device_mode, first_onset,
+                            title_hint=full_title_hint,
+                        )
+                        if arb_rej_r:
+                            if not fallback_ai_lines:
+                                update("running", 90, "偵測到改詞版本，改用 AI 實聽轉錄...")
+                                fallback_ai_lines, used_dev = fallback_free_transcribe(
+                                    vocals_path, args.device_mode, db_profile, step_sec, first_onset,
+                                    title_hint=full_title_hint, audio_16k=audio_16k,
+                                )
+                            if fallback_ai_lines:
+                                ai_lines = fallback_ai_lines
+                    if ai_lines is not fallback_ai_lines:
+                        src = "ctc_phrase_rescue_align" if s2_eng_r == "ctc" else ("qwen3_phrase_rescue_align" if s2_eng_r == "qwen3" else "phrase_rescue_align")
                 else:
                     if not fallback_ai_lines:
                         update("running", 78, "辨識歌詞中...")
