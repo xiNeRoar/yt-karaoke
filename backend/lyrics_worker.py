@@ -4312,6 +4312,8 @@ def _live_section_anchored_align(
     shazam_already_tried: bool = False,
     initial_song_pools: Optional[list[list[str]]] = None,
     title_hint: str = "",
+    device_mode: str = "auto",
+    reject_out: Optional[dict] = None,
 ) -> list[dict]:
     """Live/Concert/Medley-aware alignment:
     1. Transcribes active vocal regions (using GPU BatchedInferencePipeline when available for 4-6x speed!)
@@ -4752,6 +4754,21 @@ def _live_section_anchored_align(
 
     low_anchor_consensus = len(asr_segs) >= 6 and (matched_asr_count < 3 or (matched_asr_count / len(asr_segs)) < 0.20)
     if low_anchor_consensus or (len(asr_segs) >= 6 and (matched_asr_count / len(asr_segs)) < match_thr and overlap_cov < cov_thr):
+        # First-Principles ASR Separation of Concerns: when official lyrics fail anchor consensus,
+        # hand off to Qwen3-ASR (+ Cantonese-HK) whenever GPU headroom permits instead of emitting
+        # raw Stage-1 Whisper homophones! Only emit Whisper direct_lines when CPU-only / <2.15GB VRAM.
+        if (
+            isinstance(reject_out, dict)
+            and device_mode != "cpu"
+            and query_free_vram_mb() >= QWEN3_ASR_06B_MIN_VRAM_MB
+        ):
+            print(
+                f"[Lyrics] Low official-lyrics match ({matched_asr_count}/{len(asr_segs)}, cov={overlap_cov:.2f}); "
+                "rejecting mismatched official lyrics and routing to Qwen3-ASR.",
+                flush=True,
+            )
+            reject_out["official_rejected"] = True
+            return []
         print(
             f"[Lyrics] Low official-lyrics match ({matched_asr_count}/{len(asr_segs)}, cov={overlap_cov:.2f}); "
             "treating as rewritten/adapted lyrics and using actual sung transcript.",
@@ -7405,6 +7422,7 @@ def refine_lines_with_ctc(
                 out_lines[li]["start"] = round(ws[0]["start"], 2)
                 out_lines[li]["end"] = round(max(ws[0]["start"] + 0.15, ws[-1]["end"]), 2)
                 out_lines[li]["words"] = ws
+                out_lines[li]["_ctc_conf"] = round(float(sc_li), 4)
                 line_ctc_scores[li] = sc_li
                 line_ctc_geoms[li] = gm_li
                 refined_line_count += 1
@@ -7955,6 +7973,7 @@ def align_official_lyrics_with_stable_ts(
                     model, vocals_path, audio_16k, db_profile, step_sec, lead_official_lines, lang, first_onset,
                     use_cuda=(used_dev == "cuda"), inst_path=inst_path, shazam_already_tried=shazam_already_tried,
                     initial_song_pools=proj_pools, title_hint=title_hint,
+                    device_mode=device_mode, reject_out=lang_out,
                 )
                 return _attach_projected_duet_counters(res_lv, lead_official_lines, proj_counters_by_idx)
             except Exception as e:
@@ -7968,6 +7987,7 @@ def align_official_lyrics_with_stable_ts(
                         model, vocals_path, audio_16k, db_profile, step_sec, lead_official_lines, lang, first_onset,
                         use_cuda=False, inst_path=inst_path, shazam_already_tried=shazam_already_tried,
                         initial_song_pools=proj_pools, title_hint=title_hint,
+                        device_mode=device_mode, reject_out=lang_out,
                     )
                     return _attach_projected_duet_counters(res_lv, lead_official_lines, proj_counters_by_idx)
                 raise
@@ -8017,6 +8037,8 @@ def align_official_lyrics_with_stable_ts(
         if needs_live:
             print(f"[Lyrics] Detected non-standard live/abridged structure ({reason}); engaging section-anchored live alignment...", flush=True)
             live_lines = _run_live_safe()
+            if isinstance(lang_out, dict) and lang_out.get("official_rejected"):
+                return [], used_dev, True
             if len(live_lines) >= 4:
                 return live_lines, used_dev, True
 
@@ -8057,15 +8079,43 @@ def align_official_lyrics_with_stable_ts(
 def _probe_matches_official_lyrics(
     probe_segs: list[dict],
     official_lines: list[str],
+    require_all_windows: bool = False,
 ) -> tuple[bool, dict]:
     """First-principles Semantic Identity Gate for unmatched-artist / ambiguous-sibling official lyrics:
     Verifies whether the actual sung audio probe (`probe_segs`) genuinely sings `official_lines`
     BEFORE any forced alignment (Tier 0 YRC, LRC fast-path, or Stage-1 CTC) can overwrite the audio.
+    When `require_all_windows=True` (e.g. parody / alternate-language title vs unadapted official track),
+    EVERY populated probe window (verse + chorus) must independently match so half-rewritten covers
+    (e.g. rewritten Cantonese verses keeping original chorus) NEVER overwrite rewritten verses!
     Uses script-aware char 3-gram/2-gram overlap for CJK/JA and stopword-immune word-bigram overlap
     for space-delimited languages (EN/KO/European). Zero hardcoded song/artist names.
     """
     if not probe_segs or not official_lines:
         return True, {"reason": "insufficient_probe", "score": 0.0}
+
+    if require_all_windows:
+        by_win: dict[int, list[dict]] = {}
+        for s in probe_segs:
+            if "win" in s and str(s.get("text") or "").strip():
+                by_win.setdefault(int(s["win"]), []).append(s)
+        pop_wins = [
+            (wi, segs)
+            for wi, segs in sorted(by_win.items())
+            if len("".join(_norm_lyrics_cmp(str(x.get("text") or "")) for x in segs)) >= 12
+        ]
+        if len(pop_wins) >= 2:
+            win_scores: list[float] = []
+            for wi, wsegs in pop_wins:
+                w_ok, w_st = _probe_matches_official_lyrics(wsegs, official_lines, require_all_windows=False)
+                win_scores.append(float(w_st.get("score") or 0.0))
+                if not w_ok:
+                    return False, {
+                        "reason": "partial_rewrite_window_mismatch",
+                        "failed_win": wi,
+                        "failed_stats": w_st,
+                        "score": round(min(win_scores), 4),
+                    }
+            return True, {"reason": "all_windows_matched", "win_scores": win_scores, "score": round(float(np.mean(win_scores)), 4)}
 
     sung_off = [INLINE_SPEAKER_TAG_RE.sub("", ln).strip() for ln in official_lines if (ln or "").strip()]
     sung_off = [ln for ln in sung_off if ln]
@@ -8126,7 +8176,12 @@ def _probe_matches_official_lyrics(
         asr_2g = {asr_blob[k : k + 2] for k in range(len(asr_blob) - 1)}
         off_2g = {off_blob[k : k + 2] for k in range(len(off_blob) - 1)}
         ov2 = (len(asr_2g & off_2g) / max(1, len(asr_2g))) if asr_2g else 0.0
-        ok = (ov3 >= 0.08) or (best_line_sim >= 0.40) or (ov2 >= 0.16 and best_line_sim >= 0.28)
+        ok = (
+            (ov3 >= 0.08)
+            or (good_lines >= 2 and best_line_sim >= 0.45 and ov2 >= 0.08)
+            or (ov2 >= 0.16 and best_line_sim >= 0.35 and good_lines >= 1)
+            or (best_line_sim >= 0.72 and ov2 >= 0.08)
+        )
         score = round(0.50 * ov3 + 0.25 * ov2 + 0.25 * best_line_sim, 4)
         return ok, {"script": "cjk", "ov3": round(ov3, 3), "ov2": round(ov2, 3), "best_sim": round(best_line_sim, 3), "good_lines": good_lines, "score": score}
 
@@ -8157,6 +8212,145 @@ def _whisper_title_prompt(title_hint: str) -> Optional[str]:
     return clean_t
 
 
+def _qwen3_probe_windows(
+    clips: list[np.ndarray],
+    device_mode: str,
+    title_hint: str = "",
+    lang_out: Optional[dict] = None,
+) -> Optional[list[dict]]:
+    """Fast GPU vocal probe using adaptive VRAM-tiered Qwen3-ASR (1.7B >=5.6GB, 0.6B >=2.6GB),
+    automatically upgrading Cantonese probes to `koelony/Qwen3-ASR-*-Cantonese-HK`.
+    Returns None when CUDA/VRAM is insufficient so caller falls back cleanly to Whisper.
+    """
+    if device_mode == "cpu" or not clips:
+        return None
+    free_mb = query_free_vram_mb()
+    if free_mb < QWEN3_ASR_06B_MIN_VRAM_MB:
+        return None
+    use_17b = free_mb >= QWEN3_ASR_17B_MIN_VRAM_MB
+    base_repo = QWEN3_ASR_BASE_MODEL if use_17b else QWEN3_ASR_BASE_MODEL_06B
+    hk_repo = QWEN3_ASR_CANTONESE_MODEL if use_17b else QWEN3_ASR_CANTONESE_MODEL_06B
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        from qwen_asr import Qwen3ASRModel
+    except Exception:
+        return None
+
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    batch_audio = [(c, 16000) for c in clips if len(c) >= 16000 * 2]
+    if not batch_audio:
+        return None
+
+    def _load(repo_id: str):
+        bs = min(len(batch_audio), 4 if use_17b else (2 if free_mb >= 3200 else 1))
+        try:
+            return Qwen3ASRModel.from_pretrained(
+                repo_id, dtype=dtype, device_map="cuda:0",
+                max_inference_batch_size=bs, max_new_tokens=256, local_files_only=True,
+            )
+        except Exception:
+            return Qwen3ASRModel.from_pretrained(
+                repo_id, dtype=dtype, device_map="cuda:0",
+                max_inference_batch_size=bs, max_new_tokens=256,
+            )
+
+    has_yue_title = bool(re.search(r"(粵語|粤语|廣東話|广东话|cantonese|cantopop)", title_hint or "", re.IGNORECASE))
+    title_yue_chars = len(_HK_CANTONESE_EXTRA_RE.findall(to_hk_traditional(title_hint or "")))
+    direct_hk = has_yue_title or title_yue_chars >= 2
+
+    raw_texts: list[str] = []
+    raw_langs: list[str] = []
+    used_hk = False
+    is_yue = False
+
+    if direct_hk:
+        m_hk = None
+        try:
+            m_hk = _load(hk_repo)
+            res_hk = m_hk.transcribe(audio=batch_audio, language="Cantonese", return_time_stamps=False)
+            raw_texts = [str(getattr(r, "text", "") or "").strip() for r in res_hk]
+            raw_langs = ["Cantonese"] * len(batch_audio)
+            used_hk = True
+            is_yue = True
+        except Exception:
+            raw_texts = []
+            raw_langs = []
+        finally:
+            if m_hk is not None:
+                del m_hk
+            _release_torch_vram()
+
+    if not raw_texts:
+        m = None
+        try:
+            m = _load(base_repo)
+            res = m.transcribe(audio=batch_audio, language=None, return_time_stamps=False)
+            for r in res:
+                raw_langs.append(str(getattr(r, "language", "") or "").strip())
+                raw_texts.append(str(getattr(r, "text", "") or "").strip())
+        except Exception:
+            return None
+        finally:
+            if m is not None:
+                del m
+            _release_torch_vram()
+
+        joined_trad = to_hk_traditional(" ".join(raw_texts))
+        yue_markers = len(_HK_CANTONESE_EXTRA_RE.findall(joined_trad))
+        has_yue_lang = any(lg.lower() == "cantonese" for lg in raw_langs)
+        is_yue = has_yue_lang or yue_markers >= 2 or (has_yue_title and any(lg.lower() in ("chinese", "cantonese") for lg in raw_langs))
+
+        if is_yue:
+            m_hk = None
+            try:
+                m_hk = _load(hk_repo)
+                res_hk = m_hk.transcribe(audio=batch_audio, language="Cantonese", return_time_stamps=False)
+                hk_texts = [str(getattr(r, "text", "") or "").strip() for r in res_hk]
+                if sum(len(t) for t in hk_texts) >= max(6, int(0.45 * sum(len(t) for t in raw_texts))):
+                    raw_texts = hk_texts
+                    raw_langs = ["Cantonese"] * len(batch_audio)
+                    used_hk = True
+            except Exception:
+                pass
+            finally:
+                if m_hk is not None:
+                    del m_hk
+                _release_torch_vram()
+
+    # Map detected language to ISO code for downstream semantic/alignment gates
+    top_lang = (raw_langs[0].lower() if raw_langs else "")
+    iso_map = {"cantonese": "yue", "chinese": "zh", "english": "en", "japanese": "ja", "korean": "ko"}
+    iso_lang = "yue" if is_yue else iso_map.get(top_lang, top_lang[:2])
+    if isinstance(lang_out, dict):
+        lang_out["lang"] = iso_lang
+        lang_out["prob"] = 0.95 if iso_lang else 0.0
+
+    # Split probe text into clean clause-sized segments (~8-16 CJK chars / phrases) tagged with source window index
+    out: list[dict] = []
+    for wi, (txt, lg) in enumerate(zip(raw_texts, raw_langs)):
+        if not txt:
+            continue
+        is_cjk = lg.lower() in ("chinese", "cantonese") or bool(re.search(r"[\u3400-\u9fff]", txt))
+        if is_cjk:
+            txt = to_hk_traditional(txt)
+        parts = [p.strip() for p in re.split(r"[。！？!?，、；;\n]+", txt) if p.strip()]
+        for p in parts:
+            if HALLUCINATION_RE.search(p) or ASR_STANDALONE_HALLUCINATION_RE.match(p) or GARBAGE_CHARS_RE.search(p):
+                continue
+            if is_cjk and len(p) > 22:
+                # Split long unpunctuated Cantonese-HK output into overlapping ~10-char phrase probes
+                for k in range(0, len(p), 10):
+                    sub = p[k : k + 12].strip()
+                    if len(sub) >= 4:
+                        out.append({"text": sub, "win": wi})
+            else:
+                out.append({"text": p, "win": wi})
+    return out
+
+
 def fast_probe_transcribe_for_rescue(
     audio_16k: np.ndarray,
     first_onset: float,
@@ -8167,17 +8361,18 @@ def fast_probe_transcribe_for_rescue(
     step_sec: float = 0.1,
     lang_out: Optional[dict] = None,
 ) -> list[dict]:
-    """Transcribe ~46s of active singing across TWO separated windows (~0.5s GPU / ~7s CPU) with vad_filter=False
-    and initial_prompt=None so:
+    """Transcribe ~46s of active singing across TWO separated windows using adaptive Qwen3-ASR (+ Cantonese-HK)
+    on CUDA (falling back to faster-whisper on low VRAM / CPU) so:
     1. Speech-trained Silero VAD NEVER drops falsetto/reverberant singing into empty fail-open probes.
     2. 40s Story MV spoken intros or concert MC openings NEVER monopolize the probe (samples 12% AND 55%!).
-    3. Unbiased Whisper language detection is NEVER poisoned by English or Kanji title text!
+    3. Cantonese & singing-voice probes achieve ~10x lower CER than stock Whisper!
     """
     if len(audio_16k) < 16000 * 6:
         return []
     add_nvidia_dll_dirs()
 
     clip: Optional[np.ndarray] = None
+    probe_windows: list[np.ndarray] = []
     if db_profile is not None and len(db_profile) > 0:
         comp_a, _ = build_silence_collapsed_audio(audio_16k, db_profile, step_sec, sr=16000)
         if len(comp_a) >= 16000 * 5:
@@ -8186,16 +8381,24 @@ def fast_probe_transcribe_for_rescue(
                 w1 = comp_a[w1_s : min(len(comp_a), w1_s + int(22.0 * 16000))]
                 w2_s = int(len(comp_a) * 0.55)
                 w2 = comp_a[w2_s : min(len(comp_a), w2_s + int(24.0 * 16000))]
+                probe_windows = [w1, w2]
                 pad_sil = np.zeros(int(0.35 * 16000), dtype=np.float32)
                 clip = np.concatenate([w1, pad_sil, w2])
             else:
                 clip = comp_a[: int(probe_sec * 16000)]
+                probe_windows = [clip]
     if clip is None:
         s0 = int(max(0.0, first_onset) * 16000)
         s1 = min(len(audio_16k), s0 + int(probe_sec * 16000))
         clip = audio_16k[s0:s1]
+        probe_windows = [clip]
     if len(clip) < 16000 * 5:
         return []
+
+    # Primary GPU probe: Qwen3-ASR (+ koelony Cantonese-HK auto-upgrade)
+    q_probe = _qwen3_probe_windows(probe_windows, device_mode, title_hint=title_hint, lang_out=lang_out)
+    if q_probe is not None and len(q_probe) > 0:
+        return q_probe
 
     free_mb = query_free_vram_mb()
     use_cuda = (device_mode != "cpu") and (device_mode == "gpu" or free_mb >= WHISPER_MIN_VRAM_MB)
@@ -8231,12 +8434,14 @@ def fast_probe_transcribe_for_rescue(
         lang_out["lang"] = det_lang
         lang_out["prob"] = det_prob
     is_cjk = det_lang in ("zh", "yue")
+    w1_cut_sec = (len(probe_windows[0]) / 16000.0) if len(probe_windows) >= 2 else 1e9
     out = []
     for seg in segments:
         txt = (seg.text or "").strip()
         if not txt or HALLUCINATION_RE.search(txt) or ASR_STANDALONE_HALLUCINATION_RE.match(txt) or GARBAGE_CHARS_RE.search(txt):
             continue
-        out.append({"text": to_hk_traditional(txt) if is_cjk else txt})
+        wi = 0 if float(getattr(seg, "start", 0.0)) < w1_cut_sec else 1
+        out.append({"text": to_hk_traditional(txt) if is_cjk else txt, "win": wi})
     return out
 
 
@@ -8423,7 +8628,7 @@ def _recover_unsubtitled_mv_encore_tail(
 
 
 QWEN3_ASR_17B_MIN_VRAM_MB = 5600  # Qwen3-ASR-1.7B BF16 (~5.1 GB peak VRAM) + safe WDDM headroom
-QWEN3_ASR_06B_MIN_VRAM_MB = 2600  # Qwen3-ASR-0.6B BF16 (~1.8 GB peak VRAM, batch=2) without WDDM spill
+QWEN3_ASR_06B_MIN_VRAM_MB = 2150  # Qwen3-ASR-0.6B BF16 (~1.83 GB peak VRAM at bs=1) without WDDM spill
 QWEN3_ASR_BASE_MODEL = "Qwen/Qwen3-ASR-1.7B"
 QWEN3_ASR_CANTONESE_MODEL = "koelony/Qwen3-ASR-1.7B-Cantonese-HK"
 QWEN3_ASR_BASE_MODEL_06B = "Qwen/Qwen3-ASR-0.6B"
@@ -8619,7 +8824,7 @@ def _transcribe_with_qwen3_asr(
     batch_audio = [(seg, 16000) for (_, _, seg) in chunks]
 
     def _load_asr(repo_id: str):
-        bs = 8 if use_17b else 2
+        bs = 8 if use_17b else (2 if free_mb >= 3200 else 1)
         try:
             return Qwen3ASRModel.from_pretrained(
                 repo_id,
@@ -8638,48 +8843,102 @@ def _transcribe_with_qwen3_asr(
                 max_new_tokens=512,
             )
 
-    # Stage A: Multilingual singing-trained Qwen3-ASR (auto language detection across 52 languages)
+    has_yue_title = bool(re.search(r"(粵語|粤语|廣東話|广东话|cantonese|cantopop)", title_hint or "", re.IGNORECASE))
+    title_yue_chars = len(_HK_CANTONESE_EXTRA_RE.findall(to_hk_traditional(title_hint or "")))
+    direct_hk = has_yue_title or title_yue_chars >= 2
+
+    # Stage A / B: Avoid double-transcribing Cantonese songs!
+    # 1) Explicit Cantonese title -> go straight to koelony Cantonese-HK model (1 pass total).
+    # 2) Otherwise run 1-chunk language-ID probe on base model first; if Cantonese, switch straight
+    #    to Cantonese-HK without wasting 7/8 of base-model decode; else transcribe remaining chunks on base model!
     chunk_texts: list[str] = []
     chunk_langs: list[str] = []
-    model = None
-    try:
-        model = _load_asr(base_repo)
-        res_base = model.transcribe(audio=batch_audio, language=None, return_time_stamps=False)
-        for r in res_base:
-            chunk_langs.append(str(getattr(r, "language", "") or "").strip())
-            chunk_texts.append(str(getattr(r, "text", "") or "").strip())
-    except Exception as exc:
-        print(f"[Lyrics] Qwen3-ASR-{tier_tag} skipped (fallback to Whisper): {exc}", file=sys.stderr, flush=True)
-        return [], ""
-    finally:
-        if model is not None:
-            del model
-        _release_torch_vram()
-
-    # Stage B: Automatically upgrade Cantonese tracks to specialized HK Traditional Cantonese model!
-    joined_trad = to_hk_traditional(" ".join(chunk_texts))
-    yue_markers = len(_HK_CANTONESE_EXTRA_RE.findall(joined_trad))
-    has_yue_lang = any(lg.lower() == "cantonese" for lg in chunk_langs)
-    has_yue_title = bool(re.search(r"(粵語|粤语|廣東話|广东话|cantonese|cantopop)", title_hint or "", re.IGNORECASE))
-    is_cantonese = has_yue_lang or yue_markers >= 2 or (has_yue_title and any(lg.lower() in ("chinese", "cantonese") for lg in chunk_langs))
-
+    is_cantonese = False
     used_cantonese_hk = False
-    if is_cantonese:
+
+    if direct_hk:
         hk_model = None
         try:
             hk_model = _load_asr(hk_repo)
             res_hk = hk_model.transcribe(audio=batch_audio, language="Cantonese", return_time_stamps=False)
-            hk_texts = [str(getattr(r, "text", "") or "").strip() for r in res_hk]
-            if sum(len(t) for t in hk_texts) >= max(8, int(0.5 * sum(len(t) for t in chunk_texts))):
-                chunk_texts = hk_texts
-                chunk_langs = ["Cantonese"] * len(chunks)
-                used_cantonese_hk = True
+            chunk_texts = [str(getattr(r, "text", "") or "").strip() for r in res_hk]
+            chunk_langs = ["Cantonese"] * len(chunks)
+            is_cantonese = True
+            used_cantonese_hk = True
         except Exception as exc:
-            print(f"[Lyrics] Qwen3-ASR-{tier_tag}-Cantonese-HK skipped (keeping base Qwen3-ASR): {exc}", file=sys.stderr, flush=True)
+            print(f"[Lyrics] Qwen3-ASR-{tier_tag}-Cantonese-HK direct path failed (falling back to base): {exc}", file=sys.stderr, flush=True)
+            chunk_texts = []
+            chunk_langs = []
         finally:
             if hk_model is not None:
                 del hk_model
             _release_torch_vram()
+
+    if not chunk_texts:
+        model = None
+        switched_early = False
+        try:
+            model = _load_asr(base_repo)
+            if len(batch_audio) >= 3:
+                # 1-chunk language-ID scout (saves ~85% of Stage A on Cantonese tracks!)
+                scout_idx = min(1, len(batch_audio) - 1)
+                res_scout = model.transcribe(audio=[batch_audio[scout_idx]], language=None, return_time_stamps=False)
+                sc_lang = str(getattr(res_scout[0], "language", "") or "").strip() if res_scout else ""
+                sc_txt = str(getattr(res_scout[0], "text", "") or "").strip() if res_scout else ""
+                sc_trad = to_hk_traditional(sc_txt)
+                if sc_lang.lower() == "cantonese" or len(_HK_CANTONESE_EXTRA_RE.findall(sc_trad)) >= 2:
+                    is_cantonese = True
+                    switched_early = True
+                else:
+                    rest_indices = [k for k in range(len(batch_audio)) if k != scout_idx]
+                    res_rest = model.transcribe(
+                        audio=[batch_audio[k] for k in rest_indices], language=None, return_time_stamps=False
+                    )
+                    chunk_texts = [""] * len(batch_audio)
+                    chunk_langs = [""] * len(batch_audio)
+                    chunk_texts[scout_idx] = sc_txt
+                    chunk_langs[scout_idx] = sc_lang
+                    for k, r in zip(rest_indices, res_rest):
+                        chunk_langs[k] = str(getattr(r, "language", "") or "").strip()
+                        chunk_texts[k] = str(getattr(r, "text", "") or "").strip()
+            else:
+                res_base = model.transcribe(audio=batch_audio, language=None, return_time_stamps=False)
+                for r in res_base:
+                    chunk_langs.append(str(getattr(r, "language", "") or "").strip())
+                    chunk_texts.append(str(getattr(r, "text", "") or "").strip())
+        except Exception as exc:
+            print(f"[Lyrics] Qwen3-ASR-{tier_tag} skipped (fallback to Whisper): {exc}", file=sys.stderr, flush=True)
+            return [], ""
+        finally:
+            if model is not None:
+                del model
+            _release_torch_vram()
+
+        if not switched_early:
+            joined_trad = to_hk_traditional(" ".join(chunk_texts))
+            yue_markers = len(_HK_CANTONESE_EXTRA_RE.findall(joined_trad))
+            has_yue_lang = any(lg.lower() == "cantonese" for lg in chunk_langs)
+            is_cantonese = has_yue_lang or yue_markers >= 2 or (has_yue_title and any(lg.lower() in ("chinese", "cantonese") for lg in chunk_langs))
+
+        if is_cantonese:
+            hk_model = None
+            try:
+                hk_model = _load_asr(hk_repo)
+                res_hk = hk_model.transcribe(audio=batch_audio, language="Cantonese", return_time_stamps=False)
+                hk_texts = [str(getattr(r, "text", "") or "").strip() for r in res_hk]
+                min_len = 8 if switched_early else max(8, int(0.5 * sum(len(t) for t in chunk_texts)))
+                if sum(len(t) for t in hk_texts) >= min_len:
+                    chunk_texts = hk_texts
+                    chunk_langs = ["Cantonese"] * len(chunks)
+                    used_cantonese_hk = True
+            except Exception as exc:
+                print(f"[Lyrics] Qwen3-ASR-{tier_tag}-Cantonese-HK skipped (keeping base Qwen3-ASR): {exc}", file=sys.stderr, flush=True)
+                if switched_early:
+                    return [], ""
+            finally:
+                if hk_model is not None:
+                    del hk_model
+                _release_torch_vram()
 
     # Stage C: Word-level forced alignment with Qwen3-ForcedAligner-0.6B (~1.4 GB VRAM, ~1.5s)
     aligner = None
@@ -8705,7 +8964,7 @@ def _transcribe_with_qwen3_asr(
                 continue
             lg_low = raw_lang.lower()
             is_cjk = lg_low in ("chinese", "cantonese", "japanese", "korean") or bool(re.search(r"[\u4e00-\u9fff]", txt))
-            if lg_low in ("chinese", "cantonese") and not used_cantonese_hk:
+            if lg_low in ("chinese", "cantonese"):
                 txt = to_hk_traditional(txt)
             q_lang = "Cantonese" if (is_cantonese or lg_low == "cantonese") else (
                 raw_lang if raw_lang in QWEN3_LANG_MAP.values() else ("Chinese" if is_cjk else "English")
@@ -8722,7 +8981,7 @@ def _transcribe_with_qwen3_asr(
                     wt = (it.text or "").strip()
                     if not wt or GARBAGE_CHARS_RE.search(wt):
                         continue
-                    if lg_low in ("chinese", "cantonese") and not used_cantonese_hk:
+                    if lg_low in ("chinese", "cantonese"):
                         wt = to_hk_traditional(wt)
                     ws = round(max(first_onset, s_sec + float(it.start_time)), 3)
                     we = round(max(ws + 0.03, s_sec + float(it.end_time)), 3)
@@ -8753,6 +9012,156 @@ def _transcribe_with_qwen3_asr(
     eng_tag = "cuda:qwen3_cantonese_hk" if used_cantonese_hk else "cuda:qwen3_asr"
     print(f"[Lyrics] Free ASR transcribed {len(all_lines)} lines via {eng_tag}", flush=True)
     return all_lines, eng_tag
+
+
+def _arbitrate_low_confidence_spans_with_qwen3_asr(
+    lines: list[dict],
+    audio_16k: np.ndarray,
+    db_profile: np.ndarray,
+    step_sec: float,
+    device_mode: str,
+    first_onset: float,
+    title_hint: str = "",
+) -> tuple[list[dict], bool, int]:
+    """First-Principles Post-CTC Acoustic-Text Arbiter:
+    Zero cost (0ms, 0 VRAM) on healthy official songs. Fires ONLY when CTC phoneme confidence collapses on:
+      (a) >=50% of the song (median < 0.10) -> samples collapsed audio with Qwen3-ASR; if similarity < 0.22,
+          rejects the wrong official lyrics (`global_rejected=True`) so caller runs full Qwen3-ASR!
+      (b) Contiguous local collapsed spans (>=3 lines, >=6.0s, `_ctc_conf < 0.08` while song median >= 0.14)
+          -> transcribes ONLY that collapsed span with Qwen3-ASR (+ Cantonese-HK); if similarity < 0.22
+          (proving singer changed lyrics / live rewrite / unindexed medley segment), splices aligned Qwen3-ASR
+          lines into that span while preserving 100% spelling-exact official lyrics everywhere else!
+    Returns `(lines, global_rejected, patched_span_count)`.
+    """
+    if device_mode == "cpu" or not lines or audio_16k is None or len(audio_16k) < 16000 * 10:
+        return lines, False, 0
+    scored = [(i, float(ln["_ctc_conf"])) for i, ln in enumerate(lines) if "_ctc_conf" in ln]
+    if len(scored) < 6:
+        return lines, False, 0
+
+    vals = [s for _, s in scored]
+    med_sc = float(np.median(vals))
+    low_global_cnt = sum(1 for s in vals if s < 0.09)
+    is_global_collapse = (med_sc < 0.10) and (low_global_cnt >= int(0.50 * len(vals)))
+
+    # Detect contiguous local collapsed runs (>=3 lines, >=6.0s) in otherwise healthy songs
+    # using a signal-derived threshold relative to the song's own median CTC confidence!
+    local_spans: list[tuple[int, int]] = []
+    if not is_global_collapse and med_sc >= 0.14:
+        local_thr = min(0.11, max(0.06, 0.50 * med_sc))
+        run_s = -1
+        for i, ln in enumerate(lines):
+            sc = float(ln.get("_ctc_conf", 1.0))
+            if sc < local_thr:
+                if run_s < 0:
+                    run_s = i
+            else:
+                if run_s >= 0:
+                    if (i - run_s) >= 3 and (float(lines[i - 1]["end"]) - float(lines[run_s]["start"])) >= 6.0:
+                        local_spans.append((run_s, i - 1))
+                    run_s = -1
+        if run_s >= 0 and (len(lines) - run_s) >= 3 and (float(lines[-1]["end"]) - float(lines[run_s]["start"])) >= 6.0:
+            local_spans.append((run_s, len(lines) - 1))
+
+    if not is_global_collapse and not local_spans:
+        return lines, False, 0
+
+    free_mb = query_free_vram_mb()
+    if free_mb < QWEN3_ASR_06B_MIN_VRAM_MB:
+        return lines, False, 0
+
+    audio_dur = len(audio_16k) / 16000.0
+
+    # Case A: Global mismatch verification (2 bounded collapsed slices)
+    if is_global_collapse:
+        pick_idxs = [int(len(lines) * 0.20), int(len(lines) * 0.60)]
+        clips: list[np.ndarray] = []
+        ref_blobs: list[str] = []
+        for pi in pick_idxs:
+            lo = max(0, pi - 2)
+            hi = min(len(lines) - 1, pi + 4)
+            s_t = max(0.0, float(lines[lo]["start"]) - 0.3)
+            e_t = min(audio_dur, float(lines[hi]["end"]) + 0.3, s_t + 24.0)
+            if e_t - s_t >= 4.0:
+                clips.append(audio_16k[int(s_t * 16000) : int(e_t * 16000)])
+                ref_blobs.append(" ".join((lines[k].get("text") or "") for k in range(lo, hi + 1)))
+        if not clips:
+            return lines, False, 0
+        probe_out = _qwen3_probe_windows(clips, device_mode, title_hint=title_hint)
+        if not probe_out:
+            return lines, False, 0
+        asr_text = " ".join(p.get("text", "") for p in probe_out)
+        ref_text = " ".join(ref_blobs)
+        sim = _lyric_similarity(asr_text, ref_text)
+        if sim < 0.22 and len(_norm_lyrics_cmp(asr_text)) >= 12:
+            print(
+                f"[Lyrics] Post-CTC Qwen3-ASR Arbiter REJECTED mismatched official lyrics "
+                f"(median_ctc={med_sc:.3f}, asr_sim={sim:.3f}); routing to full Qwen3-ASR.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return lines, True, 0
+        return lines, False, 0
+
+    # Case B: Local span hybrid patching (up to 3 collapsed spans <= 28s each)
+    patched_spans = 0
+    replacements: list[tuple[int, int, list[dict]]] = []
+    for a, b in local_spans[:3]:
+        sp_s = max(0.0, float(lines[a]["start"]) - 0.25)
+        sp_e = min(audio_dur, float(lines[b]["end"]) + 0.25)
+        if sp_e - sp_s < 5.0 or sp_e - sp_s > 30.0:
+            continue
+        if not segment_has_vocal_energy(db_profile, step_sec, sp_s, sp_e):
+            continue
+        slice_pcm = audio_16k[int(sp_s * 16000) : int(sp_e * 16000)]
+        slice_db = db_profile[int(sp_s / step_sec) : max(int(sp_s / step_sec) + 1, int(sp_e / step_sec))]
+        cand_lines, _ = _transcribe_with_qwen3_asr(
+            slice_pcm, device_mode, slice_db, step_sec, first_onset=0.0, title_hint=title_hint
+        )
+        if not cand_lines:
+            continue
+        asr_span_txt = " ".join(x.get("text", "") for x in cand_lines)
+        off_span_txt = " ".join((lines[k].get("text") or "") for k in range(a, b + 1))
+        sim = _lyric_similarity(asr_span_txt, off_span_txt)
+        if sim >= 0.22 or len(_norm_lyrics_cmp(asr_span_txt)) < 8:
+            # Official lyrics actually match (singer just sang softly/belted) -> keep 100% spelling-exact text!
+            continue
+        # Shift slice-local timestamps back to song absolute timeline cleanly clamped inside [sp_s, sp_e]
+        shifted: list[dict] = []
+        for cl in cand_lines:
+            ns = round(max(sp_s, min(sp_e - 0.35, sp_s + float(cl["start"]))), 2)
+            ne = round(max(ns + 0.35, min(sp_e, sp_s + float(cl["end"]))), 2)
+            sw = [
+                {
+                    "start": round(max(ns, min(ne, sp_s + float(w["start"]))), 3),
+                    "end": round(max(ns, min(ne, sp_s + float(w["end"]))), 3),
+                    "word": w["word"],
+                }
+                for w in (cl.get("words") or [])
+            ]
+            shifted.append({"start": ns, "end": ne, "text": cl["text"], "words": sw or _even_words_for_line(cl["text"], ns, ne)})
+        if shifted:
+            replacements.append((a, b, shifted))
+            patched_spans += 1
+            print(
+                f"[Lyrics] Post-CTC Qwen3-ASR Arbiter patched local span [{sp_s:.1f}s-{sp_e:.1f}s] "
+                f"(lines {a}..{b}, asr_sim={sim:.3f} -> {len(shifted)} real-voice lines).",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    if not replacements:
+        return lines, False, 0
+
+    merged: list[dict] = []
+    cur_i = 0
+    for a, b, rep in replacements:
+        merged.extend(lines[cur_i:a])
+        merged.extend(rep)
+        cur_i = b + 1
+    merged.extend(lines[cur_i:])
+    merged = _enforce_strict_monotonic_bounds(merged, first_onset, audio_dur)
+    return merged, False, patched_spans
 
 
 def fallback_free_transcribe(
@@ -9520,7 +9929,10 @@ def main() -> int:
                 ]
                 scored_cands: list[tuple[bool, float, dict, dict]] = []
                 for c_item in all_cands:
-                    c_ok, c_st = _probe_matches_official_lyrics(cached_semantic_probe, c_item["lines"])
+                    cand_req_all = bool(is_parody_or_alt_title and not PARODY_OR_ALT_LANG_RE.search(c_item.get("source") or ""))
+                    c_ok, c_st = _probe_matches_official_lyrics(
+                        cached_semantic_probe, c_item["lines"], require_all_windows=cand_req_all
+                    )
                     scored_cands.append((c_ok, float(c_st.get("score") or 0.0), c_item, c_st))
                 passing = [x for x in scored_cands if x[0]]
                 if passing:
@@ -9546,7 +9958,10 @@ def main() -> int:
                     official_lines = []
                     lrc_src = ""
             else:
-                sem_ok, sem_stats = _probe_matches_official_lyrics(cached_semantic_probe, official_lines)
+                req_all_single = bool(is_parody_or_alt_title and not PARODY_OR_ALT_LANG_RE.search(lrc_src or ""))
+                sem_ok, sem_stats = _probe_matches_official_lyrics(
+                    cached_semantic_probe, official_lines, require_all_windows=req_all_single
+                )
                 if not sem_ok:
                     print(
                         f"[Lyrics] Semantic Identity Gate rejected lyrics ({lrc_src}, stats={sem_stats}); "
@@ -9658,7 +10073,9 @@ def main() -> int:
                             db_profile=db_profile, step_sec=step_sec,
                             lang_out=cached_probe_lang_info,
                         )
-                    shz_sem_ok, shz_sem_st = _probe_matches_official_lyrics(cached_semantic_probe, shz_lines)
+                    shz_sem_ok, shz_sem_st = _probe_matches_official_lyrics(
+                        cached_semantic_probe, shz_lines, require_all_windows=is_parody_or_alt_title
+                    )
                     if not shz_sem_ok:
                         shz_sem_accepted = False
                         print(
@@ -9697,6 +10114,24 @@ def main() -> int:
                 title_hint=f"{title} {yt_artist}".strip(),
             )
             s2_eng = ""
+            if not ai_lines and lang_out.get("official_rejected"):
+                update("running", 70, "偵測到改詞版本，改用 AI 實聽轉錄...")
+                fb_lines, fb_dev = fallback_free_transcribe(
+                    vocals_path, args.device_mode, db_profile, step_sec, first_onset,
+                    title_hint=full_title_hint, audio_16k=audio_16k,
+                )
+                if fb_lines:
+                    fb_lines, fb_s2 = _refine_stage2_words(
+                        fb_lines, audio_16k, db_profile, step_sec, args.device_mode, first_onset,
+                        sub_lang=yt_lang, meta_lang=yt_video_lang, title_hint=full_title_hint,
+                    )
+                    if fb_dev == "cuda:qwen3_cantonese_hk":
+                        src = "qwen3_cantonese_hk_ctc_ai" if fb_s2 == "ctc" else "qwen3_cantonese_hk_ai"
+                    elif fb_dev == "cuda:qwen3_asr":
+                        src = "qwen3_asr_ctc_ai" if fb_s2 == "ctc" else "qwen3_asr_ai"
+                    else:
+                        src = "whisper_ctc_ai" if fb_s2 == "ctc" else "whisper_ai"
+                    return _emit_lyrics_result(src, "同步歌詞", fb_lines, audio_ref=audio_16k)
             if ai_lines:
                 update("running", 82, "精修歌詞時間軸...")
                 ai_lines, s2_eng = _refine_stage2_words(
@@ -9705,6 +10140,32 @@ def main() -> int:
                     progress_cb=lambda cur_w, tot_w: update("running", 82 + int(14 * cur_w / max(1, tot_w)), f"精修歌詞時間軸 ({cur_w}/{tot_w})..."),
                     title_hint=full_title_hint,
                 )
+                if s2_eng == "ctc":
+                    ai_lines, arb_rejected, arb_patched = _arbitrate_low_confidence_spans_with_qwen3_asr(
+                        ai_lines, audio_16k, db_profile, step_sec, args.device_mode, first_onset,
+                        title_hint=full_title_hint,
+                    )
+                    if arb_rejected:
+                        update("running", 86, "偵測到改詞版本，改用 AI 實聽轉錄...")
+                        fb_lines, fb_dev = fallback_free_transcribe(
+                            vocals_path, args.device_mode, db_profile, step_sec, first_onset,
+                            title_hint=full_title_hint, audio_16k=audio_16k,
+                        )
+                        if fb_lines:
+                            fb_lines, fb_s2 = _refine_stage2_words(
+                                fb_lines, audio_16k, db_profile, step_sec, args.device_mode, first_onset,
+                                sub_lang=yt_lang, meta_lang=yt_video_lang, title_hint=full_title_hint,
+                            )
+                            ai_lines = fb_lines
+                            s2_eng = fb_s2
+                            used_dev = fb_dev
+                            if fb_dev == "cuda:qwen3_cantonese_hk":
+                                src = "qwen3_cantonese_hk_ctc_ai" if fb_s2 == "ctc" else "qwen3_cantonese_hk_ai"
+                            elif fb_dev == "cuda:qwen3_asr":
+                                src = "qwen3_asr_ctc_ai" if fb_s2 == "ctc" else "qwen3_asr_ai"
+                            else:
+                                src = "whisper_ctc_ai" if fb_s2 == "ctc" else "whisper_ai"
+                            return _emit_lyrics_result(src, "同步歌詞", ai_lines, audio_ref=audio_16k)
             if len(shazam_tracks) >= 2:
                 src = "mashup_ctc_align" if s2_eng == "ctc" else ("mashup_qwen3_align" if s2_eng == "qwen3" else "mashup_shazam_align")
             elif used_live:
@@ -9734,7 +10195,7 @@ def main() -> int:
                 update("running", 55, "辨識歌詞中...")
                 fallback_ai_lines, used_dev = fallback_free_transcribe(
                     vocals_path, args.device_mode, db_profile, step_sec, first_onset,
-                    title_hint=title, audio_16k=audio_16k,
+                    title_hint=full_title_hint, audio_16k=audio_16k,
                 )
                 rescued_pools = (
                     search_official_lyrics_pools_by_sung_phrases(fallback_ai_lines, artist_hint=f"{title} {yt_artist}".strip())

@@ -4328,6 +4328,133 @@ def test_live_activity_telemetry_and_tray_dashboard() -> None:
     print("[PASS] Live Activity Telemetry APIs & Revamped Studio TrayApp Invariants")
 
 
+def test_qwen3_semantic_probe_and_post_ctc_arbiter() -> None:
+    """First-principles regression lock for:
+    1. Strict CJK Semantic Identity Gate (blocks single-fluke 0.402 match when ov3=0 & ov2=0.024).
+    2. Per-window Semantic Gate (`require_all_windows=True`) blocking half-rewritten covers
+       (e.g. rewritten Cantonese verses keeping original Mandarin chorus) while passing true matches.
+    3. Post-CTC Qwen3-ASR Arbiter:
+       - Zero-op (0 calls) on healthy official songs.
+       - Global collapse + low ASR similarity -> global_rejected=True.
+       - Global collapse + high ASR similarity -> preserves official lyrics (global_rejected=False).
+       - Local collapsed span + low ASR similarity -> splices real sung lines into ONLY that span.
+       - Local collapsed span + high ASR similarity -> preserves official lyrics untouched.
+    """
+    import numpy as np
+    import lyrics_worker as lw_a
+
+    # 1) Single-fluke unrelated CJK song (ov3=0.0, ov2<0.05, 1 lucky line ~0.40) MUST be rejected!
+    unrelated_off = [
+        "這世界看來很快樂", "看不出難過", "始終笑著沉默",
+        "你不慌不忙", "自然坦蕩", "脫下了偽裝", "摘去了信仰", "你不願多說話",
+    ]
+    parody_probe = [
+        {"text": "好想屌你屌你屌你", "win": 0},
+        {"text": "你個臭閪好撚多水", "win": 0},
+        {"text": "此刻聽我勸告快點找個女友更好", "win": 1},
+        {"text": "沒力氣去試探任去服侍甘願墮落", "win": 1},
+    ]
+    ok_u, st_u = lw_a._probe_matches_official_lyrics(parody_probe, unrelated_off)
+    assert ok_u is False, f"Unrelated CJK official lyrics falsely passed semantic gate: {st_u}"
+
+    # 2) Half-rewritten Cantonese adaptation (Win 0 rewritten verse, Win 1 original chorus)
+    mandarin_orig = [
+        "都是勇敢的", "你額頭的傷口 你的不同", "你犯的錯", "都不必隱藏",
+        "愛你孤身走暗巷", "愛你不跪的模樣", "愛你對峙過絕望", "不肯哭一場",
+    ]
+    half_rewrite_probe = [
+        {"text": "受了傷彷彿仲將心裏封閉中藴釀", "win": 0},
+        {"text": "目睹犧牲傷痛真摯獨照著水晶體", "win": 0},
+        {"text": "愛你孤身走暗巷", "win": 1},
+        {"text": "愛你不跪的模樣 愛你對峙過絕望 不肯哭一場", "win": 1},
+    ]
+    ok_half, st_half = lw_a._probe_matches_official_lyrics(half_rewrite_probe, mandarin_orig, require_all_windows=True)
+    assert ok_half is False and st_half.get("reason") == "partial_rewrite_window_mismatch", f"Half-rewrite passed require_all_windows: {st_half}"
+
+    # Genuine song matching BOTH windows MUST pass `require_all_windows=True`!
+    genuine_probe = [
+        {"text": "都是勇敢的 你額頭的傷口 你的不同 你犯的錯", "win": 0},
+        {"text": "愛你孤身走暗巷 愛你不跪的模樣 愛你對峙過絕望", "win": 1},
+    ]
+    ok_gen, st_gen = lw_a._probe_matches_official_lyrics(genuine_probe, mandarin_orig, require_all_windows=True)
+    assert ok_gen is True, f"Genuine 2-window match wrongly rejected: {st_gen}"
+
+    # 3) Post-CTC Qwen3-ASR Arbiter unit verification (mocking GPU probes/VRAM deterministically)
+    audio_fake = np.zeros(16000 * 40, dtype=np.float32)
+    db_fake = np.full(400, -55.0, dtype=np.float32)
+    db_fake[15:350] = -15.0  # realistic active singing energy over -55dB floor
+
+    def _mk_lines(confs: list[float], texts: list[str]) -> list[dict]:
+        out = []
+        for idx, (c, t) in enumerate(zip(confs, texts)):
+            s = round(2.0 + idx * 3.0, 2)
+            e = round(s + 2.6, 2)
+            out.append({"start": s, "end": e, "text": t, "words": lw_a._even_words_for_line(t, s, e), "_ctc_conf": c})
+        return out
+
+    orig_vram = lw_a.query_free_vram_mb
+    orig_probe = lw_a._qwen3_probe_windows
+    orig_trans = lw_a._transcribe_with_qwen3_asr
+    try:
+        calls = {"probe": 0, "trans": 0}
+        lw_a.query_free_vram_mb = lambda: 6000.0
+
+        # 3a) Healthy song -> ZERO calls, untouched
+        healthy_lines = _mk_lines([0.22, 0.25, 0.19, 0.24, 0.21, 0.26, 0.20, 0.23], [f"官方正確歌詞第{i}句" for i in range(8)])
+        lw_a._qwen3_probe_windows = lambda *a, **k: (calls.__setitem__("probe", calls["probe"] + 1) or [])
+        lw_a._transcribe_with_qwen3_asr = lambda *a, **k: (calls.__setitem__("trans", calls["trans"] + 1) or ([], ""))
+        out_h, rej_h, pat_h = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(healthy_lines, audio_fake, db_fake, 0.1, "auto", 2.0)
+        assert rej_h is False and pat_h == 0 and calls["probe"] == 0 and calls["trans"] == 0 and out_h == healthy_lines
+
+        # 3b) Global collapse + low ASR similarity -> global_rejected=True
+        collapsed_lines = _mk_lines([0.04, 0.05, 0.03, 0.06, 0.04, 0.05, 0.07, 0.04], [
+            "這世界看來很快樂", "看不出難過", "始終笑著沉默", "你不慌不忙",
+            "自然坦蕩", "脫下了偽裝", "摘去了信仰", "你不願多說話",
+        ])
+        lw_a._qwen3_probe_windows = lambda *a, **k: [{"text": "完全唔同嘅廣東話二創改詞內容唱緊第樣嘢", "win": 0}]
+        _, rej_g, _ = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(collapsed_lines, audio_fake, db_fake, 0.1, "auto", 2.0)
+        assert rej_g is True, "Global collapse with low ASR similarity MUST reject official lyrics!"
+
+        # 3c) Global collapse + high ASR similarity (soft/belting vocal) -> keep official lyrics!
+        lw_a._qwen3_probe_windows = lambda *a, **k: [{"text": "這世界看來很快樂 看不出難過 始終笑著沉默 自然坦蕩 脫下了偽裝", "win": 0}]
+        _, rej_keep, _ = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(collapsed_lines, audio_fake, db_fake, 0.1, "auto", 2.0)
+        assert rej_keep is False, "Global collapse with matching ASR MUST preserve spelling-exact official lyrics!"
+
+        # 3d) Local collapsed span (lines 3..5) + low ASR similarity -> splice ONLY lines 3..5!
+        hybrid_lines = _mk_lines([0.24, 0.26, 0.25, 0.04, 0.05, 0.04, 0.23, 0.25], [
+            "原本第一句正確", "原本第二句正確", "原本第三句正確",
+            "被改詞嘅第四句", "被改詞嘅第五句", "被改詞嘅第六句",
+            "原本第七句正確", "原本第八句正確",
+        ])
+        lw_a._transcribe_with_qwen3_asr = lambda *a, **k: (
+            [
+                {"start": 0.4, "end": 3.5, "text": "現場即興新唱廣東話第一句", "words": lw_a._even_words_for_line("現場即興新唱廣東話第一句", 0.4, 3.5)},
+                {"start": 3.8, "end": 7.5, "text": "現場即興新唱廣東話第二句", "words": lw_a._even_words_for_line("現場即興新唱廣東話第二句", 3.8, 7.5)},
+            ],
+            "cuda:qwen3_cantonese_hk",
+        )
+        out_loc, rej_loc, pat_loc = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(hybrid_lines, audio_fake, db_fake, 0.1, "auto", 2.0)
+        assert rej_loc is False and pat_loc == 1, f"Expected 1 patched local span, got rej={rej_loc} pat={pat_loc}"
+        texts_loc = [x["text"] for x in out_loc]
+        assert texts_loc[:3] == ["原本第一句正確", "原本第二句正確", "原本第三句正確"]
+        assert texts_loc[-2:] == ["原本第七句正確", "原本第八句正確"]
+        assert "現場即興新唱廣東話第一句" in texts_loc and "被改詞嘅第四句" not in texts_loc
+
+        # 3e) Local collapsed span + high ASR similarity -> preserve official lines untouched!
+        lw_a._transcribe_with_qwen3_asr = lambda *a, **k: (
+            [{"start": 0.4, "end": 7.5, "text": "被改詞嘅第四句 被改詞嘅第五句 被改詞嘅第六句", "words": []}],
+            "cuda:qwen3_cantonese_hk",
+        )
+        out_pres, rej_pres, pat_pres = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(hybrid_lines, audio_fake, db_fake, 0.1, "auto", 2.0)
+        assert rej_pres is False and pat_pres == 0 and [x["text"] for x in out_pres] == [x["text"] for x in hybrid_lines]
+    finally:
+        lw_a.query_free_vram_mb = orig_vram
+        lw_a._qwen3_probe_windows = orig_probe
+        lw_a._transcribe_with_qwen3_asr = orig_trans
+
+    print("[PASS] Qwen3-ASR Semantic Probe & Post-CTC Arbiter Invariants")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -4359,6 +4486,7 @@ def main() -> int:
     test_adversarial_pipeline_audit_fixes()
     test_party_room_and_mobile_pwa_production_invariants()
     test_live_activity_telemetry_and_tray_dashboard()
+    test_qwen3_semantic_probe_and_post_ctc_arbiter()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")
