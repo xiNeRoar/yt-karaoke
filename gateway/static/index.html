@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/icon.svg" />
-  <link rel="stylesheet" href="/static/app.css?v=2.1.0" />
+  <link rel="stylesheet" href="/static/app.css?v=2.2.0" />
 </head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -25,6 +25,11 @@
       <h1>Karaoke</h1>
       <input id="auth-code-input" class="field-input mono-code" type="text" placeholder="KTV-XXXX-XXXX" autocomplete="off" spellcheck="false" />
       <button id="auth-submit-btn" class="btn-solid full" type="button">啟用</button>
+      <div class="divider full"><span>或加入電視 K 房</span></div>
+      <div class="inline-form full">
+        <input id="auth-room-input" class="field-input mono-code" type="text" inputmode="numeric" maxlength="7" placeholder="6 位房號" autocomplete="off" />
+        <button id="auth-room-btn" class="btn-outline" type="button">加入</button>
+      </div>
       <div id="auth-error" class="form-err"></div>
     </div>
   </section>
@@ -111,6 +116,12 @@
           </span>
         </div>
 
+        <!-- Standalone Fullscreen Exit Button (always accessible in Solo & Host TV fullscreen!) -->
+        <button id="btn-tv-exit-float" class="tv-exit-float" type="button" aria-label="退出全螢幕" hidden>
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          <span>退出</span>
+        </button>
+
         <!-- TV Fullscreen Corner Overlay (only shown in TV Host fullscreen mode) -->
         <div id="tv-corner" class="tv-corner" hidden>
           <div id="tv-corner-qr" class="tv-corner-qr"></div>
@@ -144,6 +155,7 @@
           <div id="stage-empty" class="stage-empty">
             <button id="btn-pick-first" class="btn-solid" type="button">點歌</button>
           </div>
+          <div id="stage-lyrics-status" class="lyrics-status" hidden></div>
           <div id="lyrics-dual" class="lyrics-dual" hidden>
             <div class="ktv-slot top"><div id="line-top" class="ktv-line"></div></div>
             <div class="ktv-slot bot"><div id="line-bot" class="ktv-line"></div></div>
@@ -361,7 +373,7 @@
     </div>
   </div>
 
-  <script src="/static/qr.js?v=2.1.0"></script>
-  <script src="/static/app.js?v=2.1.0"></script>
+  <script src="/static/qr.js?v=2.2.0"></script>
+  <script src="/static/app.js?v=2.2.0"></script>
 </body>
 </html>

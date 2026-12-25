@@ -134,7 +134,12 @@
       headers["Content-Type"] = "application/json";
       opts = { ...opts, body: JSON.stringify(opts.body) };
     }
-    const res = await fetch(path, { ...opts, headers });
+    let res;
+    try {
+      res = await fetch(path, { ...opts, headers });
+    } catch (_err) {
+      return { ok: false, status: 0, data: { detail: "網絡連線異常，請重試" } };
+    }
     const data = await res.json().catch(() => ({}));
     if (res.status === 401 && data && data.auth_required && appState.role !== "guest") {
       auth.required = true;
@@ -206,6 +211,7 @@
       this.duration = 0;
       this.onEnded = null;
       this._bufCache = new Map();
+      this._loadGen = 0;
     }
 
     async ensureContext() {
@@ -283,34 +289,37 @@
     }
 
     async loadAndPlay(videoId, audioVer = "") {
+      const myGen = ++this._loadGen;
       const running = await this.ensureContext();
+      if (myGen !== this._loadGen) return false;
       this.stopSources();
       const qv = audioVer ? `?v=${encodeURIComponent(audioVer)}` : "";
       const instPath = `/api/audio/${videoId}/pure/instrumental${qv}`;
       this.loadedVid = videoId;
       this.loadedVer = audioVer;
       this.vocBuf = null;
-      this.instBuf = await this.fetchDecode(instPath);
+      const instBuf = await this.fetchDecode(instPath);
+      if (myGen !== this._loadGen) return false;
+      this.instBuf = instBuf;
       this.duration = this.instBuf.duration || 0;
       this.offsetSec = 0;
-      if (this.vocalVolume > 0.001) await this.ensureVocalsLoaded();
-      if (running) {
-        this.startAt(0);
-      }
-      if (!this.vocBuf) this.ensureVocalsLoaded();
-      return running;
+      if (this.vocalVolume > 0.001) await this.ensureVocalsLoaded(myGen);
+      if (myGen !== this._loadGen) return false;
+      const started = running ? this.startAt(0) : false;
+      if (!this.vocBuf) this.ensureVocalsLoaded(myGen);
+      return started;
     }
 
-    async ensureVocalsLoaded() {
+    async ensureVocalsLoaded(expectedGen = this._loadGen) {
       if (this.vocBuf || this.vocLoading || !this.loadedVid) return;
       this.vocLoading = true;
       const vid = this.loadedVid;
       const qv = this.loadedVer ? `?v=${encodeURIComponent(this.loadedVer)}` : "";
       try {
         const buf = await this.fetchDecode(`/api/audio/${vid}/pure/vocals${qv}`);
-        if (this.loadedVid !== vid) return;
+        if (this.loadedVid !== vid || expectedGen !== this._loadGen) return;
         this.vocBuf = buf;
-        if (this.playing && !this.vocSrc && this.ctx) {
+        if (this.playing && !this.vocSrc && this.ctx && this.ctx.state === "running") {
           const pos = this.getCurrentTime();
           const vs = this.ctx.createBufferSource();
           vs.buffer = this.vocBuf;
@@ -426,8 +435,11 @@
     lyricsPollTimer: null,
     danmakuLane: 0,
     loadingText: "",
+    lyricsStatusText: "",
     autoplayBlocked: false,
     lastSearchItems: [],
+    rmVocalDragging: false,
+    rmMasterDragging: false,
   };
 
   // ==================== ROOM WEBSOCKET CLIENT (BOTH HOST & GUEST) ====================
@@ -439,6 +451,7 @@
     pingTimer: null,
     syncTimer: null,
     snapshot: null,
+    lastSyncAt: 0,
     outbox: [],
   };
 
@@ -527,6 +540,7 @@
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "state" && msg.state) {
         room.snapshot = msg.state;
+        room.lastSyncAt = performance.now();
         onRoomStateUpdated();
         if (msg.toast) showToast(msg.toast);
       } else if (msg.type === "cmd" && appState.role === "host") {
@@ -614,12 +628,23 @@
       }
     } else if (a === "replay") {
       if (engine.instBuf) {
-        engine.startAt(0);
-        syncMv("seekTo", [0, true]);
-        syncMv("playVideo");
-        updatePlayButtons();
+        engine.ensureContext().then((running) => {
+          if (running) {
+            engine.startAt(0);
+            stage.autoplayBlocked = false;
+            $("btn-unlock-audio").hidden = true;
+            syncMv("seekTo", [0, true]);
+            syncMv("playVideo");
+          } else {
+            stage.autoplayBlocked = true;
+            $("btn-unlock-audio").hidden = false;
+          }
+          updatePlayButtons();
+          sendHostSync();
+        });
+      } else {
+        sendHostSync();
       }
-      sendHostSync();
     } else if (a === "set_lyrics_enabled") {
       stage.lyricsVisible = !!msg.enabled;
       updateStageControls();
@@ -717,31 +742,38 @@
         $("sheet-err").textContent = (r.data && r.data.detail) || "找不到此房號";
         return;
       }
+      engine._loadGen++;
       engine.stopSources();
       clearInterval(stage.sepPollTimer);
       clearInterval(stage.lyricsPollTimer);
       stage.current = null;
       stage.loadingText = "";
+      stage.lyricsStatusText = "";
       stage.autoplayBlocked = false;
       appState.role = "guest";
       appState.roomCode = String(r.data.code);
       appState.roomKey = String(r.data.guest_key);
       appState.hostSecret = "";
       room.snapshot = r.data.state || null;
+      room.lastSyncAt = performance.now();
       room.outbox = [];
       try {
         sessionStorage.setItem(`ktv_room_key_${appState.roomCode}`, appState.roomKey);
         if (window.history && history.replaceState) history.replaceState(null, "", `/r/${appState.roomCode}`);
       } catch (_e) {}
+      $("auth-gate").hidden = true;
+      $("app-shell").hidden = false;
       closeRoomSheet();
       connectRoomWs();
-      renderSearchList();
+      if (!stage.lastSearchItems || stage.lastSearchItems.length === 0) runSearch();
+      else renderSearchList();
       renderQueueView();
       renderGuestRemote();
       updatePlayButtons();
       updateChrome();
       switchTab("search");
       showToast(`已連接電視 K 房 ${fmtRoomCode(appState.roomCode)}`);
+      return true;
     } finally {
       $("btn-join-code").disabled = false;
     }
@@ -752,8 +784,11 @@
     const oldCode = appState.roomCode;
     const oldSec = appState.hostSecret;
     if (sendClose && wasHost && oldCode && oldSec) {
-      sendWs({ type: "close_room" });
-      apiJson(`/api/rooms/${oldCode}/close`, { method: "POST", body: { host_secret: oldSec } });
+      if (room.ws && room.ws.readyState === WebSocket.OPEN) {
+        sendWs({ type: "close_room" });
+      } else {
+        apiJson(`/api/rooms/${oldCode}/close`, { method: "POST", body: { host_secret: oldSec } });
+      }
     }
     disconnectRoomWs();
     setTvFullscreen(false);
@@ -829,10 +864,20 @@
   function updateStageEmptyAndStandby() {
     const hasSong = !!stage.current;
     const showStandby = appState.tvFullscreen && appState.role === "host" && !hasSong;
+    const showCorner = appState.tvFullscreen && appState.role === "host" && hasSong;
     $("tv-standby").hidden = !showStandby;
     $("stage-empty").hidden = hasSong || showStandby;
     $("lyrics-dual").hidden = !hasSong || !stage.lyricsVisible;
-    $("tv-corner").hidden = !(appState.tvFullscreen && appState.role === "host" && hasSong);
+    $("tv-corner").hidden = !showCorner;
+    // Always provide a visible exit button in fullscreen whenever tv-corner is NOT already showing one!
+    const floatExit = $("btn-tv-exit-float");
+    if (floatExit) floatExit.hidden = !(appState.tvFullscreen && !showCorner);
+    const lyrStat = $("stage-lyrics-status");
+    if (lyrStat) {
+      const showStat = hasSong && stage.lyricsVisible && stage.lyrics.length === 0 && !!stage.lyricsStatusText;
+      lyrStat.hidden = !showStat;
+      if (showStat) lyrStat.textContent = stage.lyricsStatusText;
+    }
   }
 
   function openRoomSheet() {
@@ -1194,8 +1239,10 @@
     }
 
     const vv = Math.round(Number(p.vocal_volume || 0));
-    $("rm-vocal-slider").value = String(vv);
-    $("rm-vocal-pct").textContent = `${vv}%`;
+    if (!stage.rmVocalDragging) {
+      $("rm-vocal-slider").value = String(vv);
+      $("rm-vocal-pct").textContent = `${vv}%`;
+    }
     document.querySelectorAll("[data-rmix]").forEach((b) => {
       b.classList.toggle("active", Number(b.dataset.rmix) === vv);
     });
@@ -1203,8 +1250,10 @@
     const mv = p.muted ? 0 : Math.round(Number(p.master_volume !== undefined ? p.master_volume : 100));
     const mvSlider = $("rm-master-slider");
     if (mvSlider) {
-      mvSlider.value = String(mv);
-      $("rm-master-pct").textContent = `${mv}%`;
+      if (!stage.rmMasterDragging) {
+        mvSlider.value = String(mv);
+        $("rm-master-pct").textContent = `${mv}%`;
+      }
       $("rm-btn-mute").classList.toggle("muted-on", !!p.muted || mv === 0);
       setHidden($("rm-ic-vol-on"), !!p.muted || mv === 0);
       setHidden($("rm-ic-vol-off"), !(!!p.muted || mv === 0));
@@ -1364,6 +1413,7 @@
 
   async function loadLyrics(videoId, forceAi = false) {
     clearInterval(stage.lyricsPollTimer);
+    stage.lyricsStatusText = "正在載入歌詞...";
     if (forceAi) {
       stage.lyrics = [];
       stage.renderedTopIdx = -1;
@@ -1371,6 +1421,7 @@
       $("line-top").textContent = "";
       $("line-bot").textContent = "";
     }
+    updateStageEmptyAndStandby();
     const r = await apiJson("/api/lyrics", {
       method: "POST",
       body: { video_id: videoId, mode: "pure", force_ai: !!forceAi },
@@ -1380,15 +1431,26 @@
       if (d && d.status === "ready" && Array.isArray(d.lines) && d.lines.length > 0) {
         clearInterval(stage.lyricsPollTimer);
         stage.lyrics = d.lines;
+        stage.lyricsStatusText = "";
         stage.renderedTopIdx = -1;
         stage.renderedBotIdx = -1;
         updateStageEmptyAndStandby();
       } else if (d && d.status === "error") {
         clearInterval(stage.lyricsPollTimer);
+        stage.lyricsStatusText = "純音樂／暫無歌詞";
+        updateStageEmptyAndStandby();
+      } else if (d && d.stage_text) {
+        stage.lyricsStatusText = d.stage_text;
+        updateStageEmptyAndStandby();
       }
     };
     if (r.ok && r.data) apply(r.data);
-    if (stage.lyrics.length === 0) {
+    else if (!r.ok) {
+      stage.lyricsStatusText = "暫無歌詞";
+      updateStageEmptyAndStandby();
+      return;
+    }
+    if (stage.lyrics.length === 0 && stage.lyricsStatusText !== "純音樂／暫無歌詞") {
       stage.lyricsPollTimer = setInterval(async () => {
         if (!stage.current || stage.current.video_id !== videoId) {
           clearInterval(stage.lyricsPollTimer);
@@ -1606,6 +1668,18 @@
   }
 
   function renderFrame() {
+    if (appState.role === "guest" && appState.activeTab === "stage" && room.snapshot && room.snapshot.current) {
+      const p = room.snapshot.player || {};
+      const dur = Number(p.duration || 0);
+      const isPlaying = !p.paused && !p.loading_text && !p.autoplay_blocked && dur > 0;
+      if (isPlaying && room.lastSyncAt > 0) {
+        const elapsed = (performance.now() - room.lastSyncAt) / 1000;
+        const est = Math.min(dur, Number(p.current_time || 0) + elapsed);
+        $("rm-prog").style.width = `${Math.min(100, (est / dur) * 100).toFixed(1)}%`;
+        const tt = $("rm-time-text");
+        if (tt) tt.textContent = `${fmtTime(est)} / ${fmtTime(dur)}`;
+      }
+    }
     if (appState.role !== "guest" && stage.current && engine.instBuf) {
       const t = engine.getCurrentTime();
       if (!stage.scrubberDragging) {
@@ -1660,6 +1734,33 @@
   function bindEvents() {
     $("auth-submit-btn").addEventListener("click", submitInviteCode);
     $("auth-code-input").addEventListener("keydown", (e) => { if (e.key === "Enter") submitInviteCode(); });
+    if ($("auth-room-btn")) {
+      const joinFromGate = async () => {
+        const clean = ($("auth-room-input").value || "").replace(/\s+/g, "");
+        if (!ROOM_CODE_RE.test(clean)) {
+          $("auth-error").textContent = "請輸入 6 位數字房號";
+          return;
+        }
+        $("auth-error").textContent = "";
+        $("auth-room-btn").disabled = true;
+        try {
+          const ok = await joinRoomByPin(clean);
+          if (!ok) $("auth-error").textContent = $("sheet-err").textContent || "找不到此房號";
+        } finally {
+          $("auth-room-btn").disabled = false;
+        }
+      };
+      $("auth-room-btn").addEventListener("click", joinFromGate);
+      $("auth-room-input").addEventListener("keydown", (e) => { if (e.key === "Enter") joinFromGate(); });
+    }
+    // Pre-unlock AudioContext on very first user gesture on TV/Desktop so incoming remote songs autoplay!
+    const preUnlockOnce = () => {
+      if (appState.role !== "guest") engine.ensureContext().catch(() => {});
+      document.removeEventListener("pointerdown", preUnlockOnce);
+      document.removeEventListener("keydown", preUnlockOnce);
+    };
+    document.addEventListener("pointerdown", preUnlockOnce, { passive: true });
+    document.addEventListener("keydown", preUnlockOnce, { passive: true });
 
     // Bottom nav
     $("nav-search").addEventListener("click", () => switchTab("search"));
@@ -1729,6 +1830,7 @@
       }
     });
     $("btn-tv-exit").addEventListener("click", () => setTvFullscreen(false));
+    if ($("btn-tv-exit-float")) $("btn-tv-exit-float").addEventListener("click", () => setTvFullscreen(false));
     document.addEventListener("fullscreenchange", () => {
       if (!document.fullscreenElement && appState.tvFullscreen && location.pathname !== "/tv") {
         appState.tvFullscreen = false;
@@ -1760,9 +1862,11 @@
       if (appState.role === "host") sendHostSync();
     });
 
-    // Scrubber
+    // Scrubber (reset drag lock on pointercancel & blur so touch slide-off never freezes progress!)
     const scrub = $("scrubber");
     scrub.addEventListener("pointerdown", () => { stage.scrubberDragging = true; });
+    scrub.addEventListener("pointercancel", () => { stage.scrubberDragging = false; });
+    scrub.addEventListener("blur", () => { stage.scrubberDragging = false; });
     scrub.addEventListener("input", () => { $("time-cur").textContent = fmtTime(Number(scrub.value)); });
     const commitSeek = () => {
       stage.scrubberDragging = false;
@@ -1834,15 +1938,27 @@
     });
     $("btn-next").addEventListener("click", playNext);
 
-    // Guest Remote controls
-    $("rm-vocal-slider").addEventListener("change", (e) => sendWs({ type: "set_vocal_volume", value: Number(e.target.value) }));
-    $("rm-vocal-slider").addEventListener("input", (e) => { $("rm-vocal-pct").textContent = `${e.target.value}%`; });
+    // Guest Remote controls (with drag guards so periodic host_sync never snaps sliders under finger!)
+    const rmVoc = $("rm-vocal-slider");
+    rmVoc.addEventListener("pointerdown", () => { stage.rmVocalDragging = true; });
+    rmVoc.addEventListener("pointerup", () => { stage.rmVocalDragging = false; });
+    rmVoc.addEventListener("pointercancel", () => { stage.rmVocalDragging = false; });
+    rmVoc.addEventListener("change", (e) => {
+      stage.rmVocalDragging = false;
+      sendWs({ type: "set_vocal_volume", value: Number(e.target.value) });
+    });
+    rmVoc.addEventListener("input", (e) => { $("rm-vocal-pct").textContent = `${e.target.value}%`; });
     document.querySelectorAll("[data-rmix]").forEach((b) => {
       b.addEventListener("click", () => sendWs({ type: "set_vocal_volume", value: Number(b.dataset.rmix) }));
     });
     if ($("rm-master-slider")) {
-      $("rm-master-slider").addEventListener("input", (e) => { $("rm-master-pct").textContent = `${e.target.value}%`; });
-      $("rm-master-slider").addEventListener("change", (e) => {
+      const rmMas = $("rm-master-slider");
+      rmMas.addEventListener("pointerdown", () => { stage.rmMasterDragging = true; });
+      rmMas.addEventListener("pointerup", () => { stage.rmMasterDragging = false; });
+      rmMas.addEventListener("pointercancel", () => { stage.rmMasterDragging = false; });
+      rmMas.addEventListener("input", (e) => { $("rm-master-pct").textContent = `${e.target.value}%`; });
+      rmMas.addEventListener("change", (e) => {
+        stage.rmMasterDragging = false;
         const v = Number(e.target.value);
         sendWs({ type: "set_master_volume", value: v, muted: v <= 0 });
       });
@@ -1967,18 +2083,19 @@
     updateChrome();
     updateVolumeUI();
     updateStageControls();
-    runSearch();
     startHeartbeatLoop();
 
     if (appState.role === "guest") {
       if (!appState.roomKey) {
-        // Attempt PIN exchange if user opened /r/XXXXXX directly
+        // Exchange 6-digit PIN for guest_key BEFORE runSearch so REQUIRE_AUTH=true NAS returns 200!
         await joinRoomByPin(appState.roomCode);
       } else {
         connectRoomWs();
+        runSearch();
       }
       switchTab("search");
     } else if (location.pathname === "/tv") {
+      runSearch();
       // Pure-Web TV Host auto-create room & enter fullscreen TV stage
       let resumed = false;
       try {
@@ -2003,6 +2120,7 @@
       if (!resumed) await createHostRoom(true);
       else setTvFullscreen(true);
     } else {
+      runSearch();
       // Resume phone-hosted K room if still open in session
       try {
         const raw = sessionStorage.getItem("ktv_web_host_v1");
