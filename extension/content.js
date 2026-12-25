@@ -2042,7 +2042,8 @@
       if (state.videoId !== targetVideoId || state.mode !== targetMode) return;
 
       if (!res.ok) {
-        throw new Error(res.error || (res.data && res.data.detail) || "未能連線伺服器");
+        const fallbackErr = res.status >= 500 ? `伺服器內部錯誤 (HTTP ${res.status})` : "未能連線伺服器";
+        throw new Error(res.error || (res.data && res.data.detail) || fallbackErr);
       }
 
       const job = res.data;

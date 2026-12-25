@@ -39,19 +39,20 @@ sys.path.insert(0, str(BACKEND))
 def test_python_compile_and_ast() -> None:
     import builtins
 
-    py_files = list(BACKEND.glob("*.py")) + [GATEWAY / "main.py"]
+    py_files = list(BACKEND.glob("*.py")) + [GATEWAY / "main.py", GATEWAY / "ktv_rooms.py"]
     if WATCHER.exists():
         py_files.append(WATCHER)
-    builtin_names = set(dir(builtins))
+    builtin_names = set(dir(builtins)) | {"__file__", "__name__", "__package__", "__doc__"}
     for pf in py_files:
         src = pf.read_text(encoding="utf-8")
         compile(src, str(pf), "exec")
         tree = ast.parse(src, filename=str(pf))
-        # Structural undefined-call guard: collect every defined/imported/assigned/parameter name in module
+        # Structural undefined-name guard: collect every defined/imported/assigned/parameter/lambda name in module
         defined = set(builtin_names)
         for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                defined.add(node.name)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                if hasattr(node, "name"):
+                    defined.add(node.name)
                 if hasattr(node, "args"):
                     for a in (
                         list(node.args.posonlyargs)
@@ -71,10 +72,12 @@ def test_python_compile_and_ast() -> None:
                 defined.add(node.id)
             elif isinstance(node, ast.ExceptHandler) and node.name:
                 defined.add(node.name)
+            elif isinstance(node, ast.Global):
+                defined.update(node.names)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                assert node.func.id in defined, f"Undefined function call '{node.func.id}' at {pf.name}:{node.lineno}"
-    print(f"[PASS] Python compile + AST parse + undefined-call check ({len(py_files)} files)")
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                assert node.id in defined, f"Undefined name '{node.id}' at {pf.name}:{node.lineno}"
+    print(f"[PASS] Python compile + AST parse + undefined-name check ({len(py_files)} files)")
 
 
 def test_extension_js_syntax() -> None:
@@ -4526,6 +4529,14 @@ def test_full_stack_hardening_invariants() -> None:
     # 3) Separation, Storage, Backend & Gateway invariants
     sep_py = (ROOT / "backend" / "separator.py").read_text(encoding="utf-8")
     assert "_bg_uploading_keys" in sep_py and "move_to_end" in sep_py and "if self.gdrive.upload_single_file" in sep_py
+    # Exercise cached-song get_status() directly so model-tag audio_ver formatting can never throw NameError!
+    import separator as sep_mod
+    mgr_chk = sep_mod.KaraokeSeparatorManager.__new__(sep_mod.KaraokeSeparatorManager)
+    mgr_chk.get_cached_modes = lambda vid: ["pure"]
+    mgr_chk.is_cached = lambda vid, mode: True
+    mgr_chk.get_meta = lambda vid, mode: {"title": "Test", "duration": 200, "quality_tier": "gpu_hq", "model": "mel_band_roformer_fvx.ckpt", "created_at": 1700000000}
+    st_chk = mgr_chk.get_status("wjX3PaFEIaI", "pure")
+    assert st_chk["status"] == "ready" and "melbandroforme" in st_chk["audio_ver"] and "1700000000" in st_chk["audio_ver"]
     sto_py = (ROOT / "backend" / "storage.py").read_text(encoding="utf-8")
     assert "threading.Timer(25.0, _kill_stalled)" in sto_py and "scan_started_at" in sto_py and "rclone purge failed" in sto_py
     bmain_py = (ROOT / "backend" / "main.py").read_text(encoding="utf-8")
