@@ -4492,6 +4492,67 @@ def test_qwen3_semantic_probe_and_post_ctc_arbiter() -> None:
     print("[PASS] Qwen3-ASR Semantic Probe & Post-CTC Arbiter Invariants")
 
 
+def test_full_stack_hardening_invariants() -> None:
+    """First-principles regression lock for the full 5-layer adversarial audit fixes."""
+    import lyrics_worker as lw_h
+
+    # 1) Mobile PWA & Pitch Worklet invariants (iOS Safari interrupted/gesture-first, WakeLock, Hann unity gain, single-flight)
+    app_js = (ROOT / "gateway" / "static" / "app.js").read_text(encoding="utf-8")
+    for tok in (
+        'state === "interrupted"',
+        "syncWakeLock(",
+        "resetPitchBuffer()",
+        "host_song_failed",
+        "lastSeekCommitAt",
+        "document.activeElement !== nameInp",
+        "inLongInterlude",
+        "container._qrUrl === url",
+        "LANG_TAG_RE",
+    ):
+        assert tok in app_js, f"Missing Mobile PWA hardening invariant: {tok}"
+    # Ensure resume() is initiated BEFORE await this.ctx.audioWorklet.addModule()
+    assert app_js.index("this.ctx.resume()") < app_js.index("this.ctx.audioWorklet.addModule"), "iOS gesture expired before resume()!"
+    # Byte-identical parity between gateway/ and backend/ across all 6 shared files
+    for rel in ("ktv_rooms.py", "static/index.html", "static/app.css", "static/app.js", "static/pitch-worklet.js", "static/manifest.webmanifest"):
+        assert (ROOT / "backend" / rel).read_bytes() == (ROOT / "gateway" / rel).read_bytes(), f"Parity mismatch: {rel}"
+    pw_js = (ROOT / "gateway" / "static" / "pitch-worklet.js").read_text(encoding="utf-8")
+    assert "const w0 = s0 * s0;" in pw_js and "const w1 = s1 * s1;" in pw_js, "Pitch worklet must use constant-sum Hann window!"
+
+    # 2) Extension TV Host & perf invariants
+    ext_js = (ROOT / "extension" / "content.js").read_text(encoding="utf-8")
+    for tok in ("set_master_volume", "remoteMuted", "navFallbackTimer", "isNoisySubtree", "LANG_OR_VOCAL_TAG_RE", "partyHost.unbindFallbackEndedListener()"):
+        assert tok in ext_js, f"Missing Extension TV Host invariant: {tok}"
+
+    # 3) Separation, Storage, Backend & Gateway invariants
+    sep_py = (ROOT / "backend" / "separator.py").read_text(encoding="utf-8")
+    assert "_bg_uploading_keys" in sep_py and "move_to_end" in sep_py and "if self.gdrive.upload_single_file" in sep_py
+    sto_py = (ROOT / "backend" / "storage.py").read_text(encoding="utf-8")
+    assert "threading.Timer(25.0, _kill_stalled)" in sto_py and "scan_started_at" in sto_py and "rclone purge failed" in sto_py
+    bmain_py = (ROOT / "backend" / "main.py").read_text(encoding="utf-8")
+    assert '"/api/separate"' in bmain_py and 'req_path.startswith("/api/audio/")' in bmain_py and "async def close_party_room" in bmain_py
+    gmain_py = (ROOT / "gateway" / "main.py").read_text(encoding="utf-8")
+    assert "threading.Timer(25.0, _kill_stalled)" in gmain_py and "_check_ws_connect_rate" in gmain_py and "async def close_party_room" in gmain_py
+
+    # 4) Lyrics worker CPU CUDA_VISIBLE_DEVICES=-1 invariant
+    old_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    try:
+        os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+        assert lw_h.query_free_vram_mb() == 0.0, "CUDA_VISIBLE_DEVICES=-1 MUST return 0.0 free VRAM!"
+    finally:
+        if old_cvd is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = old_cvd
+
+    # 5) TrayApp GDI leak, non-blocking stop, flicker & gateway sync invariants
+    tray_cs = (ROOT / "tray-app" / "TrayApp.cs").read_text(encoding="utf-8")
+    assert "StopBackendAsync()" in tray_cs and "KARAOKE_GATEWAY_URL" in tray_cs and "stableActSig" in tray_cs
+    lw_body = tray_cs.split("private void LayoutWorkspace()")[1].split("private void BuildTray()")[0]
+    assert "new Font(" not in lw_body, "GDI Font handle leak inside LayoutWorkspace()!"
+
+    print("[PASS] Full-Stack 5-Layer Hardening Invariants (PWA, Extension, Storage, Gateway, Lyrics, TrayApp)")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -4524,6 +4585,7 @@ def main() -> int:
     test_party_room_and_mobile_pwa_production_invariants()
     test_live_activity_telemetry_and_tray_dashboard()
     test_qwen3_semantic_probe_and_post_ctc_arbiter()
+    test_full_stack_hardening_invariants()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

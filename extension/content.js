@@ -965,7 +965,7 @@
     if (!video.muted) {
       video.muted = true;
     }
-    engine.setMasterVolume(video.volume);
+    engine.setMasterVolume(partyHost.remoteMuted ? 0 : video.volume);
 
     if (video.paused || video.ended || video.readyState < 2) {
       if (engine.isPlaying) engine.stopSources();
@@ -1235,6 +1235,8 @@
     const INLINE_HTML_RE = /<\/?(?:b|i|u|s|em|strong|font|span|ruby|rt|rp|br|sub|sup|mark|small)\b[^>]*>/gi;
     const CC_STAGE_CUE_RE =
       /[\[\(（【]\s*(?:(?:male|female|man|woman|boy|girl|child|kids?|crowd|audience|singer|vocalist|narrator|speaker)\s+(?:voice|voices|singer|vocal|vocals|speaking|singing)|(?:spoken|speaking|whispering|singing|music|applause|laughter|cheering|cheers|instrumental|sighs?|groans?|gasps?|crying|sobbing|coughing|breathing|screaming|humming|chuckles?|clapping|(?:upbeat|soft|gentle|dramatic|sad|happy|loud|quiet)\s+music))\s*[\]\)）】]/gi;
+    const LANG_OR_VOCAL_TAG_RE =
+      /[\(\[（【]\s*(?:(?:國語?|国语?|粵語?|粤语?|普通話|普通话|廣東話|广东话|中文|英文|日文|韓文|韩文|閩南語?|闽南语?|台語|台语|國|国|粵|粤|中|英|日|韓|韩|cantonese|mandarin|english|japanese|korean)(?:\s*[/／・,&＆+＋]\s*(?:國語?|国语?|粵語?|粤语?|普通話|普通话|廣東話|广东话|中文|英文|日文|韓文|韩文|國|国|粵|粤|中|英|日|韓|韩|cantonese|mandarin|english|japanese|korean))*|rap|獨白|独白|念白|口白|和聲|和声|合聲|合声|間奏|间奏)\s*[\)\]）】]/gi;
 
     const stripUnmatchedBrackets = (str) => {
       let s = String(str || "").trim();
@@ -1285,6 +1287,7 @@
         .replace(/&quot;/gi, '"')
         .replace(INLINE_HTML_RE, " ")
         .replace(CC_STAGE_CUE_RE, " ")
+        .replace(LANG_OR_VOCAL_TAG_RE, " ")
         .replace(/^[♪♫♬♩\s]+|[♪♫♬♩\s]+$/g, "");
       if (stripUnmatched) clean = stripUnmatchedBrackets(clean);
       return clean
@@ -2504,8 +2507,11 @@
       const inDb = !!(vid && state.cachedVideoIds.has(vid));
       if (inDb) {
         if (!existing) {
-          if (window.getComputedStyle(anchor).position === "static") {
-            anchor.classList.add("ktv-thumb-host");
+          if (!anchor.dataset.ktvHostChecked) {
+            anchor.dataset.ktvHostChecked = "1";
+            if (window.getComputedStyle(anchor).position === "static") {
+              anchor.classList.add("ktv-thumb-host");
+            }
           }
           const badge = el(
             "span",
@@ -2534,9 +2540,17 @@
 
   function startThumbnailObserver() {
     if (!document.body || typeof MutationObserver !== "function") return;
+    const isNoisySubtree = (node) => {
+      if (!node || node.nodeType !== 1) return false;
+      return !!(
+        node.closest &&
+        node.closest("#movie_player, #comments, ytd-live-chat-frame, #yt-ai-ktv-panel, #yt-ai-ktv-lyrics")
+      );
+    };
     const obs = new MutationObserver((mutations) => {
       if (state.cachedVideoIds.size === 0) return;
       for (const m of mutations) {
+        if (isNoisySubtree(m.target)) continue;
         if (m.type === "childList" && m.addedNodes.length > 0) {
           for (const node of m.addedNodes) {
             if (node.nodeType === 1 && !node.classList.contains("ktv-thumb-db-dot")) {
@@ -2884,6 +2898,9 @@
       const curTime = state.active && engine.isPlaying
         ? engine.getCurrentPosition()
         : (video ? Number(video.currentTime || 0) : 0);
+      const masterPct = Math.round((video ? Number(video.volume) : 1.0) * 100);
+      const autoplayBlocked = !!(state.active && engine.ctx && engine.ctx.state !== "running");
+      const loadingText = state.busy ? (state.stageText || "準備伴奏...") : "";
       this.sendWs({
         type: "host_sync",
         video_id: state.videoId || "",
@@ -2893,9 +2910,13 @@
         duration: meta.duration || 0,
         paused: video ? !!video.paused : true,
         vocal_volume: Math.round(engine.vocalVolume * 100),
+        master_volume: this.remoteMuted ? 0 : masterPct,
+        muted: !!this.remoteMuted || masterPct === 0,
         semitones: engine.semitones,
         lyrics_enabled: !!state.lyricsEnabled,
         lyrics_offset: Number(state.lyricsOffsetSec || 0),
+        loading_text: loadingText,
+        autoplay_blocked: autoplayBlocked,
       });
     },
 
@@ -2971,8 +2992,12 @@
       } catch (_e) {}
 
       // Deterministic fallback if YouTube SPA router didn't pick up the event within 1200ms
-      setTimeout(() => {
-        if (getYouTubeVideoId() !== videoId) {
+      // Cancel any prior fallback timer so rapid Song A -> Song B skips NEVER reload back to Song A!
+      if (this.navFallbackTimer) clearTimeout(this.navFallbackTimer);
+      this.navTargetVid = videoId;
+      this.navFallbackTimer = setTimeout(() => {
+        this.navFallbackTimer = null;
+        if (this.navTargetVid === videoId && getYouTubeVideoId() !== videoId) {
           window.location.assign(`https://www.youtube.com/watch?v=${videoId}`);
         }
       }, 1200);
@@ -2985,6 +3010,16 @@
         const val = Math.max(0, Math.min(100, Number(msg.value) || 0));
         engine.setVocalVolume(val / 100);
         updateUI();
+        this.sendSync();
+      } else if (action === "set_master_volume") {
+        const val = Math.max(0, Math.min(100, Number(msg.value) || 0));
+        const muted = msg.muted !== undefined ? !!msg.muted : val <= 0;
+        this.remoteMuted = muted;
+        if (video) {
+          if (val > 0) video.volume = Math.max(0, Math.min(1, val / 100));
+          else if (!muted) video.volume = 0;
+        }
+        engine.setMasterVolume(muted ? 0 : (val / 100));
         this.sendSync();
       } else if (action === "set_semitones") {
         const val = Math.max(-6, Math.min(6, Math.round(Number(msg.value) || 0)));
@@ -3291,6 +3326,7 @@
       state.videoId = newVideoId;
 
       if (!newVideoId) {
+        partyHost.unbindFallbackEndedListener();
         const existing = document.getElementById("yt-ai-ktv-panel");
         if (existing) existing.remove();
         refreshCatalogAndThumbnails(false);

@@ -209,11 +209,13 @@ async def security_and_cors_middleware(request: Request, call_next):
     client_host = request.client.host if request.client else ""
     req_path = request.url.path
     is_public_pwa_path = ALLOW_LAN_PWA and (
-        req_path in ("/", "/m", "/tv", "/manifest.webmanifest")
+        req_path in ("/", "/m", "/tv", "/manifest.webmanifest", "/api/auth/verify", "/api/search", "/api/separate", "/api/heartbeat")
         or req_path.startswith("/r/")
         or req_path.startswith("/static/")
         or req_path.startswith("/api/rooms")
-        or req_path == "/api/search"
+        or req_path.startswith("/api/status/")
+        or req_path.startswith("/api/audio/")
+        or req_path.startswith("/api/lyrics")
     )
     if WORKER_SECRET and client_host not in ("127.0.0.1", "::1") and request.method != "OPTIONS" and not is_public_pwa_path:
         provided = request.headers.get("x-worker-secret") or ""
@@ -1006,7 +1008,7 @@ def get_party_room(room_code: str, request: Request, k: str = ""):
 
 
 @app.post("/api/rooms/{room_code}/close")
-def close_party_room(room_code: str, req: CloseRoomRequest):
+async def close_party_room(room_code: str, req: CloseRoomRequest):
     if not ROOM_CODE_RE.match(room_code):
         raise HTTPException(status_code=400, detail="Invalid room code")
     if not rooms.close_room(room_code, req.host_secret):

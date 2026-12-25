@@ -86,6 +86,10 @@ def add_nvidia_dll_dirs() -> None:
 
 
 def query_free_vram_mb() -> float:
+    # Structural invariant: respect CUDA_VISIBLE_DEVICES=-1 / CPU-forced subprocesses (nvidia-smi ignores it!)
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip().lower()
+    if cvd in ("-1", "none", "null"):
+        return 0.0
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
@@ -96,6 +100,11 @@ def query_free_vram_mb() -> float:
         return float(out.splitlines()[0].strip())
     except Exception:
         return 0.0
+
+
+def _is_cuda_runtime_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return any(k in msg for k in ("out of memory", "cuda", "cublas", "cudnn", "device-side assert"))
 
 
 def _whisper_align_lang(lang: str) -> str:
@@ -166,7 +175,9 @@ def _load_faster_whisper_model(dev: str):
     from faster_whisper import WhisperModel
     try:
         return WhisperModel("large-v3-turbo", **_whisper_load_kwargs(dev, local_files_only=True))
-    except Exception:
+    except Exception as exc:
+        if _is_cuda_runtime_error(exc):
+            raise
         return WhisperModel("large-v3-turbo", **_whisper_load_kwargs(dev, local_files_only=False))
 
 
@@ -175,7 +186,9 @@ def _load_stable_whisper_model(dev: str):
     import stable_whisper
     try:
         return stable_whisper.load_faster_whisper("large-v3-turbo", **_whisper_load_kwargs(dev, local_files_only=True))
-    except Exception:
+    except Exception as exc:
+        if _is_cuda_runtime_error(exc):
+            raise
         return stable_whisper.load_faster_whisper("large-v3-turbo", **_whisper_load_kwargs(dev, local_files_only=False))
 
 
@@ -7287,8 +7300,8 @@ def refine_lines_with_ctc(
                 aligned_tokens, scores = torchaudio.functional.forced_align(emission, targets, blank=0)
                 spans = torchaudio.functional.merge_tokens(aligned_tokens[0].cpu(), scores[0].exp().cpu())
             except RuntimeError as _rt_err:
-                if dev == "cuda" and "out of memory" in str(_rt_err).lower():
-                    print(f"[Lyrics] MMS_FA CUDA OOM; falling back to CPU for remaining blocks.", file=sys.stderr, flush=True)
+                if dev == "cuda":
+                    print(f"[Lyrics] MMS_FA CUDA error ({_rt_err}); falling back to CPU for remaining blocks.", file=sys.stderr, flush=True)
                     model = model.to("cpu").eval()
                     dev = "cpu"
                     _release_torch_vram()
@@ -8795,14 +8808,15 @@ def _transcribe_with_qwen3_asr(
     step_sec: float,
     first_onset: float,
     title_hint: str = "",
+    pre_chunks: Optional[list[tuple[float, float, np.ndarray]]] = None,
 ) -> tuple[list[dict], str]:
     """SOTA Singing-Aware Free Transcription using adaptive VRAM-tiered Qwen3-ASR:
     - Tier 1 (>=5.6 GB free VRAM): Qwen3-ASR-1.7B + koelony/Qwen3-ASR-1.7B-Cantonese-HK
-    - Tier 2 (2.2–5.6 GB free VRAM, e.g. GPU shared with local LLM/game): Qwen3-ASR-0.6B + koelony/Qwen3-ASR-0.6B-Cantonese-HK
+    - Tier 2 (2.15–5.6 GB free VRAM, e.g. GPU shared with local LLM/game): Qwen3-ASR-0.6B + koelony/Qwen3-ASR-0.6B-Cantonese-HK
     - Word-level alignment via Qwen3-ForcedAligner-0.6B (~1.4 GB VRAM).
-    Releases all CUDA weights between stages; returns ([], "") to fall back to Whisper on <2.2 GB VRAM / CPU.
+    Releases all CUDA weights between stages; returns ([], "") to fall back to Whisper on <2.15 GB VRAM / CPU.
     """
-    if device_mode == "cpu" or audio_16k is None or len(audio_16k) < 16000 * 3:
+    if device_mode == "cpu" or (pre_chunks is None and (audio_16k is None or len(audio_16k) < 16000 * 3)):
         return [], ""
     free_mb = query_free_vram_mb()
     if free_mb < QWEN3_ASR_06B_MIN_VRAM_MB:
@@ -8819,7 +8833,7 @@ def _transcribe_with_qwen3_asr(
     except Exception:
         return [], ""
 
-    chunks = _split_audio_for_qwen3_asr(audio_16k, db_profile, step_sec, first_onset, max_sec=28.0)
+    chunks = pre_chunks if pre_chunks is not None else _split_audio_for_qwen3_asr(audio_16k, db_profile, step_sec, first_onset, max_sec=28.0)
     if not chunks:
         return [], ""
 
@@ -8838,7 +8852,9 @@ def _transcribe_with_qwen3_asr(
                 max_new_tokens=512,
                 local_files_only=True,
             )
-        except Exception:
+        except Exception as exc:
+            if _is_cuda_runtime_error(exc):
+                raise
             return Qwen3ASRModel.from_pretrained(
                 repo_id,
                 dtype=dtype,
@@ -9127,18 +9143,16 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
         return lines, False, 0
 
     # Case B: Local span hybrid patching (up to 3 collapsed spans <= 28s each)
+    # Single-load batching: when >=2 valid spans exist, transcribe ALL of them in ONE Qwen3-ASR load!
     song_all_txt = " ".join((ln.get("text") or "") for ln in lines)
     song_cjk_cnt = len(re.findall(r"[\u3400-\u9fff\u3040-\u30ff]", song_all_txt))
     song_lat_cnt = len(re.findall(r"[A-Za-z]", song_all_txt))
     song_is_cjk = song_cjk_cnt >= 20 and song_cjk_cnt >= song_lat_cnt
 
-    patched_spans = 0
-    replacements: list[tuple[int, int, list[dict]]] = []
+    valid_specs: list[tuple[int, int, float, float, np.ndarray]] = []
     for a, b in local_spans[:3]:
         sp_s = max(0.0, float(lines[a]["start"]) - 0.25)
         sp_e = min(audio_dur, float(lines[b]["end"]) + 0.25)
-        # If there is an immediately trailing uncovered active singing gap right before the next healthy line
-        # (e.g. extra sung lines missing from NetEase right after a mismatched block), absorb it into [sp_s, sp_e]!
         if b + 1 < len(lines):
             nxt_s = float(lines[b + 1]["start"]) - 0.10
             if nxt_s > sp_e + 1.5 and (nxt_s - sp_s) <= 30.0 and segment_has_vocal_energy(db_profile, step_sec, sp_e, nxt_s):
@@ -9147,11 +9161,36 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
             continue
         if not segment_has_vocal_energy(db_profile, step_sec, sp_s, sp_e):
             continue
-        slice_pcm = audio_16k[int(sp_s * 16000) : int(sp_e * 16000)]
-        slice_db = db_profile[int(sp_s / step_sec) : max(int(sp_s / step_sec) + 1, int(sp_e / step_sec))]
-        cand_lines, _ = _transcribe_with_qwen3_asr(
-            slice_pcm, device_mode, slice_db, step_sec, first_onset=0.0, title_hint=title_hint
+        valid_specs.append((a, b, sp_s, sp_e, audio_16k[int(sp_s * 16000) : int(sp_e * 16000)]))
+
+    if not valid_specs:
+        return lines, False, 0
+
+    span_cand_map: dict[int, tuple[list[dict], bool]] = {}
+    if len(valid_specs) >= 2:
+        batched_chunks = [(sp_s, sp_e, pcm) for (_, _, sp_s, sp_e, pcm) in valid_specs]
+        all_batched, _ = _transcribe_with_qwen3_asr(
+            audio_16k, device_mode, db_profile, step_sec, first_onset=first_onset,
+            title_hint=title_hint, pre_chunks=batched_chunks,
         )
+        for idx_s, (_, _, sp_s, sp_e, _) in enumerate(valid_specs):
+            bucket = [
+                cl for cl in all_batched
+                if float(cl["start"]) >= sp_s - 0.5 and float(cl["start"]) <= sp_e + 0.5
+            ]
+            span_cand_map[idx_s] = (bucket, True)
+    else:
+        _, _, sp_s0, sp_e0, pcm0 = valid_specs[0]
+        slice_db0 = db_profile[int(sp_s0 / step_sec) : max(int(sp_s0 / step_sec) + 1, int(sp_e0 / step_sec))]
+        c0, _ = _transcribe_with_qwen3_asr(
+            pcm0, device_mode, slice_db0, step_sec, first_onset=0.0, title_hint=title_hint
+        )
+        span_cand_map[0] = (c0, False)
+
+    patched_spans = 0
+    replacements: list[tuple[int, int, list[dict]]] = []
+    for idx_s, (a, b, sp_s, sp_e, _) in enumerate(valid_specs):
+        cand_lines, is_abs_ts = span_cand_map.get(idx_s, ([], False))
         if not cand_lines:
             continue
         asr_span_txt = " ".join(x.get("text", "") for x in cand_lines)
@@ -9174,14 +9213,15 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
                 )
             continue
         # Shift slice-local timestamps back to song absolute timeline cleanly clamped inside [sp_s, sp_e]
+        base_off = 0.0 if is_abs_ts else sp_s
         shifted: list[dict] = []
         for cl in cand_lines:
-            ns = round(max(sp_s, min(sp_e - 0.35, sp_s + float(cl["start"]))), 2)
-            ne = round(max(ns + 0.35, min(sp_e, sp_s + float(cl["end"]))), 2)
+            ns = round(max(sp_s, min(sp_e - 0.35, base_off + float(cl["start"]))), 2)
+            ne = round(max(ns + 0.35, min(sp_e, base_off + float(cl["end"]))), 2)
             sw = [
                 {
-                    "start": round(max(ns, min(ne, sp_s + float(w["start"]))), 3),
-                    "end": round(max(ns, min(ne, sp_s + float(w["end"]))), 3),
+                    "start": round(max(ns, min(ne, base_off + float(w["start"]))), 3),
+                    "end": round(max(ns, min(ne, base_off + float(w["end"]))), 3),
                     "word": w["word"],
                 }
                 for w in (cl.get("words") or [])
@@ -10291,7 +10331,7 @@ def main() -> int:
                         update("running", 78, "辨識歌詞中...")
                         fallback_ai_lines, used_dev = fallback_free_transcribe(
                             vocals_path, args.device_mode, db_profile, step_sec, first_onset,
-                            title_hint=title, audio_16k=audio_16k,
+                            title_hint=full_title_hint, audio_16k=audio_16k,
                         )
                     ai_lines = fallback_ai_lines
             if not ai_lines and fallback_ai_lines:

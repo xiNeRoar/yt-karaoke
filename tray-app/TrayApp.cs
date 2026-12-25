@@ -682,9 +682,9 @@ namespace YtKaraokeTray
             Controls.Add(_lblNodeSubtitle);
 
             _btnToggleServer = MakeButton("啟動唱K 服務", StudioTheme.AccentWhite, Color.FromArgb(12, 12, 16), true);
-            _btnToggleServer.Click += (s, e) =>
+            _btnToggleServer.Click += async (s, e) =>
             {
-                if (_backendOnline || _starting) StopBackend();
+                if (_backendOnline || _starting) await StopBackendAsync();
                 else StartBackend();
             };
             Controls.Add(_btnToggleServer);
@@ -1090,9 +1090,8 @@ namespace YtKaraokeTray
                 _lblDurCap.Location = new Point(col2X, row2Y + S(3));
                 _numMaxDurationMin.SetBounds(col2X + halfW - numW, row2Y, numW, S(25));
 
-                // Apply button sits cleanly in top-right of Overload header
+                // Apply button sits cleanly in top-right of Overload header (never allocate Font inside Resize!)
                 _btnApplyLimits.SetBounds(rightW - cPad - S(126), S(8), S(126), S(26));
-                _btnApplyLimits.Font = new Font("Microsoft JhengHei UI", 8.8f, FontStyle.Bold);
 
                 // Inside _cardGdrive
                 _lblGdriveTitle.Location = new Point(cPad, S(12));
@@ -1128,9 +1127,9 @@ namespace YtKaraokeTray
             openItem.Click += (s, e) => RestoreFromTray();
             _trayMenu.Items.Add(openItem);
 
-            _trayToggleItem = new ToolStripMenuItem("停止唱K 服務", null, (s, e) =>
+            _trayToggleItem = new ToolStripMenuItem("停止唱K 服務", null, async (s, e) =>
             {
-                if (_backendOnline || _starting) StopBackend();
+                if (_backendOnline || _starting) await StopBackendAsync();
                 else StartBackend();
             });
             _trayMenu.Items.Add(_trayToggleItem);
@@ -1247,15 +1246,31 @@ namespace YtKaraokeTray
                 };
                 psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
                 psi.EnvironmentVariables["KARAOKE_DEVICE"] = _deviceMode;
-                psi.EnvironmentVariables["KARAOKE_MIN_FREE_VRAM_MB"] = "2200";
+                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KARAOKE_MIN_FREE_VRAM_MB")))
+                {
+                    psi.EnvironmentVariables["KARAOKE_MIN_FREE_VRAM_MB"] = "2200";
+                }
+                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KARAOKE_GATEWAY_URL")))
+                {
+                    psi.EnvironmentVariables["KARAOKE_GATEWAY_URL"] = "https://karaoke.xinehub.com";
+                }
 
                 var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
                 proc.OutputDataReceived += (s, e) => AppendLog(e.Data);
                 proc.ErrorDataReceived += (s, e) => AppendLog(e.Data);
                 proc.Exited += (s, e) =>
                 {
-                    _starting = false;
-                    _backendOnline = false;
+                    bool isCurrent;
+                    lock (_procLock)
+                    {
+                        isCurrent = (_backendProcess == proc);
+                        if (isCurrent)
+                        {
+                            _starting = false;
+                            _backendOnline = false;
+                        }
+                    }
+                    if (!isCurrent) return;
                     AppendLog("[System] Backend process exited.");
                     if (!IsDisposed && IsHandleCreated) BeginInvoke((Action)UpdateOfflineUI);
                 };
@@ -1274,30 +1289,36 @@ namespace YtKaraokeTray
             var pids = new List<int>();
             try
             {
-                var p = Process.Start(new ProcessStartInfo
+                using (var p = Process.Start(new ProcessStartInfo
                 {
                     FileName = "netstat",
                     Arguments = "-ano -p TCP",
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true
-                });
-                if (p == null) return pids;
-                string output = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(2000);
-                string suffix = ":" + port;
-                foreach (var rawLine in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                }))
                 {
-                    var line = rawLine.Trim();
-                    if (!line.StartsWith("TCP", StringComparison.OrdinalIgnoreCase)) continue;
-                    var cols = Regex.Split(line, @"\s+");
-                    if (cols.Length < 5) continue;
-                    if (!cols[1].EndsWith(suffix, StringComparison.Ordinal)) continue;
-                    if (!string.Equals(cols[3], "LISTENING", StringComparison.OrdinalIgnoreCase)) continue;
-                    int pid;
-                    if (int.TryParse(cols[4], out pid) && pid > 0 && !pids.Contains(pid))
+                    if (p == null) return pids;
+                    var readTask = p.StandardOutput.ReadToEndAsync();
+                    if (!p.WaitForExit(2000))
                     {
-                        pids.Add(pid);
+                        try { p.Kill(); } catch { }
+                    }
+                    string output = readTask.Wait(1000) ? readTask.Result : "";
+                    string suffix = ":" + port;
+                    foreach (var rawLine in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var line = rawLine.Trim();
+                        if (!line.StartsWith("TCP", StringComparison.OrdinalIgnoreCase)) continue;
+                        var cols = Regex.Split(line, @"\s+");
+                        if (cols.Length < 5) continue;
+                        if (!cols[1].EndsWith(suffix, StringComparison.Ordinal)) continue;
+                        if (!string.Equals(cols[3], "LISTENING", StringComparison.OrdinalIgnoreCase)) continue;
+                        int pid;
+                        if (int.TryParse(cols[4], out pid) && pid > 0 && !pids.Contains(pid))
+                        {
+                            pids.Add(pid);
+                        }
                     }
                 }
             }
@@ -1310,19 +1331,44 @@ namespace YtKaraokeTray
             if (pid <= 0) return;
             try
             {
-                var kill = Process.Start(new ProcessStartInfo
+                using (var kill = Process.Start(new ProcessStartInfo
                 {
                     FileName = "taskkill",
                     Arguments = "/T /F /PID " + pid,
                     CreateNoWindow = true,
                     UseShellExecute = false
-                });
-                if (kill != null) kill.WaitForExit(3000);
+                }))
+                {
+                    if (kill != null) kill.WaitForExit(3000);
+                }
             }
             catch { }
         }
 
+        private async Task StopBackendAsync()
+        {
+            if (_btnToggleServer != null && !_btnToggleServer.IsDisposed)
+            {
+                _btnToggleServer.Enabled = false;
+                _btnToggleServer.Text = "停止中...";
+            }
+            await Task.Run(() => StopBackendCore());
+            if (!IsDisposed)
+            {
+                AppendLog("[System] Backend stopped.");
+                UpdateOfflineUI();
+                if (_btnToggleServer != null && !_btnToggleServer.IsDisposed) _btnToggleServer.Enabled = true;
+            }
+        }
+
         private void StopBackend()
+        {
+            StopBackendCore();
+            AppendLog("[System] Backend stopped.");
+            if (!IsDisposed) UpdateOfflineUI();
+        }
+
+        private void StopBackendCore()
         {
             lock (_procLock)
             {
@@ -1360,11 +1406,13 @@ namespace YtKaraokeTray
                 {
                     try
                     {
-                        var proc = Process.GetProcessById(pid);
-                        string pname = (proc.ProcessName ?? "").ToLowerInvariant();
-                        if (pname == "python" || pname == "pythonw" || pname == "uv")
+                        using (var proc = Process.GetProcessById(pid))
                         {
-                            KillPidTree(pid);
+                            string pname = (proc.ProcessName ?? "").ToLowerInvariant();
+                            if (pname == "python" || pname == "pythonw" || pname == "uv")
+                            {
+                                KillPidTree(pid);
+                            }
                         }
                     }
                     catch { }
@@ -1372,8 +1420,6 @@ namespace YtKaraokeTray
 
                 _backendOnline = false;
             }
-            AppendLog("[System] Backend stopped.");
-            UpdateOfflineUI();
         }
 
         private async Task PollAllAsync()
@@ -1496,12 +1542,17 @@ namespace YtKaraokeTray
                 SetTrayText(string.Format("YouTube 唱K — {0} 人在線 · {1} 唱K · {2} 首", activeClients, activeSinging, cacheCount));
                 UpdateModeButtons();
 
-                // Poll rich live activity feed (who is singing what, active AI jobs, Party Rooms)
+                // Poll rich live activity feed (strip volatile idle_sec so ListView never flickers/loses selection every 2.5s!)
                 string actRaw = await HttpRequestAsync("GET", "/api/admin/activity", null, 2000, true);
-                if (actRaw != null && actRaw != _lastActivitySig)
+                if (IsDisposed) return;
+                if (actRaw != null)
                 {
-                    _lastActivitySig = actRaw;
-                    PopulateActivityList(actRaw);
+                    string stableActSig = Regex.Replace(actRaw, @"""idle_sec""\s*:\s*\d+", @"""idle_sec"":0");
+                    if (stableActSig != _lastActivitySig)
+                    {
+                        _lastActivitySig = stableActSig;
+                        PopulateActivityList(actRaw);
+                    }
                 }
 
                 // Refresh cached songs list ONLY when catalog_version changes
@@ -2239,14 +2290,20 @@ namespace YtKaraokeTray
             {
                 try
                 {
-                    var p = Process.Start(new ProcessStartInfo
+                    using (var p = Process.Start(new ProcessStartInfo
                     {
                         FileName = rclone,
                         Arguments = "config create ytkaraoke_gdrive drive scope=drive.file",
                         UseShellExecute = false,
                         CreateNoWindow = true
-                    });
-                    if (p != null) p.WaitForExit(180000);
+                    }))
+                    {
+                        if (p != null)
+                        {
+                            _jobTracker.AddProcess(p);
+                            p.WaitForExit(180000);
+                        }
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -2254,9 +2311,12 @@ namespace YtKaraokeTray
                 }
             });
 
+            if (IsDisposed) return;
             await HttpRequestAsync("POST", "/api/admin/gdrive/sync", "{}", 30000, true);
+            if (IsDisposed) return;
             _lastCacheSig = ""; _lastCatalogVersion = "";
             await PollAllAsync();
+            if (IsDisposed) return;
             _btnConnectGdrive.Enabled = true;
 
             if (_gdriveConnected)
@@ -2280,11 +2340,15 @@ namespace YtKaraokeTray
             _btnMigrateGdrive.Enabled = false;
             _btnMigrateGdrive.Text = "啟動遷移...";
             string resp = await HttpRequestAsync("POST", "/api/admin/gdrive/migrate", "{}", 10000, true);
+            if (IsDisposed) return;
             if (resp == null)
             {
                 MessageBox.Show("啟動遷移失敗，請查看右側「系統實時日誌」。", "錯誤", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                _btnMigrateGdrive.Enabled = true;
-                _btnMigrateGdrive.Text = "遷移上雲端";
+                if (!IsDisposed)
+                {
+                    _btnMigrateGdrive.Enabled = true;
+                    _btnMigrateGdrive.Text = "遷移上雲端";
+                }
                 return;
             }
             _lastCacheSig = ""; _lastCatalogVersion = "";
@@ -2432,6 +2496,12 @@ namespace YtKaraokeTray
                 e.Cancel = true;
                 MinimizeToTray();
                 return;
+            }
+            if (!_isExiting)
+            {
+                _isExiting = true;
+                try { _pollTimer.Stop(); } catch { }
+                try { StopBackendCore(); } catch { }
             }
             base.OnFormClosing(e);
         }
@@ -2674,6 +2744,7 @@ namespace YtKaraokeTray
         private async Task LoadCodesAsync(bool refreshBindings)
         {
             string raw = await _httpReq("GET", "/api/admin/invites?refresh=" + (refreshBindings ? "1" : "0"), null, 20000, true);
+            if (IsDisposed) return;
             if (raw == null)
             {
                 _lblStats.Text = "讀取失敗，請確認本機後端已更新並重新啟動。";
@@ -2747,6 +2818,7 @@ namespace YtKaraokeTray
                     { "max_devices", (int)_numMaxDevices.Value }
                 });
                 string resp = await _httpReq("POST", "/api/admin/invites/create", payload, 15000, true);
+                if (IsDisposed) return;
                 if (resp == null)
                 {
                     MessageBox.Show("生成失敗，請確認本機唱K 服務已重啟至最新版本。", "錯誤", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -2778,8 +2850,11 @@ namespace YtKaraokeTray
             }
             finally
             {
-                _btnGenerate.Enabled = true;
-                _btnGenerate.Text = "一鍵生成並複製";
+                if (!IsDisposed)
+                {
+                    _btnGenerate.Enabled = true;
+                    _btnGenerate.Text = "一鍵生成並複製";
+                }
             }
         }
 
@@ -2884,12 +2959,16 @@ namespace YtKaraokeTray
             try
             {
                 string resp = await _httpReq("POST", "/api/admin/invites/sync", "{}", 30000, true);
+                if (IsDisposed) return;
                 if (resp != null) PopulateFromJson(resp);
             }
             finally
             {
-                _btnSync.Enabled = true;
-                _btnSync.Text = "立即同步 NAS";
+                if (!IsDisposed)
+                {
+                    _btnSync.Enabled = true;
+                    _btnSync.Text = "立即同步 NAS";
+                }
             }
         }
     }

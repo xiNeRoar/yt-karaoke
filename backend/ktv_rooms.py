@@ -690,6 +690,24 @@ class PartyRoomManager:
             self._rooms.pop(oldest.code, None)
         return to_close
 
+    def _schedule_close_peers(self, peers: list[PeerConn]) -> None:
+        """Best-effort close evicted/zombie WebSockets without blocking synchronous callers."""
+        if not peers:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _close_all() -> None:
+            for p in peers:
+                try:
+                    await p.ws.close(code=1001, reason="Room expired")
+                except Exception:
+                    pass
+
+        loop.create_task(_close_all())
+
     def create_room(
         self,
         initial_video_id: str = "",
@@ -699,8 +717,9 @@ class PartyRoomManager:
         creator_ip: str = "127.0.0.1",
     ) -> dict:
         clean_ip = _parse_ip_str(creator_ip) or "127.0.0.1"
+        evicted_peers: list[PeerConn] = []
         with self._lock:
-            self._gc_idle_rooms_locked()
+            evicted_peers = self._gc_idle_rooms_locked()
             ip_rooms = [rm for rm in self._rooms.values() if rm.creator_ip == clean_ip]
             if len(ip_rooms) >= MAX_ROOMS_PER_IP:
                 # Reclaim oldest peerless room from same creator IP before rejecting
@@ -740,19 +759,23 @@ class PartyRoomManager:
                     "added_by": "房主",
                 }
             self._rooms[code] = rm
-            return {
+            res = {
                 "code": rm.code,
                 "host_secret": rm.host_secret,
                 "guest_key": rm.guest_key,
                 "state": rm.snapshot(),
             }
+        self._schedule_close_peers(evicted_peers)
+        return res
 
     def get_room(self, code: str) -> Optional[RoomState]:
         if not code or not ROOM_CODE_RE.match(code):
             return None
         with self._lock:
-            self._gc_idle_rooms_locked()
-            return self._rooms.get(code)
+            evicted = self._gc_idle_rooms_locked()
+            rm = self._rooms.get(code)
+        self._schedule_close_peers(evicted)
+        return rm
 
     def verify_guest_key(self, code: str, key: str) -> bool:
         rm = self.get_room(code)
@@ -792,7 +815,7 @@ class PartyRoomManager:
         """Return compact live summaries of active Party Rooms for admin telemetry."""
         now = time.time()
         with self._lock:
-            self._gc_idle_rooms_locked()
+            evicted = self._gc_idle_rooms_locked()
             ordered = sorted(self._rooms.values(), key=lambda r: r.last_activity, reverse=True)
             out: list[dict] = []
             for rm in ordered[:32]:
@@ -811,15 +834,37 @@ class PartyRoomManager:
                     "queue_len": len(rm.queue),
                     "idle_sec": idle_sec,
                 })
-            return out
+        self._schedule_close_peers(evicted)
+        return out
 
     def close_room(self, code: str, host_secret: str) -> bool:
+        peers_to_close: list[PeerConn] = []
         with self._lock:
             rm = self._rooms.get(code)
             if not rm or not secrets.compare_digest(host_secret or "", rm.host_secret):
                 return False
             self._rooms.pop(code, None)
-            return True
+            peers_to_close = list(rm.peers.values())
+            rm.peers.clear()
+        if peers_to_close:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                async def _notify_and_close() -> None:
+                    payload = json.dumps({"type": "room_closed", "reason": "房主已關閉客廳 K 房"}, ensure_ascii=False)
+                    for p in peers_to_close:
+                        try:
+                            await p.ws.send_text(payload)
+                        except Exception:
+                            pass
+                        try:
+                            await p.ws.close(code=1000, reason="Room closed")
+                        except Exception:
+                            pass
+                loop.create_task(_notify_and_close())
+        return True
 
     def _build_queue_entry(
         self,
@@ -1241,14 +1286,23 @@ class PartyRoomManager:
         if mtype == "queue_remove":
             uid = str(msg.get("uid") or "")
             removed_title = ""
+            denied = False
             with self._lock:
                 idx = next((i for i, q in enumerate(rm.queue) if q.get("uid") == uid), -1)
                 if idx >= 0:
                     owner_pid = rm.queue[idx].get("added_by_peer_id", "")
-                    if peer.role == "host" or not owner_pid or owner_pid == peer.peer_id:
+                    owner_name = rm.queue[idx].get("added_by", "")
+                    if peer.role == "host" or not owner_pid or owner_pid == peer.peer_id or (owner_name and owner_name == peer.name):
                         removed_title = rm.queue.pop(idx).get("title", "")
+                    else:
+                        denied = True
             if removed_title:
                 await self.broadcast_state(code, toast=f"✕ {peer.name} 移除了《{removed_title}》")
+            elif denied:
+                try:
+                    await peer.ws.send_text(json.dumps({"type": "toast", "message": "只可移除自己點嘅歌（或由房主移除）"}, ensure_ascii=False))
+                except Exception:
+                    pass
             return
 
         if mtype == "set_vocal_volume":
@@ -1314,14 +1368,15 @@ class PartyRoomManager:
             await self.broadcast_state(code)
             return
 
-        if mtype in ("skip_next", "host_song_ended"):
-            if mtype == "host_song_ended" and peer.role != "host":
+        if mtype in ("skip_next", "host_song_ended", "host_song_failed"):
+            if mtype in ("host_song_ended", "host_song_failed") and peer.role != "host":
                 return
+            fail_reason = sanitize_short_text(msg.get("reason"), 80) if mtype == "host_song_failed" else ""
             next_item = None
             with self._lock:
                 if rm.queue:
-                    r_idx = next((i for i, q in enumerate(rm.queue) if q.get("sep_status") == "ready"), 0)
-                    next_item = rm.queue.pop(r_idx)
+                    # Strictly honor queue order (including promoted / 插播 tracks at index 0!)
+                    next_item = rm.queue.pop(0)
                     rm.current = {
                         "video_id": next_item["video_id"],
                         "title": next_item["title"],
@@ -1333,6 +1388,8 @@ class PartyRoomManager:
                     rm.player["paused"] = False
                     rm.player["current_time"] = 0.0
                     rm.player["semitones"] = 0
+                    rm.player["loading_text"] = "準備伴奏..."
+                    rm.player["autoplay_blocked"] = False
             if next_item:
                 await self.send_to_hosts(
                     code,
@@ -1348,13 +1405,17 @@ class PartyRoomManager:
                 toast = (
                     f"⏭ {peer.name} 切歌：《{next_item['title']}》"
                     if mtype == "skip_next"
-                    else f"🎵 自動播放下一首：《{next_item['title']}》"
+                    else (
+                        f"⚠️ 播放失敗，自動跳至下一首：《{next_item['title']}》"
+                        if mtype == "host_song_failed"
+                        else f"🎵 自動播放下一首：《{next_item['title']}》"
+                    )
                 )
                 await self.broadcast_state(code, toast=toast)
                 changed = await asyncio.to_thread(self.refresh_queue_statuses, code, False)
                 if changed:
                     await self.broadcast_state(code)
-            elif mtype == "host_song_ended":
+            elif mtype in ("host_song_ended", "host_song_failed"):
                 with self._lock:
                     rm.current = None
                     rm.player["paused"] = True
@@ -1362,7 +1423,8 @@ class PartyRoomManager:
                     rm.player["duration"] = 0.0
                     rm.player["loading_text"] = ""
                     rm.player["autoplay_blocked"] = False
-                await self.broadcast_state(code, toast="歌單已播完")
+                end_msg = f"⚠️ {fail_reason}" if (mtype == "host_song_failed" and fail_reason) else "歌單已播完"
+                await self.broadcast_state(code, toast=end_msg)
             elif mtype == "skip_next":
                 await self.broadcast_state(code, toast="歌單已經冇歌啦，快啲搜歌點歌！")
             return

@@ -130,7 +130,10 @@ def _get_campplus_speaker_session() -> Optional[tuple]:
             from huggingface_hub import hf_hub_download
 
             os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
-            onnx_path = hf_hub_download(_CAMPPLUS_HF_REPO, _CAMPPLUS_HF_FILE)
+            try:
+                onnx_path = hf_hub_download(_CAMPPLUS_HF_REPO, _CAMPPLUS_HF_FILE, local_files_only=True)
+            except Exception:
+                onnx_path = hf_hub_download(_CAMPPLUS_HF_REPO, _CAMPPLUS_HF_FILE)
             so = ort.SessionOptions()
             so.intra_op_num_threads = min(4, max(1, os.cpu_count() or 2))
             so.inter_op_num_threads = 1

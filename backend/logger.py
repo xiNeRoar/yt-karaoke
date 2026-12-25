@@ -95,8 +95,11 @@ class CloudSyncedLogger:
     def _bg_sync_loop(self) -> None:
         while True:
             time.sleep(90)
-            if self._dirty:
-                self.sync_to_gdrive()
+            try:
+                if self._dirty:
+                    self.sync_to_gdrive()
+            except Exception:
+                pass
 
     def sync_to_gdrive(self) -> bool:
         if not self.log_file.exists() or self.log_file.stat().st_size == 0:

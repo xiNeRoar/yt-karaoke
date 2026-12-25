@@ -91,8 +91,9 @@ class KaraokeSeparatorManager:
         self._lyrics_lock = threading.Lock()
         self._active_procs: Dict[str, subprocess.Popen] = {}
         self._queued_keys: set[str] = set()
-        self._rate_history: Dict[str, list[float]] = {}
-        self._lyrics_rate_history: Dict[str, list[float]] = {}
+        self._bg_uploading_keys: set[str] = set()
+        self._rate_history: "OrderedDict[str, list[float]]" = OrderedDict()
+        self._lyrics_rate_history: "OrderedDict[str, list[float]]" = OrderedDict()
         self._lyrics_mem_cache: "OrderedDict[str, dict]" = OrderedDict()
         self._lyrics_mem_max = 500
         self._lyrics_gdrive_missing: "OrderedDict[str, float]" = OrderedDict()
@@ -132,13 +133,15 @@ class KaraokeSeparatorManager:
             "message": "",
             "error": None,
         }
+        self._storage_mode_explicit = False
         self._load_config()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
-        # Always prefer Google Drive cloud mode automatically once connected!
+        # Default to Google Drive cloud mode once connected unless user explicitly saved "local"
         if self.gdrive.is_configured():
-            self.storage_mode = "gdrive"
-            self.save_config()
+            if not self._storage_mode_explicit:
+                self.storage_mode = "gdrive"
+                self.save_config()
             # Only scan remote on boot if local index is empty; otherwise use instant gdrive_index.json!
             if not self.gdrive.list_items():
                 threading.Thread(target=self.gdrive.sync_index_from_remote, daemon=True, name="gdrive-boot-sync").start()
@@ -434,27 +437,34 @@ class KaraokeSeparatorManager:
                 if self.storage_mode == "gdrive" and self.gdrive.is_configured():
                     with self._lock:
                         busy_mig = bool(self._migration_state.get("running"))
-                        queued = set(self._queued_keys)
+                        queued = set(self._queued_keys) | set(self._bg_uploading_keys)
                         busy_lyrics = set(self._lyrics_in_progress)
                     if not busy_mig:
                         local_items = self._list_local_cache()
                         for it in local_items:
                             vid, mode = it["video_id"], it["mode"]
-                            if self._job_key(vid, mode) in queued or vid in busy_lyrics:
+                            jkey = self._job_key(vid, mode)
+                            if jkey in queued or vid in busy_lyrics:
                                 continue
+                            with self._lock:
+                                if jkey in self._queued_keys or jkey in self._bg_uploading_keys or vid in self._lyrics_in_progress:
+                                    continue
+                                self._bg_uploading_keys.add(jkey)
                             local_dir = self.get_cache_dir(vid, mode)
                             if not local_dir.exists():
+                                with self._lock:
+                                    self._bg_uploading_keys.discard(jkey)
                                 continue
                             meta = self.get_meta(vid, mode)
                             try:
                                 self.gdrive.upload_song(vid, mode, local_dir, meta)
                                 ly = self._lyrics_file(vid)
                                 if ly.exists():
-                                    self.gdrive.upload_single_file(vid, mode, ly)
-                                    try:
-                                        ly.unlink()
-                                    except Exception:
-                                        pass
+                                    if self.gdrive.upload_single_file(vid, mode, ly):
+                                        try:
+                                            ly.unlink()
+                                        except Exception:
+                                            pass
                                 shutil.rmtree(local_dir, ignore_errors=True)
                                 parent = self.cache_dir / vid
                                 if parent.exists() and not any(parent.iterdir()):
@@ -467,6 +477,9 @@ class KaraokeSeparatorManager:
                             except Exception as exc:
                                 self.log.warning("GDrive", f"Auto-reaper will retry {vid} later: {str(exc)[:180]}")
                                 time.sleep(15)
+                            finally:
+                                with self._lock:
+                                    self._bg_uploading_keys.discard(jkey)
             except Exception:
                 pass
             time.sleep(90)
@@ -483,6 +496,7 @@ class KaraokeSeparatorManager:
                     self.max_cache_mb = max(100, int(cfg["max_cache_mb"]))
                 if cfg.get("storage_mode") in ("local", "gdrive"):
                     self.storage_mode = cfg["storage_mode"]
+                    self._storage_mode_explicit = True
                 if "pause_new_jobs" in cfg:
                     self.pause_new_jobs = bool(cfg["pause_new_jobs"])
                 if cfg.get("max_queue_size"):
@@ -651,6 +665,7 @@ class KaraokeSeparatorManager:
         with self._lock:
             hist = self._rate_history.get(k)
             if hist is not None:
+                self._rate_history.move_to_end(k)
                 hist = [t for t in hist if now - t < window]
                 if len(hist) >= self.rate_limit_per_10min:
                     self._rate_history[k] = hist
@@ -659,7 +674,7 @@ class KaraokeSeparatorManager:
                 self._rate_history[k] = hist
                 return True
             if len(self._rate_history) >= 4096:
-                self._rate_history.pop(next(iter(self._rate_history)))
+                self._rate_history.popitem(last=False)
             self._rate_history[k] = [now]
             return True
 
@@ -672,6 +687,7 @@ class KaraokeSeparatorManager:
         with self._lock:
             hist = self._lyrics_rate_history.get(k)
             if hist is not None:
+                self._lyrics_rate_history.move_to_end(k)
                 hist = [t for t in hist if now - t < window]
                 if len(hist) >= cap:
                     self._lyrics_rate_history[k] = hist
@@ -680,7 +696,7 @@ class KaraokeSeparatorManager:
                 self._lyrics_rate_history[k] = hist
                 return True
             if len(self._lyrics_rate_history) >= 4096:
-                self._lyrics_rate_history.pop(next(iter(self._lyrics_rate_history)))
+                self._lyrics_rate_history.popitem(last=False)
             self._lyrics_rate_history[k] = [now]
             return True
 
@@ -689,8 +705,10 @@ class KaraokeSeparatorManager:
         if self.is_cached(video_id, mode):
             meta = self.get_meta(video_id, mode)
             q_tier = meta.get("quality_tier") or "gpu_hq"
+            m_tag = re.sub(r"[^a-zA-Z0-9]+", "", str(meta.get("model") or ""))[:14]
             c_ts = int(float(meta.get("created_at") or 0))
-            audio_ver = f"{q_tier}_{c_ts}" if c_ts > 0 else q_tier
+            ver_parts = [p for p in (q_tier, m_tag, str(c_ts) if c_ts > 0 else "") if p]
+            audio_ver = "_".join(ver_parts) or q_tier
             return {
                 "video_id": video_id,
                 "mode": mode,
@@ -1020,6 +1038,9 @@ class KaraokeSeparatorManager:
                         except Exception:
                             lyrics_started_early = False
 
+                    with self._lock:
+                        self._bg_uploading_keys.add(key)
+
                     def _bg_upload_and_cleanup(
                         vid: str = video_id,
                         m: str = mode,
@@ -1028,6 +1049,7 @@ class KaraokeSeparatorManager:
                         ev: threading.Event = upload_done_event,
                         ep: int = upload_epoch,
                         vgen: int = upload_vid_gen,
+                        jkey: str = key,
                     ) -> None:
                         try:
                             with self._lock:
@@ -1058,6 +1080,8 @@ class KaraokeSeparatorManager:
                             self.enforce_cache_limit()
                         finally:
                             ev.set()
+                            with self._lock:
+                                self._bg_uploading_keys.discard(jkey)
 
                     threading.Thread(
                         target=_bg_upload_and_cleanup,
@@ -1173,14 +1197,14 @@ class KaraokeSeparatorManager:
             try:
                 meta = self.get_meta(vid, mode)
                 self.gdrive.upload_song(vid, mode, local_dir, meta)
-                # Also upload lyrics.json if present for this video
+                # Also upload lyrics.json if present for this video (only unlink on verified success!)
                 lf = self._lyrics_file(vid)
                 if lf.exists():
-                    self.gdrive.upload_single_file(vid, mode, lf)
-                    try:
-                        lf.unlink()
-                    except Exception:
-                        pass
+                    if self.gdrive.upload_single_file(vid, mode, lf):
+                        try:
+                            lf.unlink()
+                        except Exception:
+                            pass
                 shutil.rmtree(local_dir, ignore_errors=True)
                 parent = self.cache_dir / vid
                 if parent.exists() and not any(parent.iterdir()):

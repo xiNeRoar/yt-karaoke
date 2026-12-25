@@ -557,11 +557,13 @@ class GatewayState:
         return False
 
     def _bg_index_sync_loop(self) -> None:
-        # Initial sync right after boot, then refresh every 3 minutes
-        self.sync_gdrive_index()
+        # Initial sync right after boot, then refresh every 3 minutes (never die on transient rclone/JSON errors!)
         while True:
+            try:
+                self.sync_gdrive_index()
+            except Exception as exc:
+                print(f"[Gateway] Background index sync error (retrying in 180s): {exc}", flush=True)
             time.sleep(180)
-            self.sync_gdrive_index()
 
     def sync_gdrive_index(self, force_full_scan: bool = False) -> int:
         # Fast O(1) path: read consolidated _catalog.json (1 single Drive API call -> ~0.5s even for 10,000+ songs!)
@@ -780,11 +782,24 @@ class GatewayState:
         try:
             proc = subprocess.Popen(["rclone", "cat", remote_file], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             assert proc.stdout is not None
-            first_chunk = proc.stdout.read(65536)
+            timed_out = threading.Event()
+            def _kill_stalled():
+                timed_out.set()
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            watchdog = threading.Timer(25.0, _kill_stalled)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                first_chunk = proc.stdout.read(65536)
+            finally:
+                watchdog.cancel()
         except Exception:
             self._rclone_sem.release()
             raise
-        if not first_chunk:
+        if not first_chunk or timed_out.is_set():
             try:
                 proc.stdout.close()
             except Exception:
@@ -798,6 +813,8 @@ class GatewayState:
                 except Exception:
                     pass
             self._rclone_sem.release()
+            if timed_out.is_set():
+                raise TimeoutError(f"Drive audio stream timed out: {video_id}/{mode}/{stem}.mp3")
             raise FileNotFoundError(f"Empty or missing Drive audio stream: {video_id}/{mode}/{stem}.mp3")
 
         def _gen() -> Iterator[bytes]:
@@ -874,6 +891,9 @@ class GatewayState:
                 self._lyrics_missing.pop(video_id, None)
 
         remote_file = f"{RCLONE_REMOTE}:{RCLONE_FOLDER}/{video_id}/{mode}/lyrics.json"
+        acquired = self._rclone_sem.acquire(timeout=8.0)
+        if not acquired:
+            return None
         try:
             raw = subprocess.check_output(["rclone", "cat", remote_file], text=True, encoding="utf-8", timeout=25)
             data = json.loads(raw)
@@ -882,6 +902,8 @@ class GatewayState:
                 return data
         except Exception:
             pass
+        finally:
+            self._rclone_sem.release()
 
         self._mark_lyrics_missing(video_id)
         return None
@@ -1636,12 +1658,36 @@ def get_party_room(room_code: str, request: Request, k: str = ""):
 
 
 @app.post("/api/rooms/{room_code}/close")
-def close_party_room(room_code: str, req: CloseRoomRequest):
+async def close_party_room(room_code: str, req: CloseRoomRequest):
     if not ROOM_CODE_RE.match(room_code):
         raise HTTPException(status_code=400, detail="Invalid room code")
     if not rooms.close_room(room_code, req.host_secret):
         raise HTTPException(status_code=403, detail="無法關閉 K 房")
     return {"status": "ok"}
+
+
+_ws_conn_rate: "OrderedDict[str, list[float]]" = OrderedDict()
+_ws_conn_lock = threading.Lock()
+
+
+def _check_ws_connect_rate(ip: str) -> bool:
+    now = time.time()
+    k = (ip or "unknown")[:96]
+    with _ws_conn_lock:
+        hist = _ws_conn_rate.get(k)
+        if hist is not None:
+            _ws_conn_rate.move_to_end(k)
+            hist = [t for t in hist if now - t < 60.0]
+            if len(hist) >= 25:
+                _ws_conn_rate[k] = hist
+                return False
+            hist.append(now)
+            _ws_conn_rate[k] = hist
+            return True
+        if len(_ws_conn_rate) >= 2048:
+            _ws_conn_rate.popitem(last=False)
+        _ws_conn_rate[k] = [now]
+        return True
 
 
 @app.websocket("/ws/room/{room_code}")
@@ -1659,4 +1705,7 @@ async def party_room_ws(
         return
     peer = ws.client.host if ws.client else "127.0.0.1"
     cip = extract_client_ip(ws.headers, peer, trust_proxy_headers=True)
+    if not _check_ws_connect_rate(cip):
+        await ws.close(code=4429, reason="Too many WebSocket connections")
+        return
     await rooms.handle_ws(ws, room_code, role=role, secret_or_key=key, name=name, client_ip=cip)

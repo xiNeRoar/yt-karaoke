@@ -212,12 +212,47 @@
       this.onEnded = null;
       this._bufCache = new Map();
       this._loadGen = 0;
+      this._wakeLock = null;
+    }
+
+    async syncWakeLock(active) {
+      if (!navigator.wakeLock || typeof navigator.wakeLock.request !== "function") return;
+      try {
+        if (active && !document.hidden) {
+          if (!this._wakeLock || this._wakeLock.released) {
+            this._wakeLock = await navigator.wakeLock.request("screen");
+          }
+        } else if (this._wakeLock && !this._wakeLock.released) {
+          await this._wakeLock.release();
+          this._wakeLock = null;
+        }
+      } catch (_e) {}
+    }
+
+    resetPitchBuffer() {
+      if (this.pitchNode && this.workletLoaded) {
+        try {
+          this.pitchNode.port.postMessage({ type: "reset", semitones: this.semitones });
+        } catch (_e) {}
+      }
     }
 
     async ensureContext() {
+      let pendingResume = null;
       if (!this.ctx) {
         const AC = window.AudioContext || window.webkitAudioContext;
         this.ctx = new AC();
+        // CRITICAL iOS Safari / Android Chrome invariant: call resume() SYNCHRONOUSLY inside
+        // the user gesture BEFORE awaiting audioWorklet.addModule() network I/O!
+        if (this.ctx.state !== "running") {
+          pendingResume = this.ctx.resume().catch(() => {});
+        }
+        this.ctx.addEventListener("statechange", () => {
+          if (this.ctx && (this.ctx.state === "suspended" || this.ctx.state === "interrupted") && this.playing) {
+            // Preserve true playback position when iOS interrupts audio (phone call / lock screen)
+            this.offsetSec = this.getCurrentTime();
+          }
+        });
         this.instGain = this.ctx.createGain();
         this.vocGain = this.ctx.createGain();
         this.masterGain = this.ctx.createGain();
@@ -227,7 +262,7 @@
 
         if (this.ctx.audioWorklet) {
           try {
-            await this.ctx.audioWorklet.addModule("/static/pitch-worklet.js");
+            await this.ctx.audioWorklet.addModule("/static/pitch-worklet.js?v=2.3.0");
             this.pitchNode = new AudioWorkletNode(this.ctx, "karaoke-pitch-processor", {
               numberOfInputs: 1,
               numberOfOutputs: 1,
@@ -247,7 +282,8 @@
         }
         this.masterGain.connect(this.ctx.destination);
       }
-      if (this.ctx.state === "suspended") {
+      if (pendingResume) await pendingResume;
+      if (this.ctx.state === "suspended" || this.ctx.state === "interrupted") {
         await this.ctx.resume().catch(() => {});
       }
       return this.ctx.state === "running";
@@ -265,7 +301,9 @@
       const raw = await res.arrayBuffer();
       const decoded = await this.ctx.decodeAudioData(raw.slice(0));
       this._bufCache.set(path, decoded);
-      while (this._bufCache.size > 4) {
+      // Bound uncompressed Float32 PCM cache (2 buffers on touch/iOS to prevent Safari Jetsam tab kills)
+      const maxBufs = (navigator.maxTouchPoints > 0) ? 2 : 3;
+      while (this._bufCache.size > maxBufs) {
         this._bufCache.delete(this._bufCache.keys().next().value);
       }
       return decoded;
@@ -280,6 +318,8 @@
       this.instSrc = null;
       this.vocSrc = null;
       this.playing = false;
+      this.resetPitchBuffer();
+      this.syncWakeLock(false);
     }
 
     getCurrentTime() {
@@ -363,6 +403,7 @@
       this.playing = true;
       this.applyPitch();
       this.applyGains();
+      this.syncWakeLock(true);
       return true;
     }
 
@@ -547,6 +588,8 @@
         handleHostCmd(msg);
       } else if (msg.type === "danmaku" && appState.role === "host") {
         spawnDanmaku(msg.text, msg.by, msg.color);
+      } else if (msg.type === "toast" && msg.message) {
+        showToast(msg.message, true);
       } else if (msg.type === "room_closed") {
         showToast("K 房已關閉");
         leaveOrCloseRoom(false);
@@ -713,7 +756,19 @@
           roomUrl: appState.roomUrl,
         }));
       } catch (_e) {}
+      // Preserve any queued Solo songs into the newly created K room
+      const soloQueued = stage.queue.splice(0);
       connectRoomWs();
+      for (const qItem of soloQueued) {
+        sendWs({
+          type: "queue_add",
+          video_id: qItem.video_id,
+          title: qItem.title,
+          artist: qItem.artist || "",
+          duration: qItem.duration || 0,
+        });
+      }
+      engine.syncWakeLock(true);
       renderRoomSheet();
       renderSearchList();
       updateTvOverlays();
@@ -814,7 +869,12 @@
 
   function renderQrInto(container, url, sizePx) {
     if (!container) return;
+    if (container._qrUrl === url && container._qrSize === sizePx && container.childNodes.length > 0) {
+      return;
+    }
     container.textContent = "";
+    container._qrUrl = url;
+    container._qrSize = sizePx;
     const fn = window.__ktvRenderQrSvg;
     if (typeof fn === "function" && url) {
       try {
@@ -903,7 +963,10 @@
     } else if (role === "guest") {
       $("sheet-guest-code").textContent = fmtRoomCode(appState.roomCode);
       $("sheet-guest-peers").textContent = `${gc} 人已連線`;
-      $("sheet-name-input").value = appState.nickname;
+      const nameInp = $("sheet-name-input");
+      if (nameInp && document.activeElement !== nameInp) {
+        nameInp.value = appState.nickname;
+      }
     }
   }
 
@@ -1313,11 +1376,15 @@
     // Hard architectural invariant: Guest Remote NEVER plays audio locally on the phone!
     if (appState.role === "guest") return;
     if (!song || !VIDEO_ID_RE.test(song.video_id)) return;
-    try { await engine.ensureContext(); } catch (_e) {}
-
+    // Single-flight synchronous state commit BEFORE first await prevents double-start & sepPollTimer leaks
+    // when WS play_video + broadcast_state arrive back-to-back!
+    const myStartGen = ++engine._loadGen;
     clearInterval(stage.sepPollTimer);
     clearInterval(stage.lyricsPollTimer);
+    stage.sepPollTimer = null;
+    stage.lyricsPollTimer = null;
     engine.stopSources();
+    engine.setSemitones(0);
     stage.current = song;
     stage.lyrics = [];
     stage.lyricsOffset = 0.0;
@@ -1338,6 +1405,28 @@
     updateChrome();
     if (appState.role === "host") sendHostSync();
 
+    try { await engine.ensureContext(); } catch (_e) {}
+    if (myStartGen !== engine._loadGen || !stage.current || stage.current.video_id !== song.video_id) return;
+
+    const failCurrentSong = (errMsg) => {
+      clearInterval(stage.sepPollTimer);
+      clearInterval(stage.lyricsPollTimer);
+      stage.sepPollTimer = null;
+      stage.lyricsPollTimer = null;
+      hideLoad();
+      showToast(errMsg || "無法播放此曲", true);
+      if (stage.current && stage.current.video_id === song.video_id) {
+        stage.current = null;
+        stage.lyrics = [];
+        updatePlayButtons();
+        updateStageEmptyAndStandby();
+        updateChrome();
+        if (appState.role === "host") {
+          sendWs({ type: "host_song_failed", video_id: song.video_id, reason: String(errMsg || "播放失敗") });
+        }
+      }
+    };
+
     const setLoad = (txt, pct) => {
       stage.loadingText = txt;
       $("stage-loading").hidden = false;
@@ -1355,20 +1444,21 @@
       method: "POST",
       body: { video_id: song.video_id, mode: "pure" },
     });
+    if (myStartGen !== engine._loadGen || !stage.current || stage.current.video_id !== song.video_id) return;
     if (!sepRes.ok) {
-      hideLoad();
-      showToast((sepRes.data && sepRes.data.detail) || "無法開始分軌", true);
-      if (appState.role === "host") sendHostSync();
+      failCurrentSong((sepRes.data && sepRes.data.detail) || "無法開始分軌");
       return;
     }
 
     const handleStatus = async (sd) => {
-      if (!stage.current || stage.current.video_id !== song.video_id) return;
+      if (myStartGen !== engine._loadGen || !stage.current || stage.current.video_id !== song.video_id) return;
       if (sd.status === "ready") {
         clearInterval(stage.sepPollTimer);
+        stage.sepPollTimer = null;
         setLoad("載入音軌", 88);
         try {
           const running = await engine.loadAndPlay(song.video_id, sd.audio_ver || "");
+          if (!stage.current || stage.current.video_id !== song.video_id) return;
           hideLoad();
           stage.autoplayBlocked = !running;
           $("btn-unlock-audio").hidden = running;
@@ -1382,15 +1472,10 @@
           updateTvOverlays();
           sendPwaHeartbeat(false);
         } catch (err) {
-          hideLoad();
-          showToast("音軌載入失敗", true);
-          if (appState.role === "host") sendHostSync();
+          failCurrentSong("音軌載入失敗");
         }
       } else if (sd.status === "error") {
-        clearInterval(stage.sepPollTimer);
-        hideLoad();
-        showToast(sd.error || sd.stage_text || "分軌失敗", true);
-        if (appState.role === "host") sendHostSync();
+        failCurrentSong(sd.error || sd.stage_text || "分軌失敗");
       } else {
         setLoad(sd.stage_text || "去人聲中", sd.progress || 25);
       }
@@ -1401,9 +1486,12 @@
       return;
     }
     await handleStatus(sepRes.data || { status: "running", progress: 15, stage_text: "去人聲中" });
+    if (myStartGen !== engine._loadGen || !stage.current || stage.current.video_id !== song.video_id) return;
+    clearInterval(stage.sepPollTimer);
     stage.sepPollTimer = setInterval(async () => {
-      if (!stage.current || stage.current.video_id !== song.video_id) {
+      if (myStartGen !== engine._loadGen || !stage.current || stage.current.video_id !== song.video_id) {
         clearInterval(stage.sepPollTimer);
+        stage.sepPollTimer = null;
         return;
       }
       const st = await apiJson(`/api/status/${song.video_id}?mode=pure`);
@@ -1628,13 +1716,15 @@
     container._fittedW = availW;
   }
 
+  const LANG_TAG_RE = /[\(\[（【]\s*(?:(?:國語?|国语?|粵語?|粤语?|普通話|普通话|廣東話|广东话|中文|英文|日文|韓文|韩文|閩南語?|闽南语?|台語|台语|國|国|粵|粤|中|英|日|韓|韩|cantonese|mandarin|english|japanese|korean)(?:\s*[/／・,&＆+＋]\s*(?:國語?|国语?|粵語?|粤语?|普通話|普通话|廣東話|广东话|中文|英文|日文|韓文|韩文|國|国|粵|粤|中|英|日|韓|韩|cantonese|mandarin|english|japanese|korean))*|rap|獨白|独白|念白|口白|和聲|和声|合聲|合声|間奏|间奏)\s*[\)\]）】]/gi;
+
   function buildLineDom(container, line) {
     container.textContent = "";
     container.style.transform = "";
     container._fittedW = 0;
     const spk = line.speaker || "male";
     container.className = `ktv-line spk-${spk}`;
-    const txt = String(line.text || "").trim();
+    const txt = String(line.text || "").replace(LANG_TAG_RE, " ").replace(/\s+/g, " ").trim();
     const baseEl = el("span", { className: "ktv-layer-base", textContent: txt });
     const fillEl = el("span", { className: "ktv-layer-fill", textContent: txt });
     container.appendChild(baseEl);
@@ -1686,42 +1776,50 @@
         $("scrubber").value = String(t);
         $("time-cur").textContent = fmtTime(t);
       }
-      if (stage.mvOn && engine.playing && performance.now() - stage.lastMvSyncAt > 2500) {
-        stage.lastMvSyncAt = performance.now();
-        syncMv("seekTo", [t, true]);
-      }
       const lines = stage.lyrics;
       if (stage.lyricsVisible && lines.length > 0) {
         const lt = t + stage.lyricsOffset;
-        let idx = 0;
-        for (let i = 0; i < lines.length; i++) {
-          if (lt >= lines[i].start - 0.15) idx = i;
-          else break;
-        }
-        const cur = lines[idx];
-        let topIdx, botIdx;
-        if (cur.duet_track === "lead" && idx + 1 < lines.length && lines[idx + 1].duet_track === "counter") {
-          topIdx = idx;
-          botIdx = idx + 1;
-        } else if (cur.duet_track === "counter" && idx > 0 && lines[idx - 1].duet_track === "lead") {
-          topIdx = idx - 1;
-          botIdx = idx;
-        } else {
-          const even = (idx % 2 === 0);
-          topIdx = even ? idx : (idx + 1 < lines.length ? idx + 1 : idx - 1);
-          botIdx = even ? (idx + 1 < lines.length ? idx + 1 : -1) : idx;
+        const firstLine = lines[0];
+        const lastLine = lines[lines.length - 1];
+        let topIdx = -1;
+        let botIdx = -1;
+        // Cleanly blank lyric stage during long intro (>5s before first line), outro (>3s after last line),
+        // or long silent interludes (>6.5s gap between adjacent lines)!
+        if (lt >= firstLine.start - 5.0 && lt <= lastLine.end + 3.0) {
+          let idx = 0;
+          for (let i = 0; i < lines.length; i++) {
+            if (lt >= lines[i].start - 0.15) idx = i;
+            else break;
+          }
+          const cur = lines[idx];
+          const nxt = idx + 1 < lines.length ? lines[idx + 1] : null;
+          const inLongInterlude = nxt && (nxt.start - cur.end > 6.5) && lt > cur.end + 1.5 && lt < nxt.start - 4.5;
+          if (!inLongInterlude) {
+            if (cur.duet_track === "lead" && nxt && nxt.duet_track === "counter") {
+              topIdx = idx;
+              botIdx = idx + 1;
+            } else if (cur.duet_track === "counter" && idx > 0 && lines[idx - 1].duet_track === "lead") {
+              topIdx = idx - 1;
+              botIdx = idx;
+            } else {
+              const even = (idx % 2 === 0);
+              const nextPreviewOk = nxt && (nxt.start - cur.end <= 6.5 || lt >= nxt.start - 4.5);
+              topIdx = even ? idx : (nextPreviewOk ? idx + 1 : -1);
+              botIdx = even ? (nextPreviewOk ? idx + 1 : -1) : idx;
+            }
+          }
         }
         const topEl = $("line-top");
         const botEl = $("line-bot");
         if (topIdx !== stage.renderedTopIdx) {
           stage.renderedTopIdx = topIdx;
           if (topIdx >= 0 && topIdx < lines.length) buildLineDom(topEl, lines[topIdx]);
-          else topEl.textContent = "";
+          else { topEl.textContent = ""; topEl._baseEl = null; topEl._fillEl = null; topEl._line = null; }
         }
         if (botIdx !== stage.renderedBotIdx) {
           stage.renderedBotIdx = botIdx;
           if (botIdx >= 0 && botIdx < lines.length) buildLineDom(botEl, lines[botIdx]);
-          else botEl.textContent = "";
+          else { botEl.textContent = ""; botEl._baseEl = null; botEl._fillEl = null; botEl._line = null; }
         }
         if (topIdx >= 0) paintLineProgress(topEl, lt);
         if (botIdx >= 0) paintLineProgress(botEl, lt);
@@ -1862,19 +1960,24 @@
       if (appState.role === "host") sendHostSync();
     });
 
-    // Scrubber (reset drag lock on pointercancel & blur so touch slide-off never freezes progress!)
+    // Scrubber (single-commit seek: avoids double-start click from pointerup + change, syncs Host immediately!)
     const scrub = $("scrubber");
+    let lastSeekCommitAt = 0;
     scrub.addEventListener("pointerdown", () => { stage.scrubberDragging = true; });
     scrub.addEventListener("pointercancel", () => { stage.scrubberDragging = false; });
     scrub.addEventListener("blur", () => { stage.scrubberDragging = false; });
     scrub.addEventListener("input", () => { $("time-cur").textContent = fmtTime(Number(scrub.value)); });
     const commitSeek = () => {
+      const nowMs = performance.now();
       stage.scrubberDragging = false;
+      if (nowMs - lastSeekCommitAt < 80) return;
+      lastSeekCommitAt = nowMs;
       const t = Number(scrub.value);
       if (engine.instBuf) {
         if (engine.playing) engine.startAt(t);
         else engine.offsetSec = t;
         syncMv("seekTo", [t, true]);
+        if (appState.role === "host") sendHostSync();
       }
     };
     scrub.addEventListener("change", commitSeek);
@@ -1904,9 +2007,18 @@
     });
 
     // Pitch + Transport
-    $("key-down").addEventListener("click", () => { engine.setSemitones(engine.semitones - 1); updateStageControls(); if (appState.role === "host") sendHostSync(); });
-    $("key-up").addEventListener("click", () => { engine.setSemitones(engine.semitones + 1); updateStageControls(); if (appState.role === "host") sendHostSync(); });
-    $("key-val").addEventListener("click", () => { engine.setSemitones(0); updateStageControls(); if (appState.role === "host") sendHostSync(); });
+    const applyStageKey = (nextKey) => {
+      if (nextKey !== 0 && !engine.workletLoaded && engine.ctx) {
+        showToast("需透過 HTTPS 連線先支援升降 Key", true);
+        return;
+      }
+      engine.setSemitones(nextKey);
+      updateStageControls();
+      if (appState.role === "host") sendHostSync();
+    };
+    $("key-down").addEventListener("click", () => applyStageKey(engine.semitones - 1));
+    $("key-up").addEventListener("click", () => applyStageKey(engine.semitones + 1));
+    $("key-val").addEventListener("click", () => applyStageKey(0));
 
     async function togglePlayPause() {
       if (!engine.instBuf) {
@@ -2041,10 +2153,27 @@
       closeRoomSheet();
     });
 
-    // Resume WS cleanly on phone wake
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && appState.role !== "solo" && !room.connected) {
-        connectRoomWs();
+    // Resume WS, iOS interrupted AudioContext & WakeLock cleanly on phone wake / tab return
+    document.addEventListener("visibilitychange", async () => {
+      if (!document.hidden) {
+        if (appState.role !== "solo" && !room.connected) {
+          connectRoomWs();
+        }
+        if (appState.role !== "guest" && engine.ctx && (engine.ctx.state === "suspended" || engine.ctx.state === "interrupted")) {
+          if (engine.playing && engine.instBuf) {
+            const ok = await engine.ensureContext();
+            if (ok) {
+              engine.startAt(engine.offsetSec);
+              updatePlayButtons();
+            } else {
+              stage.autoplayBlocked = true;
+              $("btn-unlock-audio").hidden = false;
+            }
+          }
+        }
+        if (appState.role !== "guest" && (engine.playing || appState.role === "host")) {
+          engine.syncWakeLock(true);
+        }
       }
     });
   }
@@ -2088,7 +2217,21 @@
     if (appState.role === "guest") {
       if (!appState.roomKey) {
         // Exchange 6-digit PIN for guest_key BEFORE runSearch so REQUIRE_AUTH=true NAS returns 200!
-        await joinRoomByPin(appState.roomCode);
+        const ok = await joinRoomByPin(appState.roomCode);
+        if (!ok) {
+          const badCode = appState.roomCode;
+          appState.role = "solo";
+          appState.roomCode = "";
+          try { if (location.pathname !== "/m") history.replaceState(null, "", "/m"); } catch (_e) {}
+          if (auth.required && !auth.authenticated) {
+            showAuthGate(`找不到 K 房 ${fmtRoomCode(badCode)} 或已關閉`);
+            return;
+          }
+          runSearch();
+          switchTab("search");
+          showToast(`找不到 K 房 ${fmtRoomCode(badCode)} 或已關閉`, true);
+          return;
+        }
       } else {
         connectRoomWs();
         runSearch();

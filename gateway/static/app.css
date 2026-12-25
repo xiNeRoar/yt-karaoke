@@ -672,18 +672,21 @@ button, input {
   -webkit-appearance: none;
   appearance: none;
   flex: 1;
-  height: 4px;
-  border-radius: 999px;
+  height: 24px;
+  padding: 10px 0;
   background: rgba(255, 255, 255, 0.22);
+  background-clip: content-box;
+  border-radius: 999px;
   outline: none;
   cursor: pointer;
+  touch-action: none;
 }
 
 .slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 15px;
-  height: 15px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   background: #ffffff;
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);

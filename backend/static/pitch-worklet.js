@@ -104,8 +104,12 @@ class KaraokePitchProcessor extends AudioWorkletProcessor {
       let p1 = p0 + 0.5;
       if (p1 >= 1.0) p1 -= 1.0;
 
-      const w0 = Math.sin(Math.PI * p0);
-      const w1 = Math.sin(Math.PI * p1);
+      // Constant-sum Hann window (sin^2(pi*p0) + sin^2(pi*(p0+0.5)) === 1.0 exactly):
+      // eliminates +3 dB coherent gain modulation & clipping on periodic vocals.
+      const s0 = Math.sin(Math.PI * p0);
+      const s1 = Math.sin(Math.PI * p1);
+      const w0 = s0 * s0;
+      const w1 = s1 * s1;
 
       const readPos0 = this.writePos - (minD + p0 * W);
       const readPos1 = this.writePos - (minD + p1 * W);

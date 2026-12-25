@@ -293,8 +293,22 @@ class GoogleDriveStorage:
             creationflags=CREATE_NO_WINDOW,
         )
         assert proc.stdout is not None
-        first_chunk = proc.stdout.read(65536)
-        if not first_chunk:
+        # Bounded 25s watchdog on initial Drive byte read so a stalled rclone cat NEVER hangs a worker thread forever!
+        timed_out = threading.Event()
+        def _kill_stalled():
+            timed_out.set()
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        watchdog = threading.Timer(25.0, _kill_stalled)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            first_chunk = proc.stdout.read(65536)
+        finally:
+            watchdog.cancel()
+        if not first_chunk or timed_out.is_set():
             try:
                 proc.stdout.close()
             except Exception:
@@ -307,6 +321,8 @@ class GoogleDriveStorage:
                     proc.kill()
                 except Exception:
                     pass
+            if timed_out.is_set():
+                raise TimeoutError(f"Drive audio stream timed out: {video_id}/{mode}/{stem}.mp3")
             raise FileNotFoundError(f"Empty or missing Drive audio stream: {video_id}/{mode}/{stem}.mp3")
 
         def _gen() -> Iterator[bytes]:
@@ -343,6 +359,7 @@ class GoogleDriveStorage:
         if not exe or not self.is_configured(force_refresh=True):
             return 0
 
+        scan_started_at = time.time()
         if not force_full_scan:
             try:
                 cat_raw = subprocess.check_output(
@@ -367,6 +384,10 @@ class GoogleDriveStorage:
                         clean_item["url"] = f"https://www.youtube.com/watch?v={vid_s}"
                         sanitized[k_s] = clean_item
                     with self._lock:
+                        # Preserve any concurrent uploads completed while _catalog.json was being fetched!
+                        for k_cur, v_cur in self._index.items():
+                            if k_cur not in sanitized and float(v_cur.get("created_at") or 0) >= (scan_started_at - 5.0):
+                                sanitized[k_cur] = v_cur
                         self._index = sanitized
                         self._save_index()
                         return len(self._index)
@@ -441,8 +462,11 @@ class GoogleDriveStorage:
                     "url": f"https://www.youtube.com/watch?v={vid}",
                 }
 
-        # Atomic swap inside lock (<0.1ms) and publish consolidated _catalog.json
+        # Merge-safe atomic swap inside lock (<0.1ms): preserve songs uploaded while full scan ran!
         with self._lock:
+            for k_cur, v_cur in self._index.items():
+                if k_cur not in new_index and float(v_cur.get("created_at") or 0) >= (scan_started_at - 5.0):
+                    new_index[k_cur] = v_cur
             self._index = new_index
             self._save_index()
             count = len(self._index)
@@ -460,12 +484,18 @@ class GoogleDriveStorage:
         if not exe:
             return 0
         target = f"{RCLONE_REMOTE}:{RCLONE_FOLDER}/{video_id}" + (f"/{mode}" if mode else "")
-        subprocess.run(
+        res = subprocess.run(
             [exe, "purge", target],
             capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             creationflags=CREATE_NO_WINDOW,
         )
+        err_low = (res.stderr or "").lower()
+        if res.returncode != 0 and "directory not found" not in err_low and "not found" not in err_low:
+            raise RuntimeError(f"rclone purge failed ({res.returncode}): {(res.stderr or '')[:180]}")
         removed = 0
         with self._lock:
             keys = [
@@ -484,12 +514,18 @@ class GoogleDriveStorage:
         exe = self.refresh_binary()
         if not exe:
             return 0
-        subprocess.run(
+        res = subprocess.run(
             [exe, "purge", f"{RCLONE_REMOTE}:{RCLONE_FOLDER}"],
             capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
             creationflags=CREATE_NO_WINDOW,
         )
+        err_low = (res.stderr or "").lower()
+        if res.returncode != 0 and "directory not found" not in err_low and "not found" not in err_low:
+            raise RuntimeError(f"rclone purge all failed ({res.returncode}): {(res.stderr or '')[:180]}")
         with self._lock:
             n = len(self._index)
             self._index = {}

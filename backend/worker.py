@@ -734,7 +734,7 @@ def main() -> int:
                     total_chunks = active_tqdm["total"]
                     done_chunks = active_tqdm["n"]
                     remaining_chunks = (total_chunks - done_chunks) if total_chunks > 0 else 999
-                    if (not args.force_hq) and remaining_chunks > 2:
+                    if (not args.force_hq) and args.device_mode != "gpu" and remaining_chunks > 2:
                         if dyn_state["gpu_chunks"] == 0 or (
                             dyn_state["consec_cpu_chunks"] >= 1
                             and (dyn_state["cpu_elapsed_sec"] >= 20.0 or dyn_state["consec_cpu_chunks"] >= 2)
