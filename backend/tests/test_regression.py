@@ -4313,6 +4313,18 @@ def test_live_activity_telemetry_and_tray_dashboard() -> None:
     ):
         assert marker in tray_src, f"Missing revamped TrayApp feature: {marker}"
 
+    # 4) Qwen3-ASR + HK Cantonese free-ASR invariants (CJK Ext-A spacing, adaptive VRAM tiers & bidirectional rescue guard)
+    import lyrics_worker as lw_q
+    assert lw_q._join_aligned_tokens([
+        {"word": "我"}, {"word": "準"}, {"word": "備"}, {"word": "入"}, {"word": "㗎"}, {"word": "喇"}
+    ]) == "我準備入㗎喇", "CJK Extension-A char '㗎' must join tightly without spaces!"
+    assert lw_q._join_aligned_tokens([
+        {"word": "好"}, {"word": "撚"}, {"word": "firm"}
+    ]) == "好撚 firm"
+    lw_text = (ROOT / "backend" / "lyrics_worker.py").read_text(encoding="utf-8")
+    for tok in ("Qwen/Qwen3-ASR-1.7B", "koelony/Qwen3-ASR-1.7B-Cantonese-HK", "koelony/Qwen3-ASR-0.6B-Cantonese-HK", "asr_cjk_ratio"):
+        assert tok in lw_text, f"Missing Qwen3-ASR / phrase-rescue invariant: {tok}"
+
     print("[PASS] Live Activity Telemetry APIs & Revamped Studio TrayApp Invariants")
 
 

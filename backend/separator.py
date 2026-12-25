@@ -405,6 +405,8 @@ class KaraokeSeparatorManager:
                     "youtube_sub_ctc", "lrclib_ctc_align",
                     "ctc_forced_align", "live_ctc_align", "mashup_ctc_align",
                     "ctc_phrase_rescue_align", "whisper_ctc_ai",
+                    "qwen3_cantonese_hk_ctc_ai", "qwen3_cantonese_hk_ai",
+                    "qwen3_asr_ctc_ai", "qwen3_asr_ai",
                 }
                 if cur_src not in keep_sources:
                     self.start_lyrics_generation(
