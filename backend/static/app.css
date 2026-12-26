@@ -225,6 +225,29 @@ button, input {
 .view-stage {
   padding: 0;
   gap: 0;
+  min-height: 0;
+}
+
+/* Lock app shell height on Stage tab so Waterfall Lyrics scroll cleanly inside #lyrics-stage while dock stays pinned */
+body.stage-tab-active .app-shell {
+  height: 100dvh;
+  overflow: hidden;
+}
+
+body.stage-tab-active .view-stage {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+@media (max-height: 460px) {
+  body.stage-tab-active .app-shell {
+    height: auto;
+    overflow: visible;
+  }
+  body.stage-tab-active .view-stage {
+    overflow: visible;
+  }
 }
 
 /* Search */
@@ -407,12 +430,22 @@ button, input {
 /* ==================== STAGE (SOLO + TV HOST) ==================== */
 .stage-canvas {
   position: relative;
-  flex: 1;
+  flex: 1 1 0;
   display: flex;
   flex-direction: column;
-  min-height: calc(100dvh - 54px - var(--nav-h) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  min-height: 0;
+  height: 100%;
   background: #0a0a0e;
   overflow: hidden;
+}
+
+.stage-head,
+.tune-bar,
+.mv-wrap,
+.stage-loading,
+.scrubber-row,
+.stage-dock {
+  flex-shrink: 0;
 }
 
 .stage-ambient {
@@ -572,18 +605,154 @@ button, input {
   transition: width 0.25s linear;
 }
 
-/* HK KTV 2-Layer clip-path Lyrics */
+/* HK KTV 2-Layer clip-path Lyrics (TV) + Spotify Waterfall Lyrics (Mobile) */
 .lyrics-stage {
-  flex: 1;
+  flex: 1 1 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   padding: 18px 16px;
-  min-height: 190px;
+  min-height: 0;
   user-select: none;
   -webkit-user-select: none;
   overflow: hidden;
+}
+
+.lyrics-stage.wf-active {
+  padding: 0;
+  align-items: stretch;
+  justify-content: stretch;
+}
+
+.lyrics-waterfall {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 13%, #000 84%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 13%, #000 84%, transparent 100%);
+}
+
+.lyrics-waterfall::-webkit-scrollbar {
+  display: none;
+}
+
+.wf-list {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: clamp(86px, 22dvh, 185px) 22px clamp(150px, 44dvh, 330px);
+}
+
+.wf-line {
+  --wf-fill: #ffffff;
+  position: relative;
+  text-align: left;
+  width: 95.5%;
+  font-size: clamp(20px, 5.4vw, 24px);
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: 0.015em;
+  color: rgba(255, 255, 255, 0.34);
+  cursor: pointer;
+  padding: 2px 0;
+  transform-origin: left center;
+  transition: color 0.28s ease, opacity 0.28s ease, transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.wf-list.has-duet .wf-line {
+  padding-left: 16px;
+}
+
+.wf-list.has-duet .wf-line::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.56em;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--wf-fill);
+  opacity: 0.45;
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
+.wf-list.has-duet .wf-line.spk-male { --wf-fill: #64b5ff; }
+.wf-list.has-duet .wf-line.spk-female { --wf-fill: #ff85bc; }
+.wf-list.has-duet .wf-line.spk-all { --wf-fill: #ffe066; }
+
+.wf-line.is-past {
+  color: rgba(255, 255, 255, 0.22);
+}
+
+.wf-list.has-duet .wf-line.is-past::before {
+  opacity: 0.16;
+}
+
+.wf-line.is-upcoming {
+  color: rgba(255, 255, 255, 0.38);
+}
+
+.wf-line.is-next {
+  color: rgba(255, 255, 255, 0.58);
+}
+
+.wf-list.has-duet .wf-line.is-next::before {
+  opacity: 0.72;
+}
+
+.wf-line.is-active {
+  font-weight: 800;
+  color: rgba(255, 255, 255, 0.34);
+  transform: scale(1.045);
+  text-shadow: 0 2px 18px rgba(0, 0, 0, 0.65);
+}
+
+.wf-list.has-duet .wf-line.is-active::before {
+  opacity: 1;
+  transform: scale(1.3);
+  box-shadow: 0 0 10px var(--wf-fill);
+}
+
+.wf-line.is-counter {
+  margin-left: 12px;
+  font-size: clamp(18px, 4.8vw, 21px);
+  opacity: 0.94;
+}
+
+.wf-word {
+  color: inherit;
+}
+
+.wf-line.is-active .wf-word.w-pending {
+  color: rgba(255, 255, 255, 0.34);
+}
+
+.wf-line.is-active .wf-word.w-done {
+  color: var(--wf-fill);
+  text-shadow: 0 0 18px rgba(255, 255, 255, 0.22), 0 2px 12px rgba(0, 0, 0, 0.72);
+}
+
+.wf-line.is-active .wf-word.w-cur {
+  background: linear-gradient(90deg, var(--wf-fill) var(--wp, 0%), rgba(255, 255, 255, 0.34) var(--wp, 0%));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  text-shadow: none;
+}
+
+.wf-line:active {
+  opacity: 0.72;
 }
 
 .stage-empty {
@@ -1224,15 +1393,23 @@ body.tv-mode .stage-title {
 }
 
 body.tv-mode .stage-canvas {
+  height: 100dvh;
   min-height: 100dvh;
+}
+
+body.tv-mode .lyrics-waterfall {
+  display: none !important;
 }
 
 body.tv-mode .ktv-line {
   font-size: clamp(36px, 5.4vw, 84px);
 }
 
-body.tv-mode .lyrics-stage {
+body.tv-mode .lyrics-stage,
+body.tv-mode .lyrics-stage.wf-active {
   padding: 40px 6%;
+  align-items: center;
+  justify-content: center;
 }
 
 .tv-standby {

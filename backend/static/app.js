@@ -471,6 +471,12 @@
     lastMvSyncAt: 0,
     renderedTopIdx: -1,
     renderedBotIdx: -1,
+    wfNodes: [],
+    wfActiveIdx: -1,
+    wfCounterIdx: -1,
+    wfNextIdx: -1,
+    wfFocusIdx: -1,
+    wfManualUntil: 0,
     scrubberDragging: false,
     sepPollTimer: null,
     lyricsPollTimer: null,
@@ -925,18 +931,29 @@
     const hasSong = !!stage.current;
     const showStandby = appState.tvFullscreen && appState.role === "host" && !hasSong;
     const showCorner = appState.tvFullscreen && appState.role === "host" && hasSong;
+    const hasLyrics = stage.lyrics.length > 0;
+    const useWaterfall = !appState.tvFullscreen && hasSong && stage.lyricsVisible && hasLyrics;
+    const useDual = appState.tvFullscreen && hasSong && stage.lyricsVisible;
     $("tv-standby").hidden = !showStandby;
     $("stage-empty").hidden = hasSong || showStandby;
-    $("lyrics-dual").hidden = !hasSong || !stage.lyricsVisible;
+    $("lyrics-dual").hidden = !useDual;
+    const wfEl = $("lyrics-waterfall");
+    if (wfEl) wfEl.hidden = !useWaterfall;
+    const lyrStage = $("lyrics-stage");
+    if (lyrStage) lyrStage.classList.toggle("wf-active", useWaterfall);
     $("tv-corner").hidden = !showCorner;
     // Always provide a visible exit button in fullscreen whenever tv-corner is NOT already showing one!
     const floatExit = $("btn-tv-exit-float");
     if (floatExit) floatExit.hidden = !(appState.tvFullscreen && !showCorner);
     const lyrStat = $("stage-lyrics-status");
     if (lyrStat) {
-      const showStat = hasSong && stage.lyricsVisible && stage.lyrics.length === 0 && !!stage.lyricsStatusText;
+      const showStat = hasSong && stage.lyricsVisible && !hasLyrics && !!stage.lyricsStatusText;
       lyrStat.hidden = !showStat;
       if (showStat) lyrStat.textContent = stage.lyricsStatusText;
+    }
+    if (useWaterfall && stage.wfNodes.length > 0) {
+      // Force smooth re-center on next frame when returning from TV fullscreen or another tab
+      stage.wfActiveIdx = -2;
     }
   }
 
@@ -1025,8 +1042,10 @@
   function switchTab(tab) {
     appState.activeTab = tab;
     const isGuest = appState.role === "guest";
+    const onStage = (tab === "stage" && !isGuest);
+    document.body.classList.toggle("stage-tab-active", onStage);
     $("view-search").hidden = tab !== "search";
-    $("view-stage").hidden = !(tab === "stage" && !isGuest);
+    $("view-stage").hidden = !onStage;
     $("view-remote").hidden = !(tab === "stage" && isGuest);
     $("view-queue").hidden = tab !== "queue";
 
@@ -1036,6 +1055,9 @@
 
     if (tab === "queue") renderQueueView();
     if (tab === "stage" && isGuest) renderGuestRemote();
+    if (onStage && !appState.tvFullscreen && stage.wfNodes.length > 0) {
+      stage.wfActiveIdx = -2;
+    }
     updateChrome();
   }
 
@@ -1392,6 +1414,7 @@
     stage.autoplayBlocked = false;
     stage.renderedTopIdx = -1;
     stage.renderedBotIdx = -1;
+    clearWaterfallLyrics();
     $("line-top").textContent = "";
     $("line-bot").textContent = "";
     $("stage-title").textContent = song.title || song.video_id;
@@ -1506,6 +1529,7 @@
       stage.lyrics = [];
       stage.renderedTopIdx = -1;
       stage.renderedBotIdx = -1;
+      clearWaterfallLyrics();
       $("line-top").textContent = "";
       $("line-bot").textContent = "";
     }
@@ -1522,6 +1546,7 @@
         stage.lyricsStatusText = "";
         stage.renderedTopIdx = -1;
         stage.renderedBotIdx = -1;
+        buildWaterfallLyrics(stage.lyrics);
         updateStageEmptyAndStandby();
       } else if (d && d.status === "error") {
         clearInterval(stage.lyricsPollTimer);
@@ -1757,6 +1782,320 @@
     container._fillEl.style.clipPath = fillClip;
   }
 
+  function clearWaterfallLyrics() {
+    stage.wfNodes = [];
+    stage.wfActiveIdx = -1;
+    stage.wfCounterIdx = -1;
+    stage.wfNextIdx = -1;
+    stage.wfFocusIdx = -1;
+    stage.wfManualUntil = 0;
+    const wfList = $("wf-list");
+    if (wfList) {
+      wfList.textContent = "";
+      wfList.classList.remove("has-duet");
+    }
+    const wfEl = $("lyrics-waterfall");
+    if (wfEl) wfEl.scrollTop = 0;
+  }
+
+  function cleanLyricText(raw) {
+    return String(raw || "").replace(LANG_TAG_RE, " ").replace(/\s+/g, " ").trim();
+  }
+
+  function visualWeight(s) {
+    let u = 0;
+    for (const ch of String(s || "")) {
+      if (/\s/.test(ch)) u += 0.35;
+      else if (/[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]/.test(ch)) u += 1.0;
+      else u += 0.56;
+    }
+    return Math.max(0.4, u);
+  }
+
+  function needsWordGap(a, b) {
+    if (!a || !b) return false;
+    const lastA = a[a.length - 1];
+    const firstB = b[0];
+    const aCjk = /[\u4e00-\u9fff\u3040-\u30ff]/.test(lastA);
+    const bCjk = /[\u4e00-\u9fff\u3040-\u30ff]/.test(firstB);
+    return !(aCjk && bCjk);
+  }
+
+  function extractLineTokens(line) {
+    const cleanTxt = cleanLyricText(line.text || "");
+    const start = Number(line.start || 0);
+    const end = Math.max(start + 0.2, Number(line.end || start + 3));
+    const rawWords = Array.isArray(line.words) ? line.words : [];
+    const cleanedWords = [];
+    for (const w of rawWords) {
+      const wt = cleanLyricText(w.word || "");
+      if (!wt) continue;
+      const ws = Number(w.start !== undefined ? w.start : start);
+      const we = Math.max(ws + 0.02, Math.min(end, Number(w.end !== undefined ? w.end : ws + 0.08)));
+      cleanedWords.push({ text: wt, start: ws, end: we });
+    }
+    if (cleanedWords.length > 0) {
+      // Verify cleaned words did not lose the line text due to stale/partial word arrays
+      const joinedW = cleanedWords.map((x) => x.text).join("").replace(/\s+/g, "").toLowerCase();
+      const joinedT = cleanTxt.replace(/\s+/g, "").toLowerCase();
+      if (!joinedT || joinedW.length >= Math.max(1, Math.floor(joinedT.length * 0.5))) {
+        return cleanedWords;
+      }
+    }
+    // Fallback: tokenize cleanTxt into CJK characters / Latin words with visual-weight timing
+    const parts = cleanTxt.match(/[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]|[^\s\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+/g) || (cleanTxt ? [cleanTxt] : []);
+    if (parts.length === 0) return [];
+    const weights = parts.map(visualWeight);
+    const totalW = weights.reduce((a, b) => a + b, 0) || 1;
+    const dur = Math.max(0.2, end - start);
+    let acc = 0;
+    return parts.map((p, i) => {
+      const ws = start + (acc / totalW) * dur;
+      acc += weights[i];
+      const we = start + (acc / totalW) * dur;
+      return { text: p, start: ws, end: Math.max(ws + 0.02, we) };
+    });
+  }
+
+  function seekToLyricTime(lyricStart) {
+    if (!engine.instBuf) return;
+    const target = Math.max(0, Math.min(engine.duration || lyricStart, Number(lyricStart || 0) - stage.lyricsOffset));
+    stage.wfManualUntil = 0;
+    if (engine.playing) {
+      engine.startAt(target);
+    } else {
+      engine.offsetSec = target;
+    }
+    $("scrubber").value = String(target);
+    $("time-cur").textContent = fmtTime(target);
+    syncMv("seekTo", [target, true]);
+    if (appState.role === "host") sendHostSync();
+  }
+
+  function buildWaterfallLyrics(lines) {
+    clearWaterfallLyrics();
+    const wfList = $("wf-list");
+    if (!wfList || !Array.isArray(lines) || lines.length === 0) return;
+
+    const hasDuet = lines.some((l) => l && (l.speaker === "female" || l.speaker === "all"));
+    wfList.classList.toggle("has-duet", hasDuet);
+
+    const frag = document.createDocumentFragment();
+    const nodes = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const tokens = extractLineTokens(line);
+      const spk = line.speaker || "male";
+      const lineEl = document.createElement("div");
+      lineEl.className = `wf-line spk-${spk} is-upcoming`;
+      lineEl.dataset.idx = String(i);
+      if (line.duet_track === "counter") lineEl.classList.add("is-counter");
+
+      const wordEls = [];
+      const cleanLine = cleanLyricText(line.text || "");
+      let scanPos = 0;
+      for (let j = 0; j < tokens.length; j++) {
+        const tokTxt = tokens[j].text;
+        let hadOrigSpace = false;
+        if (cleanLine) {
+          const foundAt = cleanLine.indexOf(tokTxt, scanPos);
+          if (foundAt >= scanPos) {
+            if (j > 0 && /\s/.test(cleanLine.slice(scanPos, foundAt))) {
+              hadOrigSpace = true;
+            }
+            scanPos = foundAt + tokTxt.length;
+          }
+        }
+        if (j > 0 && (hadOrigSpace || needsWordGap(tokens[j - 1].text, tokTxt))) {
+          lineEl.appendChild(document.createTextNode(" "));
+        }
+        const sp = document.createElement("span");
+        sp.className = "wf-word";
+        sp.textContent = tokTxt;
+        lineEl.appendChild(sp);
+        wordEls.push({
+          el: sp,
+          start: tokens[j].start,
+          end: tokens[j].end,
+          state: "",
+          pct: -1,
+        });
+      }
+
+      lineEl.addEventListener("click", () => {
+        seekToLyricTime(line.start);
+      });
+
+      frag.appendChild(lineEl);
+      nodes.push({
+        el: lineEl,
+        line,
+        words: wordEls,
+        roleCls: "is-upcoming",
+      });
+    }
+    wfList.appendChild(frag);
+    stage.wfNodes = nodes;
+    stage.wfActiveIdx = -2;
+  }
+
+  function paintWaterfallWords(node, lt) {
+    if (!node || !node.words) return;
+    for (let i = 0; i < node.words.length; i++) {
+      const w = node.words[i];
+      if (lt >= w.end) {
+        if (w.state !== "done") {
+          w.el.className = "wf-word w-done";
+          w.el.style.removeProperty("--wp");
+          w.state = "done";
+          w.pct = 100;
+        }
+      } else if (lt < w.start) {
+        if (w.state !== "pending") {
+          w.el.className = "wf-word w-pending";
+          w.el.style.removeProperty("--wp");
+          w.state = "pending";
+          w.pct = 0;
+        }
+      } else {
+        const rawPct = Math.max(0, Math.min(100, ((lt - w.start) / Math.max(0.015, w.end - w.start)) * 100));
+        const qPct = Math.round(rawPct * 2) / 2; // 0.5% quantization avoids redundant style recalcs
+        if (w.state !== "cur") {
+          w.el.className = "wf-word w-cur";
+          w.state = "cur";
+        }
+        if (qPct !== w.pct) {
+          w.el.style.setProperty("--wp", `${qPct}%`);
+          w.pct = qPct;
+        }
+      }
+    }
+  }
+
+  function resetWaterfallWords(node) {
+    if (!node || !node.words) return;
+    for (let i = 0; i < node.words.length; i++) {
+      const w = node.words[i];
+      if (w.state !== "") {
+        w.el.className = "wf-word";
+        w.el.style.removeProperty("--wp");
+        w.state = "";
+        w.pct = -1;
+      }
+    }
+  }
+
+  function scrollWaterfallToNode(idx, instant = false) {
+    const wf = $("lyrics-waterfall");
+    if (!wf || wf.hidden || idx < 0 || idx >= stage.wfNodes.length) return;
+    if (!instant && performance.now() < stage.wfManualUntil) return;
+    const targetEl = stage.wfNodes[idx].el;
+    if (!targetEl || wf.clientHeight < 40) return;
+    const rawTop = targetEl.offsetTop - wf.clientHeight * 0.35 + targetEl.offsetHeight * 0.5;
+    const maxTop = Math.max(0, wf.scrollHeight - wf.clientHeight);
+    const clamped = Math.max(0, Math.min(maxTop, rawTop));
+    if (Math.abs(wf.scrollTop - clamped) < 2) return;
+    try {
+      wf.scrollTo({ top: clamped, behavior: instant ? "auto" : "smooth" });
+    } catch (_e) {
+      wf.scrollTop = clamped;
+    }
+  }
+
+  function renderWaterfallFrame(lt) {
+    const nodes = stage.wfNodes;
+    const lines = stage.lyrics;
+    if (!nodes || nodes.length === 0 || nodes.length !== lines.length) return;
+
+    let activeIdx = -1;
+    let counterIdx = -1;
+    let nextIdx = -1;
+    let focusIdx = 0;
+
+    if (lt < lines[0].start - 0.15) {
+      // Pre-intro: highlight line 0 as ready/next at top sweet spot
+      nextIdx = 0;
+      focusIdx = 0;
+    } else {
+      let idx = 0;
+      for (let i = 0; i < lines.length; i++) {
+        if (lt >= lines[i].start - 0.15) idx = i;
+        else break;
+      }
+      const cur = lines[idx];
+      const nxt = idx + 1 < lines.length ? lines[idx + 1] : null;
+      const inLongInterlude = nxt && (nxt.start - cur.end > 6.5) && lt > cur.end + 1.5;
+
+      if (inLongInterlude) {
+        activeIdx = -1;
+        nextIdx = idx + 1;
+        focusIdx = lt >= nxt.start - 4.0 ? (idx + 1) : idx;
+      } else if (cur.duet_track === "lead" && nxt && nxt.duet_track === "counter") {
+        activeIdx = idx;
+        counterIdx = idx + 1;
+        nextIdx = idx + 2 < lines.length ? idx + 2 : -1;
+        focusIdx = idx;
+      } else if (cur.duet_track === "counter" && idx > 0 && lines[idx - 1].duet_track === "lead") {
+        activeIdx = idx - 1;
+        counterIdx = idx;
+        nextIdx = idx + 1 < lines.length ? idx + 1 : -1;
+        focusIdx = idx - 1;
+      } else if (lt > cur.end + 2.5 && !nxt) {
+        // Outro after final line
+        activeIdx = -1;
+        focusIdx = idx;
+      } else {
+        activeIdx = idx;
+        nextIdx = idx + 1 < lines.length ? idx + 1 : -1;
+        focusIdx = idx;
+      }
+    }
+
+    const stateChanged = (
+      activeIdx !== stage.wfActiveIdx ||
+      counterIdx !== stage.wfCounterIdx ||
+      nextIdx !== stage.wfNextIdx ||
+      focusIdx !== stage.wfFocusIdx
+    );
+
+    if (stateChanged) {
+      const wasInitial = (stage.wfActiveIdx === -2);
+      stage.wfActiveIdx = activeIdx;
+      stage.wfCounterIdx = counterIdx;
+      stage.wfNextIdx = nextIdx;
+      stage.wfFocusIdx = focusIdx;
+
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        let wantCls = "is-upcoming";
+        if (i === activeIdx || i === counterIdx) {
+          wantCls = "is-active";
+        } else if (i === nextIdx) {
+          wantCls = "is-next";
+        } else if (
+          (activeIdx >= 0 && i < activeIdx) ||
+          (activeIdx < 0 && nextIdx >= 0 && i < nextIdx) ||
+          (activeIdx < 0 && nextIdx < 0)
+        ) {
+          wantCls = "is-past";
+        }
+
+        if (n.roleCls !== wantCls) {
+          n.el.classList.remove("is-past", "is-upcoming", "is-next", "is-active");
+          n.el.classList.add(wantCls);
+          if (n.roleCls === "is-active" && wantCls !== "is-active") {
+            resetWaterfallWords(n);
+          }
+          n.roleCls = wantCls;
+        }
+      }
+      scrollWaterfallToNode(focusIdx, wasInitial);
+    }
+
+    if (activeIdx >= 0) paintWaterfallWords(nodes[activeIdx], lt);
+    if (counterIdx >= 0) paintWaterfallWords(nodes[counterIdx], lt);
+  }
+
   function renderFrame() {
     if (appState.role === "guest" && appState.activeTab === "stage" && room.snapshot && room.snapshot.current) {
       const p = room.snapshot.player || {};
@@ -1779,50 +2118,54 @@
       const lines = stage.lyrics;
       if (stage.lyricsVisible && lines.length > 0) {
         const lt = t + stage.lyricsOffset;
-        const firstLine = lines[0];
-        const lastLine = lines[lines.length - 1];
-        let topIdx = -1;
-        let botIdx = -1;
-        // Cleanly blank lyric stage during long intro (>5s before first line), outro (>3s after last line),
-        // or long silent interludes (>6.5s gap between adjacent lines)!
-        if (lt >= firstLine.start - 5.0 && lt <= lastLine.end + 3.0) {
-          let idx = 0;
-          for (let i = 0; i < lines.length; i++) {
-            if (lt >= lines[i].start - 0.15) idx = i;
-            else break;
-          }
-          const cur = lines[idx];
-          const nxt = idx + 1 < lines.length ? lines[idx + 1] : null;
-          const inLongInterlude = nxt && (nxt.start - cur.end > 6.5) && lt > cur.end + 1.5 && lt < nxt.start - 4.5;
-          if (!inLongInterlude) {
-            if (cur.duet_track === "lead" && nxt && nxt.duet_track === "counter") {
-              topIdx = idx;
-              botIdx = idx + 1;
-            } else if (cur.duet_track === "counter" && idx > 0 && lines[idx - 1].duet_track === "lead") {
-              topIdx = idx - 1;
-              botIdx = idx;
-            } else {
-              const even = (idx % 2 === 0);
-              const nextPreviewOk = nxt && (nxt.start - cur.end <= 6.5 || lt >= nxt.start - 4.5);
-              topIdx = even ? idx : (nextPreviewOk ? idx + 1 : -1);
-              botIdx = even ? (nextPreviewOk ? idx + 1 : -1) : idx;
+        if (!appState.tvFullscreen) {
+          renderWaterfallFrame(lt);
+        } else {
+          const firstLine = lines[0];
+          const lastLine = lines[lines.length - 1];
+          let topIdx = -1;
+          let botIdx = -1;
+          // Cleanly blank lyric stage during long intro (>5s before first line), outro (>3s after last line),
+          // or long silent interludes (>6.5s gap between adjacent lines)!
+          if (lt >= firstLine.start - 5.0 && lt <= lastLine.end + 3.0) {
+            let idx = 0;
+            for (let i = 0; i < lines.length; i++) {
+              if (lt >= lines[i].start - 0.15) idx = i;
+              else break;
+            }
+            const cur = lines[idx];
+            const nxt = idx + 1 < lines.length ? lines[idx + 1] : null;
+            const inLongInterlude = nxt && (nxt.start - cur.end > 6.5) && lt > cur.end + 1.5 && lt < nxt.start - 4.5;
+            if (!inLongInterlude) {
+              if (cur.duet_track === "lead" && nxt && nxt.duet_track === "counter") {
+                topIdx = idx;
+                botIdx = idx + 1;
+              } else if (cur.duet_track === "counter" && idx > 0 && lines[idx - 1].duet_track === "lead") {
+                topIdx = idx - 1;
+                botIdx = idx;
+              } else {
+                const even = (idx % 2 === 0);
+                const nextPreviewOk = nxt && (nxt.start - cur.end <= 6.5 || lt >= nxt.start - 4.5);
+                topIdx = even ? idx : (nextPreviewOk ? idx + 1 : -1);
+                botIdx = even ? (nextPreviewOk ? idx + 1 : -1) : idx;
+              }
             }
           }
+          const topEl = $("line-top");
+          const botEl = $("line-bot");
+          if (topIdx !== stage.renderedTopIdx) {
+            stage.renderedTopIdx = topIdx;
+            if (topIdx >= 0 && topIdx < lines.length) buildLineDom(topEl, lines[topIdx]);
+            else { topEl.textContent = ""; topEl._baseEl = null; topEl._fillEl = null; topEl._line = null; }
+          }
+          if (botIdx !== stage.renderedBotIdx) {
+            stage.renderedBotIdx = botIdx;
+            if (botIdx >= 0 && botIdx < lines.length) buildLineDom(botEl, lines[botIdx]);
+            else { botEl.textContent = ""; botEl._baseEl = null; botEl._fillEl = null; botEl._line = null; }
+          }
+          if (topIdx >= 0) paintLineProgress(topEl, lt);
+          if (botIdx >= 0) paintLineProgress(botEl, lt);
         }
-        const topEl = $("line-top");
-        const botEl = $("line-bot");
-        if (topIdx !== stage.renderedTopIdx) {
-          stage.renderedTopIdx = topIdx;
-          if (topIdx >= 0 && topIdx < lines.length) buildLineDom(topEl, lines[topIdx]);
-          else { topEl.textContent = ""; topEl._baseEl = null; topEl._fillEl = null; topEl._line = null; }
-        }
-        if (botIdx !== stage.renderedBotIdx) {
-          stage.renderedBotIdx = botIdx;
-          if (botIdx >= 0 && botIdx < lines.length) buildLineDom(botEl, lines[botIdx]);
-          else { botEl.textContent = ""; botEl._baseEl = null; botEl._fillEl = null; botEl._line = null; }
-        }
-        if (topIdx >= 0) paintLineProgress(topEl, lt);
-        if (botIdx >= 0) paintLineProgress(botEl, lt);
       }
     }
     requestAnimationFrame(renderFrame);
@@ -1950,6 +2293,15 @@
       if (stage.current) loadLyrics(stage.current.video_id, true);
     });
 
+    // Waterfall manual scroll yield: never fight the user's thumb while browsing lyrics
+    const wfBox = $("lyrics-waterfall");
+    if (wfBox) {
+      const pauseWfAutoScroll = () => { stage.wfManualUntil = performance.now() + 4000; };
+      wfBox.addEventListener("touchstart", pauseWfAutoScroll, { passive: true });
+      wfBox.addEventListener("touchmove", pauseWfAutoScroll, { passive: true });
+      wfBox.addEventListener("wheel", pauseWfAutoScroll, { passive: true });
+    }
+
     // Audio unlock button (TV autoplay policy fallback)
     $("btn-unlock-audio").addEventListener("click", async () => {
       await engine.ensureContext();
@@ -1974,6 +2326,8 @@
       lastSeekCommitAt = nowMs;
       const t = Number(scrub.value);
       if (engine.instBuf) {
+        stage.wfManualUntil = 0;
+        stage.wfActiveIdx = -2;
         if (engine.playing) engine.startAt(t);
         else engine.offsetSec = t;
         syncMv("seekTo", [t, true]);
@@ -2042,6 +2396,8 @@
     $("btn-replay").addEventListener("click", async () => {
       if (!engine.instBuf) return;
       await engine.ensureContext();
+      stage.wfManualUntil = 0;
+      stage.wfActiveIdx = -2;
       engine.startAt(0);
       syncMv("seekTo", [0, true]);
       syncMv("playVideo");
