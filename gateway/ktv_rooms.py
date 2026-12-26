@@ -315,23 +315,37 @@ def _extract_yt_initial_data(html_text: str) -> Optional[dict]:
         return None
 
 
+def _yt_text(obj: Any) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    st = obj.get("simpleText")
+    if isinstance(st, str) and st.strip():
+        return st.strip()
+    runs = obj.get("runs")
+    if isinstance(runs, list):
+        return "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict)).strip()
+    return ""
+
+
 def _walk_video_renderers(node: Any, out: list[dict], limit: int) -> None:
     if len(out) >= limit:
         return
     if isinstance(node, dict):
-        vr = node.get("videoRenderer")
+        vr = (
+            node.get("videoRenderer")
+            or node.get("compactVideoRenderer")
+            or node.get("gridVideoRenderer")
+        )
         if isinstance(vr, dict):
             vid = str(vr.get("videoId") or "")
             if VIDEO_ID_RE.match(vid):
-                title_runs = ((vr.get("title") or {}).get("runs") or [])
-                title = "".join(str(r.get("text") or "") for r in title_runs).strip()
-                owner_runs = (
-                    ((vr.get("ownerText") or {}).get("runs") or [])
-                    or ((vr.get("longBylineText") or {}).get("runs") or [])
-                    or ((vr.get("shortBylineText") or {}).get("runs") or [])
+                title = _yt_text(vr.get("title"))
+                channel = (
+                    _yt_text(vr.get("ownerText"))
+                    or _yt_text(vr.get("longBylineText"))
+                    or _yt_text(vr.get("shortBylineText"))
                 )
-                channel = "".join(str(r.get("text") or "") for r in owner_runs).strip()
-                dur_txt = str(((vr.get("lengthText") or {}).get("simpleText") or "")).strip()
+                dur_txt = _yt_text(vr.get("lengthText"))
                 dur_sec = _parse_duration_text(dur_txt)
                 if title and dur_sec >= 30:
                     out.append({
@@ -388,8 +402,115 @@ def _fetch_youtube_oembed(video_id: str) -> Optional[dict]:
     return None
 
 
+_YT_CONSENT_COOKIE = "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg"
+_YT_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _dedup_video_items(raw_vids: list[dict], max_results: int) -> list[dict]:
+    results: list[dict] = []
+    seen: set[str] = set()
+    for item in raw_vids:
+        vid = item.get("video_id") or ""
+        if vid and vid not in seen:
+            seen.add(vid)
+            results.append(item)
+            if len(results) >= max_results:
+                break
+    return results
+
+
+def _fetch_youtube_innertube_search(q_norm: str, max_results: int) -> list[dict]:
+    """Layer 1: YouTube InnerTube JSON API — compact (~300KB), immune to EU/NAS HTML consent redirects."""
+    payload = {
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00",
+                "hl": "zh-HK",
+                "gl": "HK",
+            }
+        },
+        "query": q_norm,
+    }
+    headers = {
+        "User-Agent": _YT_BROWSER_UA,
+        "Accept-Language": "zh-HK,zh-TW;q=0.9,en;q=0.8",
+        "Origin": "https://www.youtube.com",
+        "Referer": "https://www.youtube.com/",
+        "Cookie": _YT_CONSENT_COOKIE,
+    }
+    chunks: list[bytes] = []
+    total_b = 0
+    with _YT_HTTP_CLIENT.stream(
+        "POST",
+        "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+        json=payload,
+        headers=headers,
+    ) as r:
+        if r.status_code != 200:
+            return []
+        for ch in r.iter_bytes(65536):
+            total_b += len(ch)
+            if total_b > SEARCH_MAX_BODY_BYTES:
+                break
+            chunks.append(ch)
+    if not chunks:
+        return []
+    data = json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
+    if not isinstance(data, dict):
+        return []
+    raw_vids: list[dict] = []
+    _walk_video_renderers(data, raw_vids, max_results * 2)
+    return _dedup_video_items(raw_vids, max_results)
+
+
+def _fetch_youtube_html_search(q_norm: str, max_results: int) -> list[dict]:
+    """Layer 2 fallback: public /results HTML with SOCS consent cookie and same-host redirect safety."""
+    url = f"https://www.youtube.com/results?search_query={quote_plus(q_norm)}&hl=zh-HK&gl=HK"
+    headers = {
+        "User-Agent": _YT_BROWSER_UA,
+        "Accept-Language": "zh-HK,zh-TW;q=0.9,en;q=0.8",
+        "Cookie": _YT_CONSENT_COOKIE,
+    }
+    html_text = ""
+    for _hop in range(3):
+        chunks: list[bytes] = []
+        total_b = 0
+        next_url = ""
+        with _YT_HTTP_CLIENT.stream("GET", url, headers=headers) as r:
+            if r.status_code in (301, 302, 303, 307, 308):
+                loc = (r.headers.get("location") or "").strip()
+                if loc.startswith("/"):
+                    loc = f"https://www.youtube.com{loc}"
+                pu = urlparse(loc)
+                if pu.scheme == "https" and pu.netloc.lower() in ("www.youtube.com", "youtube.com", "m.youtube.com"):
+                    next_url = loc
+            elif r.status_code == 200:
+                for ch in r.iter_bytes(65536):
+                    total_b += len(ch)
+                    if total_b > SEARCH_MAX_BODY_BYTES:
+                        break
+                    chunks.append(ch)
+        if next_url:
+            url = next_url
+            continue
+        html_text = b"".join(chunks).decode("utf-8", errors="ignore")
+        break
+    if not html_text:
+        return []
+    data = _extract_yt_initial_data(html_text)
+    if not data:
+        return []
+    raw_vids: list[dict] = []
+    _walk_video_renderers(data, raw_vids, max_results * 2)
+    return _dedup_video_items(raw_vids, max_results)
+
+
 def _fetch_youtube_search_results(query: str, max_results: int = 12) -> list[dict]:
-    """Pure-HTTP YouTube search via public watch results page with 5-min LRU cache & concurrency cap."""
+    """Multi-layer YouTube search (InnerTube JSON primary + consent-safe HTML fallback) with 5-min LRU cache."""
     q_norm = re.sub(r"\s+", " ", (query or "").strip())[:SEARCH_QUERY_MAX_LEN]
     if not q_norm:
         return []
@@ -405,39 +526,15 @@ def _fetch_youtube_search_results(query: str, max_results: int = 12) -> list[dic
     if not _YT_HTTP_SEM.acquire(timeout=3.0):
         return []
     try:
-        search_url = f"https://www.youtube.com/results?search_query={quote_plus(q_norm)}&hl=zh-HK"
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
-            "Accept-Language": "zh-HK,zh-TW;q=0.9,en;q=0.8",
-        }
-        chunks: list[bytes] = []
-        total_b = 0
-        with _YT_HTTP_CLIENT.stream("GET", search_url, headers=headers) as r:
-            if r.status_code == 200:
-                for ch in r.iter_bytes(65536):
-                    total_b += len(ch)
-                    if total_b > SEARCH_MAX_BODY_BYTES:
-                        break
-                    chunks.append(ch)
-        html_text = b"".join(chunks).decode("utf-8", errors="ignore")
-        if html_text:
-            data = _extract_yt_initial_data(html_text)
-            if data:
-                raw_vids: list[dict] = []
-                _walk_video_renderers(data, raw_vids, max_results * 2)
-                seen: set[str] = set()
-                for item in raw_vids:
-                    vid = item["video_id"]
-                    if vid not in seen:
-                        seen.add(vid)
-                        results.append(item)
-                        if len(results) >= max_results:
-                            break
-    except Exception:
-        results = []
+        try:
+            results = _fetch_youtube_innertube_search(q_norm, max_results)
+        except Exception:
+            results = []
+        if not results:
+            try:
+                results = _fetch_youtube_html_search(q_norm, max_results)
+            except Exception:
+                results = []
     finally:
         _YT_HTTP_SEM.release()
 

@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/icon.svg" />
-  <link rel="stylesheet" href="/static/app.css?v=2.4.0" />
+  <link rel="stylesheet" href="/static/app.css?v=2.5.0" />
 </head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -68,14 +68,14 @@
       <div class="search-head">
         <div class="search-box">
           <svg class="search-ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          <input id="search-input" type="search" placeholder="搜尋歌曲、歌手" autocomplete="off" />
+          <input id="search-input" type="search" placeholder="搜尋 YouTube 歌名、歌手或貼連結" autocomplete="off" />
           <button id="search-clear" class="icon-clear" type="button" aria-label="清除" hidden>
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
           </button>
         </div>
         <div class="chip-row">
-          <button id="filter-all" class="chip active" type="button">全部</button>
-          <button id="filter-cached" class="chip" type="button">歌庫 <span id="catalog-count"></span></button>
+          <button id="filter-all" class="chip active" type="button">全部 · YouTube</button>
+          <button id="filter-cached" class="chip" type="button">即唱歌庫 <span id="catalog-count"></span></button>
         </div>
       </div>
       <div id="search-list" class="song-list"></div>
@@ -376,7 +376,7 @@
     </div>
   </div>
 
-  <script src="/static/qr.js?v=2.4.0"></script>
-  <script src="/static/app.js?v=2.4.0"></script>
+  <script src="/static/qr.js?v=2.5.0"></script>
+  <script src="/static/app.js?v=2.5.0"></script>
 </body>
 </html>

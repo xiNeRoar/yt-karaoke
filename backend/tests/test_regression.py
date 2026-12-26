@@ -4520,15 +4520,18 @@ def test_full_stack_hardening_invariants() -> None:
         assert (ROOT / "backend" / rel).read_bytes() == (ROOT / "gateway" / rel).read_bytes(), f"Parity mismatch: {rel}"
     pw_js = (ROOT / "gateway" / "static" / "pitch-worklet.js").read_text(encoding="utf-8")
     assert "const w0 = s0 * s0;" in pw_js and "const w1 = s1 * s1;" in pw_js, "Pitch worklet must use constant-sum Hann window!"
-    # Mobile Spotify-style waterfall lyrics invariants (while keeping TV classic 2-line HK KTV)
+    # Mobile Spotify-style waterfall lyrics + Multi-layer YouTube search invariants
     wf_html = (ROOT / "gateway" / "static" / "index.html").read_text(encoding="utf-8")
     wf_css = (ROOT / "gateway" / "static" / "app.css").read_text(encoding="utf-8")
     wf_js = (ROOT / "gateway" / "static" / "app.js").read_text(encoding="utf-8")
-    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=2.4.0" in wf_html
-    for tok in (".lyrics-waterfall", "mask-image:", ".wf-line.is-active", ".wf-word.w-cur", "body.stage-tab-active .app-shell", "body.tv-mode .lyrics-waterfall"):
-        assert tok in wf_css, f"Missing waterfall CSS invariant: {tok}"
-    for tok in ("buildWaterfallLyrics", "renderWaterfallFrame", "paintWaterfallWords", "scrollWaterfallToNode", "seekToLyricTime", "wfManualUntil"):
-        assert tok in wf_js, f"Missing waterfall JS invariant: {tok}"
+    kr_py = (ROOT / "gateway" / "ktv_rooms.py").read_text(encoding="utf-8")
+    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=2.5.0" in wf_html
+    for tok in (".lyrics-waterfall", "mask-image:", ".wf-line.is-active", ".wf-word.w-cur", "body.stage-tab-active .app-shell", "body.tv-mode .lyrics-waterfall", ".yt-badge"):
+        assert tok in wf_css, f"Missing waterfall/search CSS invariant: {tok}"
+    for tok in ("buildWaterfallLyrics", "renderWaterfallFrame", "paintWaterfallWords", "scrollWaterfallToNode", "seekToLyricTime", "wfManualUntil", "searchSeq", "yt-badge"):
+        assert tok in wf_js, f"Missing waterfall/search JS invariant: {tok}"
+    for tok in ("_fetch_youtube_innertube_search", "_fetch_youtube_html_search", "_YT_CONSENT_COOKIE", "youtubei/v1/search"):
+        assert tok in kr_py, f"Missing multi-layer YouTube search invariant: {tok}"
 
     # 2) Extension TV Host & perf invariants
     ext_js = (ROOT / "extension" / "content.js").read_text(encoding="utf-8")

@@ -1604,13 +1604,40 @@ def search_songs(request: Request, q: str = "", youtube: int = 1, limit: int = 1
         raise HTTPException(status_code=429, detail="搜尋過於頻繁，請稍後再試。")
     max_lim = 500 if (not q_clean or not youtube) else 30
     safe_limit = max(1, min(max_lim, int(limit or 16)))
+    songs = gw.list_songs()
     items = search_songs_unified(
         q_clean,
-        gw.list_songs(),
+        songs,
         include_youtube=bool(youtube),
         limit=safe_limit,
         max_duration_min=20,
     )
+    # Layer 3 fallback: if NAS IP itself got YouTube-throttled (0 non-cached YT hits) and PC GPU worker is online,
+    # relay YouTube search cleanly through GPU_NODE_URL and merge with cached catalog!
+    if live_yt and GPU_NODE_URL and len(items) < safe_limit and not any(not it.get("cached") for it in items):
+        try:
+            r = gw._http.get(
+                f"{GPU_NODE_URL}/api/search",
+                params={"q": q_clean, "youtube": 1, "limit": safe_limit},
+                headers=gw._worker_headers(),
+                timeout=8.0,
+            )
+            if r.status_code == 200:
+                w_items = (r.json() or {}).get("items") or []
+                seen = {it.get("video_id") for it in items if it.get("video_id")}
+                catalog_ids = {str(s.get("video_id") or "") for s in songs}
+                for wi in w_items:
+                    vid = str(wi.get("video_id") or "")
+                    if not VIDEO_ID_RE.match(vid) or vid in seen:
+                        continue
+                    seen.add(vid)
+                    wi_copy = dict(wi)
+                    wi_copy["cached"] = vid in catalog_ids
+                    items.append(wi_copy)
+                    if len(items) >= safe_limit:
+                        break
+        except Exception:
+            pass
     return {"query": q_clean, "count": len(items), "items": items}
 
 

@@ -116,6 +116,7 @@
     filterCachedOnly: false,
     catalogTotal: 0,
     searchTimer: null,
+    searchSeq: 0,
   };
 
   function apiHeaders(extra = {}) {
@@ -1112,6 +1113,7 @@
     for (const it of items) {
       const subNodes = [];
       if (it.cached) subNodes.push(svgEl(["M13 2L3 14h9l-1 8 10-12h-9l1-8z"], 12, "bolt-ic"));
+      else subNodes.push(el("span", { className: "yt-badge", textContent: "YouTube" }));
       const subText = [it.artist, it.duration_text].filter(Boolean).join(" · ");
       if (subText) subNodes.push(el("span", { textContent: subText }));
 
@@ -1145,13 +1147,20 @@
   async function runSearch() {
     const q = ($("search-input").value || "").trim();
     $("search-clear").hidden = !q;
+    const seq = ++appState.searchSeq;
+    const list = $("search-list");
+    const liveYt = !!q && !appState.filterCachedOnly;
+    if (liveYt && list) {
+      list.textContent = "";
+      list.appendChild(el("div", { className: "empty-msg", textContent: "正在搜尋 YouTube..." }));
+    }
     const params = new URLSearchParams({
       q,
       youtube: appState.filterCachedOnly ? "0" : "1",
       limit: (!q || appState.filterCachedOnly) ? "500" : "24",
     });
     const res = await apiJson(`/api/search?${params.toString()}`);
-    const list = $("search-list");
+    if (seq !== appState.searchSeq) return;
     if (!res.ok) {
       stage.lastSearchItems = [];
       list.textContent = "";
