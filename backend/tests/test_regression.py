@@ -4603,6 +4603,26 @@ def test_full_stack_hardening_invariants() -> None:
         assert sep_mod._is_active_worker_dir(wdir_nopid) is False
     assert ".worker.pid" in (ROOT / "backend" / "worker.py").read_text(encoding="utf-8")
 
+    # 7) Production credit closure (colon-less EN 'Mastered by', bilingual role, Assistant Engineers),
+    #    sustained-vocal tail symmetry, M2l interlude-edge CTC disambiguation, and zero 1-char CJK orphan split
+    import lyrics_text as lt_h
+    for cred in (
+        "助理工程師 (Assistant Engineers)：賴威成 / 徐中亞",
+        "助理工程師 (Assistant Engineers) 賴威成 / 徐中亞",
+        "Mastered by 周世暉 at 白金 (TPE)",
+        "Mixed by Alan Chu",
+        "℗ 1994 Rock Records",
+    ):
+        assert lt_h.CREDIT_LINE_RE.match(cred), f"Production credit leaked: {cred}"
+    for real_lyr in ("願意今生約定他生再擁抱", "Stand by me tonight", "Walk by the sea"):
+        assert not lt_h.CREDIT_LINE_RE.match(real_lyr), f"Real lyric falsely filtered as credit: {real_lyr}"
+    lw_src_h = (ROOT / "backend" / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert "Interlude-Edge CTC relocated" in lw_src_h and "Sustained-vocal tail symmetry" in lw_src_h
+    sp_15 = lw_h._split_long_asr_segment(66.86, 81.70, "愛愛未老願以今生約定他生再擁抱", [], "yue")
+    assert all(len(c["text"]) >= 3 for c in sp_15), f"1-char CJK orphan split regressed: {sp_15}"
+    sp_20 = lw_h._split_long_asr_segment(10.0, 20.0, "一二三四五六七八九十一二三四五六七八九十", [], "yue")
+    assert len(sp_20) == 2 and all(len(c["text"]) == 10 for c in sp_20), f"Balanced CJK split failed: {sp_20}"
+
     print("[PASS] Full-Stack 5-Layer Hardening Invariants (PWA, Extension, Storage, Gateway, Lyrics, TrayApp)")
 
 

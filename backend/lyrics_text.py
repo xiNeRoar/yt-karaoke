@@ -53,6 +53,7 @@ _ZH_CREDIT_ROLE_PAT = (
     r"出品|[發发]行|原唱|翻唱|演唱|主唱|[詞词]曲|吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|合成器|弦[樂乐]|打[擊击][樂乐]|"
     r"[大小中]?提琴|[薩萨]克斯|小[號号]|[長长][號号笛]|口琴|古[箏筝]|二胡|琵琶|音[效頻频]|"
     r"企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|[視视][覺觉]|封面|美[編编]|文案|宣[傳传]|推[廣广]|[鳴鸣][謝谢]|[監监]棚|"
+    r"(?:助理|副|主|資深|资深|[總总]|[現现][場场]|[後后]期|聲[音學学]|声音|音[訊讯頻频])?工程[師师]|"
     r"[詞词]|曲|[編编]|[監监]|OP|SP|ISRC"
     r"|[\u4e00-\u9fff]{0,4}(?:吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|[鋼钢]琴|提琴|弦[樂乐]|管[樂乐]|打[擊击][樂乐]|合成器|和[音聲声]|合音|人[聲声]|"
     r"[錄录]音|混音|[縮缩]混|母[帶带]|[製制]作|配唱|[編编]曲|[編编]程|[監监][製制]|音[樂乐]|藝[術术]|[視视][覺觉]|企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|版[權权]|"
@@ -63,7 +64,7 @@ _ZH_CREDIT_ROLE_PAT = (
 _EN_CREDIT_ROLE_PAT = (
     r"(?:(?:(?:Acoustic|Electric|Lead|Rhythm|Bass|Additional|Live|Backing|Background|Vocal|Strings?|Brass|Horn|Woodwind|Co-|Executive|Assistant|Chief|Sound|Audio|Mixing|Mastering|Recording|Music|Creative|Art|Visual|MV|Video|Spatial|Dolby)\s+)*"
     r"(?:Lyricist|Lyrics|Words|Composer|Composed|Music|Written|Arranger|Arranged|Arrangement|Producer|Produced|Production|"
-    r"Director|Directed|Mixed|Mixing|Mastered|Mastering|Recorded|Recording|Engineered|Engineer|Engineering|Programmed|Programming|Programme|Program|"
+    r"Director|Directed|Mixed|Mixing|Mastered|Mastering|Recorded|Recording|Engineered|Engineers?|Engineering|Programmed|Programming|Programme|Program|"
     r"Synthesizers?|Synths?|Guitars?|Bass|Drums?|Percussion|Piano|Keyboards?|Keys|Strings?|Violin|Viola|Cello|Flute|Saxophone|Trumpet|Trombone|Horns?|Harp|Band|Orchestra|"
     r"Vocalist|Backing\s+Vocals?|Background\s+Vocals?|Harmony|Vocals?|Chorus|Studio|Label|Publisher|Published|Copyright|Artwork|Design|Promotion|A&R)"
     r"(?:\s*(?:&|and|/|,)\s*(?:[A-Za-z][A-Za-z\s-]{1,24}))*"
@@ -71,7 +72,13 @@ _EN_CREDIT_ROLE_PAT = (
 )
 
 
-_CREDIT_PAREN_QUAL_PAT = r"(?:\s*[\(\[（【][^()\[\]（）【】]{1,28}[\)\]）】])?"
+_EN_CREDIT_BY_PAT = (
+    r"(?:(?:Co-|Executive|Assistant|Chief|Sound|Audio|Vocal|Mixing|Mastering|Recording|Music|All\s+Instruments?)\s+)*"
+    r"(?:Mastered|Mixed|Recorded|Produced|Arranged|Composed|Written|Engineered|Directed|Programmed|Edited|Performed|Lyrics|Music|Vocals?)\s+by\s+\S"
+)
+
+
+_CREDIT_PAREN_QUAL_PAT = r"(?:\s*[\(\[（【][^()\[\]（）【】]{1,36}[\)\]）】])?"
 
 
 CREDIT_LINE_RE = re.compile(
@@ -81,6 +88,9 @@ CREDIT_LINE_RE = re.compile(
     rf"|(?:{_ZH_CREDIT_ROLE_PAT}|{_EN_CREDIT_ROLE_PAT}){_CREDIT_PAREN_QUAL_PAT}\s*[:：]"
     rf"|(?:{_ZH_CREDIT_ROLE_PAT}\s*{_EN_CREDIT_ROLE_PAT}|{_EN_CREDIT_ROLE_PAT}\s*{_ZH_CREDIT_ROLE_PAT}){_CREDIT_PAREN_QUAL_PAT}\s*[:：\-]"
     rf"|[\(\[（【]\s*(?:{_ZH_CREDIT_ROLE_PAT}|{_EN_CREDIT_ROLE_PAT}|{_ZH_CREDIT_ROLE_PAT}\s*{_EN_CREDIT_ROLE_PAT}|{_EN_CREDIT_ROLE_PAT}\s*{_ZH_CREDIT_ROLE_PAT})\s*[\)\]）】]\s*[:：]"
+    rf"|{_EN_CREDIT_BY_PAT}"
+    rf"|{_ZH_CREDIT_ROLE_PAT}\s*[\(\[（【]\s*{_EN_CREDIT_ROLE_PAT}\s*[\)\]）】]\s+\S"
+    rf"|(?:℗|©|\(P\)|\(C\)|OP\s*/\s*SP\b|ISRC\b)\s*[:：\-]?\s*\S"
     rf")",
     re.IGNORECASE,
 )

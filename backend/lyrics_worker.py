@@ -3989,19 +3989,38 @@ def _split_long_asr_segment(
                     "words": list(cur_ws),
                 })
         if chunks:
+            # Orphan-tail guard: never leave a 1-2 CJK char trailing orphan (e.g. '...再擁' / '抱')!
+            if is_cjk and len(chunks) >= 2 and len(_norm_lyrics_cmp(chunks[-1]["text"])) <= 2:
+                prev_c = chunks[-2]
+                tail_c = chunks[-1]
+                if len(_norm_lyrics_cmp(prev_c["text"])) <= max_chars + 2 and (tail_c["start"] - prev_c["end"]) <= 2.5:
+                    merged_ws = list(prev_c["words"]) + list(tail_c["words"])
+                    ct = _join_asr_word_tokens(merged_ws, True)
+                    ct = to_hk_traditional(ct) if lang in ("zh", "yue") else ct
+                    chunks[-2] = {
+                        "start": prev_c["start"],
+                        "end": max(prev_c["start"] + 0.2, tail_c["end"]),
+                        "text": ct,
+                        "words": merged_ws,
+                    }
+                    chunks.pop()
             return chunks
 
     # 2) Fallback when word timestamps are unavailable:
-    # For space-delimited EN/KO, split on punctuation then wrap by word boundaries (NEVER 1-word lines!).
+    # For CJK, split evenly (never leaving 1-2 char orphans like 14+1!); for EN/KO, wrap on word boundaries.
     parts: list[str] = []
     if is_cjk:
         raw_parts = [p.strip() for p in re.split(r"[\s，。！？、,;!?]+", txt) if p.strip()]
         for p in raw_parts:
-            if len(p) <= max_chars:
+            if len(p) <= max_chars + 2:
                 parts.append(p)
             else:
-                for k in range(0, len(p), max_chars):
-                    parts.append(p[k : k + max_chars])
+                n_chunks = max(2, (len(p) + max_chars - 1) // max_chars)
+                step = (len(p) + n_chunks - 1) // n_chunks
+                for k in range(0, len(p), step):
+                    seg_p = p[k : k + step]
+                    if seg_p:
+                        parts.append(seg_p)
     else:
         clauses = [p.strip() for p in re.split(r"[，。！？、,;!?]+", txt) if p.strip()]
         for cl in clauses:
@@ -7621,6 +7640,78 @@ def refine_lines_with_ctc(
         if hole_rescued > 0:
             out_lines = _enforce_strict_monotonic_bounds(out_lines, first_onset, audio_dur)
 
+        # M2l: Interlude-Edge CTC Disambiguation (Pareto-gated):
+        # When an unanchored/single line sits stuck on ONE edge of a long interlude (>= 8s, e.g. sucked onto a
+        # held note + choir vocalizing tail), test the opposite edge with the loaded 20ms CTC model and relocate
+        # ONLY when the opposite edge decisively wins phoneme log-likelihood & vocal presence!
+        interlude_relocated = 0
+        n_ol = len(out_lines)
+        for li_ie in range(n_ol):
+            ln_ie = out_lines[li_ie]
+            if ln_ie.get("duet_track") in ("lead", "counter"):
+                continue
+            ls_ie = float(ln_ie["start"])
+            le_ie = float(ln_ie["end"])
+            prev_e_ie = float(out_lines[li_ie - 1]["end"]) if li_ie > 0 else 0.0
+            next_s_ie = float(out_lines[li_ie + 1]["start"]) if (li_ie + 1 < n_ol) else audio_dur
+            gap_before = ls_ie - prev_e_ie if li_ie > 0 else 0.0
+            gap_after = next_s_ie - le_ie if (li_ie + 1 < n_ol) else 0.0
+            n_syl_ie = max(1.0, estimate_syllable_units(ln_ie.get("text", "")))
+            cur_sc_ie = float(line_ctc_scores[li_ie]) if li_ie < len(line_ctc_scores) else 0.0
+            cand_win = None
+            move_dir = ""
+            if gap_after >= 8.0 and (li_ie == 0 or gap_before <= 1.5) and (li_ie + 1 < n_ol):
+                # Stuck on LEFT edge of interlude -> test RIGHT edge right before next line
+                w_dur = min(gap_after * 0.45, max(5.5, 0.90 * n_syl_ie + 2.5))
+                cand_win = (max(le_ie + 2.0, next_s_ie - w_dur), next_s_ie)
+                move_dir = "right"
+            elif gap_before >= 8.0 and (li_ie == n_ol - 1 or gap_after <= 1.5) and li_ie > 0:
+                # Stuck on RIGHT edge of interlude -> test LEFT edge right after prev line
+                w_dur = min(gap_before * 0.45, max(5.5, 0.90 * n_syl_ie + 2.5))
+                cand_win = (prev_e_ie, min(ls_ie - 2.0, prev_e_ie + w_dur))
+                move_dir = "left"
+            if not cand_win or (cand_win[1] - cand_win[0]) < 1.2:
+                continue
+            # Require real vocal activity in opposite edge window before running CTC
+            f_c0 = max(0, int(cand_win[0] / 0.02))
+            f_c1 = min(len(db20), int(cand_win[1] / 0.02))
+            if f_c1 <= f_c0 or int(np.sum(db20[f_c0:f_c1] > global_thr)) < 20:
+                continue
+            c_res = _align_single_local(li_ie, ln_ie, cand_win[0], cand_win[1])
+            if not c_res:
+                continue
+            c_ln, c_sc = c_res
+            c_dur = float(c_ln["end"]) - float(c_ln["start"])
+            if c_dur > max(9.0, 1.35 * n_syl_ie + 2.5):
+                continue
+            strong_win = (c_sc >= 0.25 and c_sc >= cur_sc_ie + 0.08) or (cur_sc_ie < 0.15 and c_sc >= cur_sc_ie + 0.05 and c_sc >= 0.18)
+            if not strong_win:
+                continue
+            out_lines[li_ie]["start"] = c_ln["start"]
+            out_lines[li_ie]["end"] = c_ln["end"]
+            out_lines[li_ie]["words"] = c_ln["words"]
+            out_lines[li_ie]["_ctc_conf"] = round(float(c_sc), 4)
+            line_ctc_scores[li_ie] = float(c_sc)
+            interlude_relocated += 1
+            # If we freed a line from the LEFT edge, let the preceding line recover its natural held vocal tail!
+            if move_dir == "right" and li_ie > 0:
+                prev_ln = out_lines[li_ie - 1]
+                prev_ws = prev_ln.get("words") or []
+                if prev_ws:
+                    last_w = prev_ws[-1]
+                    lim_tail = min(float(c_ln["start"]) - 0.15, float(last_w["start"]) + 6.5)
+                    nat_tail = _local_vocal_tail_offset(float(last_w["start"]), lim_tail, db20, global_thr, voice20=voice20)
+                    if nat_tail > float(last_w["end"]) + 0.10:
+                        last_w["end"] = round(nat_tail, 3)
+                        prev_ln["end"] = round(nat_tail, 2)
+            print(
+                f"[Lyrics] Interlude-Edge CTC relocated L{li_ie} ({move_dir}, {ls_ie:.2f}s->{c_ln['start']:.2f}s, ctc {cur_sc_ie:.3f}->{c_sc:.3f}): {ln_ie.get('text','')}",
+                file=sys.stderr,
+                flush=True,
+            )
+        if interlude_relocated > 0:
+            out_lines = _enforce_strict_monotonic_bounds(out_lines, first_onset, audio_dur)
+
         # M4: Speaker-tag visual anchors + Dual-Track Simultaneous Counterpoint Duet Alignment (runs BEFORE M3 smoothing!)
         def _align_text_local(text_str: str, win_s: float, win_e: float, next_bound_s: float) -> Optional[tuple[list[dict], float, float]]:
             ws_cl = max(0.0, float(win_s))
@@ -10100,7 +10191,15 @@ def main() -> int:
                     if uncov_tail >= 10.0:
                         lrc_covers_audio = False
                 if lrc_covers_audio and len(active_idxs) > 0:
-                    last_active_sec = float(active_idxs[-1]) * step_sec
+                    # Sustained-vocal tail symmetry (matching first_onset's >=4/6 active-frame gate so a single 0.1s
+                    # outro string/click bleed NEVER fakes audio_vocal_span and rejects a verified studio LRC!)
+                    last_active_idx = int(active_idxs[-1])
+                    for cand_i in range(int(active_idxs[-1]), -1, -1):
+                        w0 = max(0, cand_i - 5)
+                        if active_mask[cand_i] and int(np.sum(active_mask[w0 : cand_i + 1])) >= 4:
+                            last_active_idx = cand_i
+                            break
+                    last_active_sec = float(last_active_idx) * step_sec
                     audio_vocal_span = max(0.0, last_active_sec - first_onset)
                     lrc_span = max(0.0, float(lrc_synced[-1]["end"]) - float(lrc_synced[0]["start"]))
                     if abs(audio_vocal_span - lrc_span) > 5.0:
