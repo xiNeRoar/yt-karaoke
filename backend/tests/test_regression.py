@@ -4525,7 +4525,7 @@ def test_full_stack_hardening_invariants() -> None:
     wf_css = (ROOT / "gateway" / "static" / "app.css").read_text(encoding="utf-8")
     wf_js = (ROOT / "gateway" / "static" / "app.js").read_text(encoding="utf-8")
     kr_py = (ROOT / "gateway" / "ktv_rooms.py").read_text(encoding="utf-8")
-    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=2.5.0" in wf_html
+    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=2.6.0" in wf_html
     for tok in (".lyrics-waterfall", "mask-image:", ".wf-line.is-active", ".wf-word.w-cur", "body.stage-tab-active .app-shell", "body.tv-mode .lyrics-waterfall", ".yt-badge"):
         assert tok in wf_css, f"Missing waterfall/search CSS invariant: {tok}"
     for tok in ("buildWaterfallLyrics", "renderWaterfallFrame", "paintWaterfallWords", "scrollWaterfallToNode", "seekToLyricTime", "wfManualUntil", "searchSeq", "yt-badge"):
@@ -4672,6 +4672,155 @@ def test_full_stack_hardening_invariants() -> None:
     print("[PASS] Full-Stack 5-Layer Hardening Invariants (PWA, Extension, Storage, Gateway, Lyrics, TrayApp)")
 
 
+def test_three_pillar_eventual_consistency_lyrics_architecture() -> None:
+    """Verify the complete 3-Pillar Eventual-Consistency Lyrics Architecture (draft -> refined -> verified):
+    - Pillar 1: Objective acoustic quality scoring & state-machine classification.
+    - Pillar 2: Strict Pareto monotonicity gate, orthogonal FireRed2 x koelony fusion, cross-chorus self-voting,
+      and idle GPU refinement queue + 'verified' immutability across backend & gateway.
+    - Pillar 3: Localhost/admin-only /api/lyrics/override & /api/lyrics/raw security boundary (NEVER exposed on public
+      gateway, 403 on proxied X-Forwarded-For/X-Worker-Secret) + localhost-only PWA '修詞' editor modal.
+    """
+    import numpy as np
+    from fastapi.testclient import TestClient
+    import lyrics_refiner as lr
+    import main as bmain
+    import separator as sep_mod
+
+    # 1) Pillar 1: Objective acoustic quality score & initial state classification
+    db_prof = np.full(200, -65.0, dtype=np.float32)  # 20s @ 0.1s
+    db_prof[20:120] = -15.0  # 10s of active singing [2.0s .. 12.0s]
+    sample_lines = [
+        {"start": 2.0, "end": 7.0, "text": "願意今生約定他生再擁抱", "_ctc_conf": 0.44},
+        {"start": 7.1, "end": 12.0, "text": "是你的雙手靜靜燃亮這份愛", "_ctc_conf": 0.36},
+    ]
+    m_good = lr.compute_lyrics_quality_score(sample_lines, db_profile=db_prof, step_sec=0.1)
+    assert m_good["vocal_coverage"] >= 0.98 and abs(m_good["ctc_median"] - 0.40) < 0.01 and m_good["score"] > 0.50
+
+    assert lr.classify_initial_lyrics_quality("verified_ctc_align", m_good) == "verified"
+    assert lr.classify_initial_lyrics_quality("gemini_flash_ctc_ai", m_good) == "refined"
+    assert lr.classify_initial_lyrics_quality("ensemble_firered_koelony_ctc_ai", m_good) == "refined"
+    assert lr.classify_initial_lyrics_quality("firered2_ctc_ai", m_good) == "draft"
+    assert lr.classify_initial_lyrics_quality("qwen3_cantonese_hk_ctc_ai", m_good) == "draft"
+    assert lr.classify_initial_lyrics_quality("whisper_ctc_ai", m_good) == "draft"
+    assert lr.classify_initial_lyrics_quality("netease_yrc_verified", {"ctc_median": 0.0}) == "official"
+    assert lr.classify_initial_lyrics_quality("ctc_forced_align", {"ctc_median": 0.35}) == "official"
+    assert lr.classify_initial_lyrics_quality("ctc_forced_align", {"ctc_median": 0.11}) == "draft"
+
+    # 2) Pillar 2: Strict Pareto monotonicity gate
+    old_m = {"score": 0.45, "ctc_median": 0.32, "vocal_coverage": 0.92, "line_count": 20}
+    ok_imp, _ = lr.should_accept_refinement(old_m, {"score": 0.56, "ctc_median": 0.48, "vocal_coverage": 0.93, "line_count": 20}, "ensemble")
+    assert ok_imp, "Pareto gate must accept genuine acoustic improvement"
+    ok_cov_drop, r_cov = lr.should_accept_refinement(old_m, {"score": 0.60, "ctc_median": 0.55, "vocal_coverage": 0.80, "line_count": 20}, "ensemble")
+    assert not ok_cov_drop and "coverage_drop" in r_cov, f"Pareto gate must reject >6% coverage drop: {r_cov}"
+    ok_deg, _ = lr.should_accept_refinement(old_m, {"score": 0.35, "ctc_median": 0.20, "vocal_coverage": 0.92, "line_count": 20}, "ensemble")
+    assert not ok_deg, "Pareto gate must reject acoustic regression"
+    ok_few, _ = lr.should_accept_refinement(old_m, {"score": 0.80, "ctc_median": 0.80, "vocal_coverage": 0.95, "line_count": 2}, "gemini")
+    assert not ok_few, "Pareto gate must reject truncated <4 line output"
+
+    # 3) Pillar 2: Orthogonal dual-model ROVER fusion (agreement, acoustic CTC arbitration, EN code-switch, register prior)
+    same_txt, same_d = lr.merge_dual_asr_texts("風繼續吹不忍遠離", "风继续吹不忍远离")
+    assert same_txt == "風繼續吹不忍遠離" and same_d == 0
+    # Acoustic CTC span scorer beats priors unconditionally
+    arb_txt, arb_d = lr.merge_dual_asr_texts(
+        "心中只有你", "心中只有妳",
+        song_colloquial_ratio=0.02,
+        span_scorer=lambda a, b: (0.20, 0.55),
+    )
+    assert arb_txt == "心中只有妳" and arb_d == 1
+    # English code-switch preserved from koelony
+    cs_txt, _ = lr.merge_dual_asr_texts("呢個狀態好份", "呢個狀態好firm", song_colloquial_ratio=0.10)
+    assert "firm" in cs_txt, f"English code-switch not preserved: {cs_txt}"
+    # Colloquial HK register favors koelony on homophone tie; literary favors FireRed2
+    col_txt, _ = lr.merge_dual_asr_texts("你唔好理佢", "你唔好理渠", song_colloquial_ratio=0.22)
+    assert col_txt == "你唔好理渠"
+    lit_txt, _ = lr.merge_dual_asr_texts("浮生若夢", "浮生若蒙", song_colloquial_ratio=0.01)
+    assert lit_txt == "浮生若夢"
+
+    # 4) Pillar 2: Whole-song cross-chorus self-voting repairs low-confidence repeated chorus slip & spares distinct verses
+    mock_ph = {
+        "誰明浪子心底的哀愁": "seoi4 ming4 long6 zi2 sam1 dai2 dik1 oi1 sau4",
+        "誰明浪子心底的愛愁": "seoi4 ming4 long6 zi2 sam1 dai2 dik1 oi1 sau4",
+        "今天起不再為你回頭": "gam1 tin1 hei2 bat1 zoi3 wai6 nei5 wui4 tau4",
+        "明日路遙遠也要獨行": "ming4 jat6 lou6 jiu4 jyun5 jaa5 jiu3 duk6 hang4",
+    }
+    song_chorus = [
+        {"start": 10.0, "end": 14.0, "text": "今天起不再為你回頭", "_ctc_conf": 0.40, "words": []},
+        {"start": 15.0, "end": 19.0, "text": "誰明浪子心底的哀愁", "_ctc_conf": 0.46, "words": []},
+        {"start": 20.0, "end": 24.0, "text": "明日路遙遠也要獨行", "_ctc_conf": 0.39, "words": []},
+        {"start": 30.0, "end": 34.0, "text": "今天起不再為你回頭", "_ctc_conf": 0.42, "words": []},
+        {"start": 35.0, "end": 39.0, "text": "誰明浪子心底的愛愁", "_ctc_conf": 0.08, "words": []},  # Blurred typo!
+        {"start": 40.0, "end": 44.0, "text": "明日路遙遠也要獨行", "_ctc_conf": 0.41, "words": []},
+        {"start": 50.0, "end": 54.0, "text": "誰明浪子心底的哀愁", "_ctc_conf": 0.48, "words": []},
+    ]
+    voted, n_fixes = lr.apply_cross_chorus_self_voting(song_chorus, lambda s: mock_ph.get(s, s))
+    assert n_fixes == 1 and voted[4]["text"] == "誰明浪子心底的哀愁", f"Cross-chorus self-voting failed: fixes={n_fixes}, L4={voted[4]}"
+    assert voted[0]["text"] == "今天起不再為你回頭" and voted[2]["text"] == "明日路遙遠也要獨行"
+
+    # 5) Pillar 2 & 3 Manager State Machine: Idle refinement queue + 'verified' immutability under force_ai=True
+    test_vid = "Verified123"
+    sep_mod.manager.enqueue_lyrics_refinement(test_vid, "pure")
+    assert sep_mod.manager.count_pending_lyrics_refinements() >= 1
+    sep_mod.manager._put_lyrics_mem(test_vid, {
+        "video_id": test_vid,
+        "source": "verified_ctc_align",
+        "source_label": "已驗證歌詞",
+        "quality": "verified",
+        "lines": [{"start": 1.0, "end": 3.0, "text": "驗證歌詞第一句", "words": []}],
+    })
+    res_imm = sep_mod.manager.start_lyrics_generation(test_vid, "pure", force_ai=True)
+    assert res_imm.get("status") == "ready" and res_imm.get("quality") == "verified", f"Verified lyrics downgraded by force_ai=True: {res_imm}"
+
+    # 6) Pillar 3 API Security & Contract via FastAPI TestClient (loopback vs remote/proxied!)
+    local_client = TestClient(bmain.app, client=("127.0.0.1", 50000))
+    remote_client = TestClient(bmain.app, client=("10.0.0.5", 50000))
+    r_h = local_client.get("/api/health")
+    assert r_h.status_code == 200 and "pending_lyrics_refinements" in r_h.json()
+    # Direct localhost GET raw lyrics succeeds
+    r_raw = local_client.get(f"/api/lyrics/raw/{test_vid}")
+    assert r_raw.status_code == 200 and r_raw.json()["quality"] == "verified" and "驗證歌詞第一句" in r_raw.json()["text"]
+    # Proxied public request (X-Forwarded-For) OR remote peer even with valid X-Worker-Secret MUST be rejected (403)!
+    r_xff = local_client.get(f"/api/lyrics/raw/{test_vid}", headers={"X-Forwarded-For": "203.0.113.5"})
+    assert r_xff.status_code == 403, f"Proxied XFF allowed on /api/lyrics/raw: {r_xff.status_code}"
+    r_ov_xff = local_client.post(
+        "/api/lyrics/override",
+        json={"video_id": test_vid, "mode": "pure", "text": "Line 1\nLine 2"},
+        headers={"X-Forwarded-For": "203.0.113.5"},
+    )
+    assert r_ov_xff.status_code == 403, f"Proxied XFF allowed on /api/lyrics/override: {r_ov_xff.status_code}"
+    rem_hdrs = {"X-Worker-Secret": bmain.WORKER_SECRET} if bmain.WORKER_SECRET else {}
+    r_rem = remote_client.post(
+        "/api/lyrics/override",
+        json={"video_id": test_vid, "mode": "pure", "text": "Line 1\nLine 2"},
+        headers=rem_hdrs,
+    )
+    assert r_rem.status_code == 403, f"Remote peer allowed on /api/lyrics/override: {r_rem.status_code}"
+    # Validation: < 2 lines rejected with 400; invalid video_id rejected with 400
+    r_short = local_client.post("/api/lyrics/override", json={"video_id": test_vid, "mode": "pure", "text": "OnlyOneLine"})
+    assert r_short.status_code == 400
+    r_badvid = local_client.post("/api/lyrics/override", json={"video_id": "../evil", "mode": "pure", "text": "A\nB"})
+    assert r_badvid.status_code == 400
+    # Cleanup test state
+    sep_mod.manager.clear_lyrics_mem_cache(test_vid)
+    with sep_mod.manager._lock:
+        sep_mod.manager._pending_lyrics_refinements.pop(test_vid, None)
+
+    # 7) Public Gateway & PWA Localhost-Only Editor Parity Invariants
+    gw_src = (ROOT / "gateway" / "main.py").read_text(encoding="utf-8")
+    assert "/api/lyrics/override" not in gw_src and "/api/lyrics/raw/" not in gw_src, "Public gateway MUST NEVER expose lyrics override routes!"
+    assert 'existing_verified.get("quality") == "verified"' in gw_src
+    idx_html = (ROOT / "gateway" / "static" / "index.html").read_text(encoding="utf-8")
+    app_js = (ROOT / "gateway" / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'id="btn-edit-lyrics" class="tool-pill" type="button" hidden' in idx_html
+    assert 'id="lyrics-edit-modal"' in idx_html
+    assert 'location.hostname === "127.0.0.1" || location.hostname === "localhost"' in app_js
+    assert '"/api/lyrics/override"' in app_js
+    # Pillar 3 verified_ground_truth invariant: custom lyrics MUST NEVER trigger Phrase-Search hijack!
+    lw_vsrc = (ROOT / "backend" / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert "verified_ground_truth: bool = False" in lw_vsrc and lw_vsrc.count("verified_ground_truth=True") >= 3
+
+    print("[PASS] 3-Pillar Eventual-Consistency Lyrics Architecture (Quality State Machine, Pareto Gate, Ensemble, Cross-Chorus Voting, Verified Override Security)")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -4705,6 +4854,7 @@ def main() -> int:
     test_live_activity_telemetry_and_tray_dashboard()
     test_qwen3_semantic_probe_and_post_ctc_arbiter()
     test_full_stack_hardening_invariants()
+    test_three_pillar_eventual_consistency_lyrics_architecture()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

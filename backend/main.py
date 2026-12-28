@@ -215,7 +215,12 @@ async def security_and_cors_middleware(request: Request, call_next):
         or req_path.startswith("/api/rooms")
         or req_path.startswith("/api/status/")
         or req_path.startswith("/api/audio/")
-        or req_path.startswith("/api/lyrics")
+        or req_path == "/api/lyrics"
+        or (
+            req_path.startswith("/api/lyrics/")
+            and not req_path.startswith("/api/lyrics/override")
+            and not req_path.startswith("/api/lyrics/raw/")
+        )
     )
     if WORKER_SECRET and client_host not in ("127.0.0.1", "::1") and request.method != "OPTIONS" and not is_public_pwa_path:
         provided = request.headers.get("x-worker-secret") or ""
@@ -260,6 +265,12 @@ class LyricsRequest(BaseModel):
     force_ai: bool = False
 
 
+class LyricsOverrideRequest(BaseModel):
+    video_id: str
+    mode: Literal["pure"] = "pure"
+    text: str
+
+
 class HeartbeatRequest(BaseModel):
     client_id: str
     video_id: Optional[str] = None
@@ -299,6 +310,20 @@ def _validate_video_id(video_id: str) -> str:
 def _require_admin(x_admin_token: Optional[str]) -> None:
     if not x_admin_token or not secrets.compare_digest(x_admin_token, ADMIN_TOKEN):
         raise HTTPException(status_code=403, detail="Admin token required")
+
+
+def _require_local_or_admin(request: Request, x_admin_token: Optional[str]) -> None:
+    """Allow either valid X-Admin-Token OR direct non-proxied localhost browser (NEVER public NAS Gateway or LAN!)."""
+    if x_admin_token and secrets.compare_digest(x_admin_token, ADMIN_TOKEN):
+        return
+    peer = request.client.host if request.client else ""
+    is_proxied = bool(
+        (request.headers.get("x-worker-secret") or "").strip()
+        or (request.headers.get("x-forwarded-for") or "").strip()
+    )
+    if peer in ("127.0.0.1", "::1") and not is_proxied:
+        return
+    raise HTTPException(status_code=403, detail="僅限本機管理員修改歌詞")
 
 
 def _effective_client_ip(request: Request) -> str:
@@ -512,6 +537,7 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
         "gateway_singing": gw_singing,
         "queue_count": manager.get_queue_count(),
         "pending_hq_upgrades": manager.count_pending_hq_upgrades(),
+        "pending_lyrics_refinements": manager.count_pending_lyrics_refinements(),
         "pause_new_jobs": manager.pause_new_jobs,
         "max_queue_size": manager.max_queue_size,
         "rate_limit_per_10min": manager.rate_limit_per_10min,
@@ -815,6 +841,45 @@ def get_audio(
         )
 
     raise HTTPException(status_code=404, detail="Audio stem not found in cache")
+
+
+@app.get("/api/lyrics/raw/{video_id}")
+def get_lyrics_raw(
+    video_id: str,
+    request: Request,
+    mode: Literal["pure"] = "pure",
+    x_admin_token: Optional[str] = Header(default=None),
+):
+    _require_local_or_admin(request, x_admin_token)
+    _validate_video_id(video_id)
+    cur = manager.get_lyrics(video_id, mode)
+    lines = cur.get("lines") or []
+    plain = "\n".join(str(ln.get("text") or "").strip() for ln in lines if str(ln.get("text") or "").strip())
+    return {
+        "video_id": video_id,
+        "quality": str(cur.get("quality") or ""),
+        "source": str(cur.get("source") or ""),
+        "quality_score": cur.get("quality_score"),
+        "text": plain,
+    }
+
+
+@app.post("/api/lyrics/override")
+def override_lyrics(
+    req: LyricsOverrideRequest,
+    request: Request,
+    x_admin_token: Optional[str] = Header(default=None),
+):
+    _require_local_or_admin(request, x_admin_token)
+    _validate_video_id(req.video_id)
+    try:
+        return manager.override_lyrics_text(req.video_id, req.mode, req.text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.get("/api/lyrics/{video_id}")

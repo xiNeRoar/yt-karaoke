@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/icon.svg" />
-  <link rel="stylesheet" href="/static/app.css?v=2.5.0" />
+  <link rel="stylesheet" href="/static/app.css?v=2.6.0" />
 </head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -111,6 +111,7 @@
             <button id="off-up" class="seg-mini" type="button">+0.2s</button>
           </div>
           <button id="btn-ai-align" class="tool-pill" type="button">AI 對齊</button>
+          <button id="btn-edit-lyrics" class="tool-pill" type="button" hidden>修詞</button>
           <span class="legend">
             <i class="lg-m"></i>男 <i class="lg-f"></i>女 <i class="lg-a"></i>合
           </span>
@@ -376,7 +377,25 @@
     </div>
   </div>
 
-  <script src="/static/qr.js?v=2.5.0"></script>
-  <script src="/static/app.js?v=2.5.0"></script>
+  <!-- Localhost-Only Verified Lyrics Editor Modal (hidden on public web) -->
+  <div id="lyrics-edit-modal" class="modal-backdrop" hidden>
+    <div class="modal-sheet lyrics-edit-sheet" role="dialog" aria-modal="true" aria-label="修訂歌詞">
+      <div class="sheet-head">
+        <span class="sheet-title">修訂歌詞</span>
+        <button id="btn-close-lyrics-edit" class="icon-btn" type="button" aria-label="關閉">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <textarea id="lyrics-edit-text" class="lyrics-textarea" rows="12" placeholder="每行一句歌詞（儲存後自動對齊並鎖定）" spellcheck="false"></textarea>
+      <div id="lyrics-edit-err" class="form-err"></div>
+      <div class="btn-row-2">
+        <button id="btn-cancel-lyrics-edit" class="btn-outline" type="button">取消</button>
+        <button id="btn-save-lyrics-edit" class="btn-solid" type="button">儲存並對齊</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/qr.js?v=2.6.0"></script>
+  <script src="/static/app.js?v=2.6.0"></script>
 </body>
 </html>

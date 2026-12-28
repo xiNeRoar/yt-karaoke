@@ -8048,6 +8048,7 @@ def align_official_lyrics_with_stable_ts(
     meta_lang: str = "",
     lang_out: Optional[dict] = None,
     title_hint: str = "",
+    verified_ground_truth: bool = False,
 ) -> tuple[list[dict], str, bool]:
     """Force-align 100% REAL official lyrics text directly onto isolated vocals.mp3.
     Automatically detects mid-song starts, skipped/swapped concert verses, or encores and
@@ -8162,7 +8163,11 @@ def align_official_lyrics_with_stable_ts(
             else:
                 raise
 
-        needs_live, reason = _alignment_needs_live_rematch(aligned, audio_dur, db_profile, step_sec, time_map=time_map, lang=lang)
+        needs_live, reason = (
+            (False, "verified_ground_truth")
+            if verified_ground_truth
+            else _alignment_needs_live_rematch(aligned, audio_dur, db_profile, step_sec, time_map=time_map, lang=lang)
+        )
         if needs_live:
             print(f"[Lyrics] Detected non-standard live/abridged structure ({reason}); engaging section-anchored live alignment...", flush=True)
             live_lines = _run_live_safe()
@@ -9586,6 +9591,7 @@ def fallback_free_transcribe(
                     vocals_path, audio_16k, db_profile, step_sec, gem_lines,
                     device_mode, first_onset, prefer_live=False,
                     shazam_already_tried=True, title_hint=title_hint,
+                    verified_ground_truth=True,
                 )
                 if gem_aligned and len(gem_aligned) >= 4:
                     return gem_aligned, "cloud:gemini_free"
@@ -9874,6 +9880,167 @@ def write_status(status_file: Path, payload: dict) -> None:
     write_json_atomic(status_file, payload, stamp_updated_at=True)
 
 
+def _romanize_for_chorus_voting(text: str) -> str:
+    """Language-agnostic phonetic signature for whole-song cross-chorus self-voting."""
+    toks = _tokenize_and_romanize_line_for_ctc(text or "", set("abcdefghijklmnopqrstuvwxyz'"), is_ja=bool(re.search(r"[\u3040-\u30ff]", text or "")))
+    return "".join(rom for _, rom in toks)
+
+
+def _run_dual_local_ensemble_refinement(
+    audio_16k: np.ndarray,
+    device_mode: str,
+    db_profile: np.ndarray,
+    step_sec: float,
+    first_onset: float,
+    detected_lang: str,
+    title_hint: str,
+    sub_lang: str = "",
+    meta_lang: str = "",
+) -> tuple[list[dict], str]:
+    """Pillar-2 Local Idle Refinement: orthogonal dual-architecture ASR ensemble
+    (FireRedASR2-AED Conformer-AED x koelony Qwen3-ASR-1.7B Cantonese-HK LLM)
+    + whole-song cross-chorus self-voting + 20ms MMS_FA CTC alignment.
+    Sequential model load/unload keeps peak GPU VRAM <= 5.1 GB.
+    """
+    from lyrics_refiner import (
+        _cantonese_colloquial_ratio,
+        apply_cross_chorus_self_voting,
+        merge_dual_asr_texts,
+    )
+
+    if device_mode == "cpu" or audio_16k is None or len(audio_16k) < 16000 * 3:
+        return [], ""
+    free_mb = query_free_vram_mb()
+    if free_mb < FIRERED2_AED_MIN_VRAM_MB:
+        return [], ""
+    if re.search(r"[\u3040-\u30ff\uac00-\ud7af]", title_hint or ""):
+        return [], ""
+    if detected_lang and detected_lang.lower() not in ("yue", "zh", "cantonese", "chinese", ""):
+        return [], ""
+
+    chunks = _split_audio_for_qwen3_asr(audio_16k, db_profile, step_sec, first_onset, max_sec=28.0)
+    if not chunks:
+        return [], ""
+
+    import torch
+    if not torch.cuda.is_available():
+        return [], ""
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+    # Pass A: FireRedASR2-AED (Conformer-AED, ~2.3 GB VRAM)
+    fr_texts: list[str] = [""] * len(chunks)
+    fr_model = None
+    try:
+        from huggingface_hub import snapshot_download
+        from fireredasr2.asr import FireRedAsr2, FireRedAsr2Config
+
+        try:
+            model_dir = snapshot_download(FIRERED2_AED_REPO, local_files_only=True)
+        except Exception:
+            model_dir = snapshot_download(FIRERED2_AED_REPO)
+        cfg = FireRedAsr2Config(use_gpu=True, use_half=True, beam_size=3, return_timestamp=False)
+        fr_model = FireRedAsr2.from_pretrained("aed", model_dir, cfg)
+        batch_size = 4 if free_mb >= 4500 else 2
+        idx_cursor = 0
+        for bi in range(0, len(chunks), batch_size):
+            sub = chunks[bi : bi + batch_size]
+            uttids = [f"r{bi + k}" for k in range(len(sub))]
+            wav_datas = [(16000, (np.clip(seg, -1.0, 1.0) * 32767.0).astype(np.int16)) for (_, _, seg) in sub]
+            res = fr_model.transcribe(uttids, wav_datas)
+            for r in res:
+                if idx_cursor < len(fr_texts):
+                    fr_texts[idx_cursor] = str(r.get("text") or "").strip()
+                    idx_cursor += 1
+    except Exception as exc:
+        print(f"[LyricsRefine] FireRedASR2-AED pass skipped: {exc}", file=sys.stderr, flush=True)
+    finally:
+        if fr_model is not None:
+            del fr_model
+        _release_torch_vram()
+
+    # Pass B: koelony/Qwen3-ASR-1.7B-Cantonese-HK (LLM-Audio, ~5.1 GB VRAM, or 0.6B if tight)
+    hk_texts: list[str] = [""] * len(chunks)
+    hk_model = None
+    free_after_a = query_free_vram_mb()
+    if free_after_a >= QWEN3_ASR_06B_MIN_VRAM_MB:
+        use_17b = free_after_a >= QWEN3_ASR_17B_MIN_VRAM_MB
+        hk_repo = QWEN3_ASR_CANTONESE_MODEL if use_17b else QWEN3_ASR_CANTONESE_MODEL_06B
+        try:
+            from qwen_asr import Qwen3ASRModel
+
+            bs = 8 if use_17b else 2
+            try:
+                hk_model = Qwen3ASRModel.from_pretrained(
+                    hk_repo, dtype=dtype, device_map="cuda:0",
+                    max_inference_batch_size=bs, max_new_tokens=512, local_files_only=True,
+                )
+            except Exception as exc:
+                if _is_cuda_runtime_error(exc):
+                    raise
+                hk_model = Qwen3ASRModel.from_pretrained(
+                    hk_repo, dtype=dtype, device_map="cuda:0",
+                    max_inference_batch_size=bs, max_new_tokens=512,
+                )
+            batch_audio = [(seg, 16000) for (_, _, seg) in chunks]
+            res_hk = hk_model.transcribe(audio=batch_audio, language="Cantonese", return_time_stamps=False)
+            for k, r in enumerate(res_hk):
+                if k < len(hk_texts):
+                    hk_texts[k] = str(getattr(r, "text", "") or "").strip()
+        except Exception as exc:
+            print(f"[LyricsRefine] koelony pass skipped: {exc}", file=sys.stderr, flush=True)
+        finally:
+            if hk_model is not None:
+                del hk_model
+            _release_torch_vram()
+
+    has_fr = sum(len(t) for t in fr_texts) >= 8
+    has_hk = sum(len(t) for t in hk_texts) >= 8
+    if not has_fr and not has_hk:
+        return [], ""
+
+    song_colloq = _cantonese_colloquial_ratio(" ".join(hk_texts if has_hk else fr_texts))
+    merged_texts: list[str] = []
+    tot_disagree = 0
+    for ft, ht in zip(fr_texts, hk_texts):
+        if has_fr and has_hk:
+            mt, nd = merge_dual_asr_texts(ft, ht, song_colloquial_ratio=song_colloq)
+            merged_texts.append(mt)
+            tot_disagree += nd
+        else:
+            merged_texts.append(to_hk_traditional(ft or ht))
+
+    chunk_langs = ["Cantonese"] * len(chunks)
+    aligned = _align_asr_chunks_with_qwen3_aligner(chunks, merged_texts, chunk_langs, first_onset, dtype)
+    if not aligned:
+        return [], ""
+
+    # Stage 2: 20ms MMS_FA CTC forced alignment -> yields exact per-line `_ctc_conf`
+    refined_lines, s2_eng = _refine_stage2_words(
+        aligned, audio_16k, db_profile, step_sec, device_mode, first_onset,
+        sub_lang=sub_lang, meta_lang=meta_lang, title_hint=title_hint,
+    )
+    # Whole-song cross-chorus self-voting using acoustic CTC confidence weights!
+    voted_lines, chorus_fixes = apply_cross_chorus_self_voting(refined_lines, _romanize_for_chorus_voting)
+    if chorus_fixes > 0:
+        print(
+            f"[LyricsRefine] Cross-chorus self-voting fixed {chorus_fixes} repeated-chorus line(s); re-aligning 20ms CTC.",
+            file=sys.stderr,
+            flush=True,
+        )
+        voted_lines, s2_eng = _refine_stage2_words(
+            voted_lines, audio_16k, db_profile, step_sec, device_mode, first_onset,
+            sub_lang=sub_lang, meta_lang=meta_lang, title_hint=title_hint,
+        )
+    print(
+        f"[LyricsRefine] Dual ensemble completed (fr={has_fr}, hk={has_hk}, colloq={song_colloq:.3f}, "
+        f"resolved={tot_disagree}, chorus_fixes={chorus_fixes}, lines={len(voted_lines)}, eng={s2_eng}).",
+        file=sys.stderr,
+        flush=True,
+    )
+    return voted_lines, ("ensemble_firered_koelony_ctc_ai" if s2_eng == "ctc" else "ensemble_firered_koelony_ai")
+
+
 def main() -> int:
     _apply_cpu_thread_limits()
     parser = argparse.ArgumentParser()
@@ -9883,6 +10050,8 @@ def main() -> int:
     parser.add_argument("--status-file", required=True)
     parser.add_argument("--device-mode", choices=["auto", "gpu", "cpu"], default="auto")
     parser.add_argument("--force-ai", choices=["0", "1"], default="0")
+    parser.add_argument("--refine-mode", choices=["0", "1"], default="0")
+    parser.add_argument("--custom-lyrics-file", default="")
     parser.add_argument("--title", default="")
     parser.add_argument("--duration", type=float, default=0.0)
     parser.add_argument("--inst-path", default="")
@@ -9894,7 +10063,9 @@ def main() -> int:
     vocals_path = Path(args.vocals_path)
     inst_path = Path(args.inst_path) if args.inst_path else None
     meta_file = Path(args.meta_file) if args.meta_file else None
+    custom_lyrics_file = Path(args.custom_lyrics_file) if args.custom_lyrics_file else None
     force_ai = args.force_ai == "1"
+    refine_mode = args.refine_mode == "1"
     started = time.time()
 
     meta_data: dict = {}
@@ -9994,27 +10165,201 @@ def main() -> int:
             yt_lines = _sanitize_subtitle_lines(yt_lines)
 
         full_title_hint = f"{title} {yt_artist}".strip()
+        cached_vocal_profile = None
 
         def _emit_lyrics_result(
             source_id: str,
             label_txt: str,
             raw_lines_out: list[dict],
             audio_ref: Optional[np.ndarray] = None,
+            db_ref: Optional[np.ndarray] = None,
+            step_ref: float = 0.1,
+            quality_override: Optional[str] = None,
         ) -> int:
             """Single canonical output gate across ALL lyrics exit paths: guarantees 100% consistent
-            speaker-role normalization, untagged-duet YIN F0 fallback, '?' sanitization & atomic JSON write.
+            speaker-role normalization, untagged-duet YIN F0 fallback, '?' sanitization, objective
+            quality-state stamping ('draft'|'refined'|'official'|'verified') & atomic JSON write.
             """
+            from lyrics_refiner import classify_initial_lyrics_quality, compute_lyrics_quality_score
+
+            eff_db = db_ref
+            eff_step = step_ref
+            if eff_db is None and cached_vocal_profile is not None:
+                eff_db = cached_vocal_profile[1]
+                eff_step = cached_vocal_profile[2]
+            q_metrics = compute_lyrics_quality_score(raw_lines_out, db_profile=eff_db, step_sec=eff_step)
+            qual = quality_override or classify_initial_lyrics_quality(source_id, q_metrics)
+            now_ts = time.time()
             result = {
                 "video_id": args.video_id,
                 "title": title,
                 "source": source_id,
                 "source_label": label_txt,
+                "quality": qual,
+                "quality_score": q_metrics["score"],
+                "ctc_median": q_metrics["ctc_median"],
+                "vocal_coverage": q_metrics["vocal_coverage"],
                 "lines": _sanitize_lyric_lines_output(raw_lines_out, audio_16k=audio_ref, title_hint=full_title_hint),
-                "created_at": time.time(),
+                "created_at": now_ts,
             }
+            if qual == "refined":
+                result["refined_at"] = now_ts
+            elif qual == "verified":
+                result["verified_at"] = now_ts
             out_file.parent.mkdir(parents=True, exist_ok=True)
             write_json_atomic(out_file, result, stamp_updated_at=False)
             update("finalizing", 98, "載入歌詞中...")
+            return 0
+
+        # Pillar 3 (Physical 100.0% Ground-Truth Ceiling): Admin/User Verified Custom Lyrics Text -> 2s 20ms CTC Auto-Align!
+        if custom_lyrics_file and custom_lyrics_file.exists():
+            raw_custom = custom_lyrics_file.read_text(encoding="utf-8", errors="ignore")
+            custom_lines = [
+                re.sub(r"[\x00-\x1f\x7f]+", " ", ln).strip()
+                for ln in raw_custom.splitlines()
+                if ln and ln.strip()
+            ]
+            if len(custom_lines) < 2:
+                raise RuntimeError("自訂歌詞行數過少（最少 2 行）")
+            if not vocals_path.exists():
+                raise RuntimeError("找不到人聲檔，無法自動對齊時間軸")
+            update("running", 30, "對齊已驗證歌詞中...")
+            audio_16k_v, db_prof_v, step_v, onset_v = detect_vocal_energy_profile(vocals_path)
+            if len(audio_16k_v) < 16000:
+                raise RuntimeError("人聲檔過短，無法對齊")
+            lang_out_v: dict = {}
+            v_lines, _, _ = align_official_lyrics_with_stable_ts(
+                vocals_path, audio_16k_v, db_prof_v, step_v, custom_lines,
+                args.device_mode, onset_v, prefer_live=False,
+                inst_path=inst_path, shazam_already_tried=True,
+                sub_lang=yt_lang, meta_lang=yt_video_lang, lang_out=lang_out_v,
+                title_hint=full_title_hint,
+                verified_ground_truth=True,
+            )
+            if not v_lines:
+                # Even-distribute fallback if stable-ts skipped; Stage-2 20ms CTC still refines every word!
+                v_dur = len(audio_16k_v) / 16000.0
+                v_span = max(2.0, v_dur - onset_v)
+                v_lines = [
+                    {
+                        "start": round(onset_v + (i / len(custom_lines)) * v_span, 2),
+                        "end": round(onset_v + ((i + 1) / len(custom_lines)) * v_span, 2),
+                        "text": txt,
+                        "words": [],
+                    }
+                    for i, txt in enumerate(custom_lines)
+                ]
+            update("running", 75, "精修逐字時間軸...")
+            v_lines, v_s2 = _refine_stage2_words(
+                v_lines, audio_16k_v, db_prof_v, step_v, args.device_mode, onset_v,
+                sub_lang=yt_lang, meta_lang=yt_video_lang, detected_lang=lang_out_v.get("lang", ""),
+                title_hint=full_title_hint,
+            )
+            return _emit_lyrics_result(
+                "verified_ctc_align" if v_s2 == "ctc" else "verified_align",
+                "已驗證歌詞",
+                v_lines,
+                audio_ref=audio_16k_v,
+                db_ref=db_prof_v,
+                step_ref=step_v,
+                quality_override="verified",
+            )
+
+        # Pillar 2 (Idle Background Lyrics Refinement): Upgrade 'draft' lyrics -> 'refined' via
+        # optional Free-Tier Gemini 2.5 Flash OR local orthogonal FireRed2 x koelony ensemble + cross-chorus self-voting,
+        # strictly gated by Pareto acoustic monotonicity (NEVER degrades, NEVER overwrites 'verified'!).
+        if refine_mode:
+            from lyrics_refiner import compute_lyrics_quality_score, should_accept_refinement
+
+            old_data: dict = {}
+            if out_file.exists():
+                try:
+                    old_data = json.loads(out_file.read_text(encoding="utf-8"))
+                except Exception:
+                    old_data = {}
+            if old_data.get("quality") == "verified":
+                update("finalizing", 99, "已驗證歌詞無需精修")
+                return 0
+            if not vocals_path.exists():
+                raise RuntimeError("找不到人聲檔，無法背景精修")
+
+            audio_16k_r, db_prof_r, step_r, onset_r = detect_vocal_energy_profile(vocals_path)
+            if len(audio_16k_r) < 16000 * 5:
+                return 0
+            old_lines = old_data.get("lines") or []
+            old_metrics = compute_lyrics_quality_score(old_lines, db_profile=db_prof_r, step_sec=step_r)
+            if old_data.get("ctc_median") and old_metrics["ctc_median"] == 0.0:
+                old_metrics["ctc_median"] = float(old_data["ctc_median"])
+                old_metrics["score"] = float(old_data.get("quality_score") or old_metrics["score"])
+
+            # Path A: Optional zero-cost Free-Tier Gemini 2.5 Flash (if billing-disabled key configured & circuit OK)
+            if os.environ.get("GEMINI_API_KEY", "").strip():
+                try:
+                    from gemini_lyrics import transcribe_vocals_with_gemini_free_tier
+                    rt_dir = Path(os.environ.get("KARAOKE_RUNTIME_DIR") or str(Path(__file__).resolve().parent))
+                    quota_path = rt_dir / "tmp" / "gemini_quota.json"
+                    thr_r = _adaptive_vocal_threshold_db(db_prof_r) if len(db_prof_r) > 0 else -45.0
+                    act_r = float(np.sum(db_prof_r > thr_r)) * step_r if len(db_prof_r) > 0 else 0.0
+                    gem_raw = transcribe_vocals_with_gemini_free_tier(
+                        vocals_path, quota_path, active_vocal_sec=act_r, title_hint=full_title_hint
+                    )
+                    if gem_raw and len(gem_raw) >= 4:
+                        gem_s1, _, _ = align_official_lyrics_with_stable_ts(
+                            vocals_path, audio_16k_r, db_prof_r, step_r, gem_raw,
+                            args.device_mode, onset_r, prefer_live=False,
+                            shazam_already_tried=True, title_hint=full_title_hint,
+                            verified_ground_truth=True,
+                        )
+                        if gem_s1:
+                            gem_s2, g_eng = _refine_stage2_words(
+                                gem_s1, audio_16k_r, db_prof_r, step_r, args.device_mode, onset_r,
+                                sub_lang=yt_lang, meta_lang=yt_video_lang, title_hint=full_title_hint,
+                            )
+                            new_m = compute_lyrics_quality_score(gem_s2, db_profile=db_prof_r, step_sec=step_r)
+                            ok_p, reason_p = should_accept_refinement(old_metrics, new_m, refinement_kind="gemini")
+                            print(f"[LyricsRefine] Gemini Pareto check: ok={ok_p} ({reason_p})", file=sys.stderr, flush=True)
+                            if ok_p:
+                                return _emit_lyrics_result(
+                                    "gemini_flash_ctc_ai" if g_eng == "ctc" else "gemini_flash_ai",
+                                    "精修歌詞",
+                                    gem_s2,
+                                    audio_ref=audio_16k_r,
+                                    db_ref=db_prof_r,
+                                    step_ref=step_r,
+                                    quality_override="refined",
+                                )
+                except Exception as exc:
+                    print(f"[LyricsRefine] Gemini path skipped ({exc}); running local dual ensemble.", file=sys.stderr, flush=True)
+
+            # Path B: 100% Free Local Dual-Architecture Ensemble (FireRedASR2-AED x koelony) + Cross-Chorus Self-Voting
+            det_l_r = detect_lyrics_language([str(ln.get("text") or "") for ln in old_lines], sub_lang=yt_lang) if old_lines else ""
+            ens_lines, ens_src = _run_dual_local_ensemble_refinement(
+                audio_16k_r, args.device_mode, db_prof_r, step_r, onset_r,
+                detected_lang=det_l_r, title_hint=full_title_hint,
+                sub_lang=yt_lang, meta_lang=yt_video_lang,
+            )
+            if ens_lines:
+                new_m = compute_lyrics_quality_score(ens_lines, db_profile=db_prof_r, step_sec=step_r)
+                ok_p, reason_p = should_accept_refinement(old_metrics, new_m, refinement_kind="ensemble")
+                print(f"[LyricsRefine] Local Ensemble Pareto check: ok={ok_p} ({reason_p})", file=sys.stderr, flush=True)
+                if ok_p:
+                    return _emit_lyrics_result(
+                        ens_src,
+                        "精修歌詞",
+                        ens_lines,
+                        audio_ref=audio_16k_r,
+                        db_ref=db_prof_r,
+                        step_ref=step_r,
+                        quality_override="refined",
+                    )
+
+            # Existing draft was already Pareto-optimal (or non-Chinese track): stamp refined_at so idle queue doesn't spin!
+            if old_data and old_lines:
+                old_data["quality"] = "refined"
+                old_data["refined_at"] = time.time()
+                old_data["quality_score"] = old_metrics["score"]
+                write_json_atomic(out_file, old_data, stamp_updated_at=False)
+            update("finalizing", 99, "精修檢查完成")
             return 0
 
         # Layer 1: Human YouTube subtitles — NEVER ship 0-word linear-sweep lines when vocals.mp3 exists,
@@ -10024,7 +10369,6 @@ def main() -> int:
         yt_force_ai_fallback_lines: list[str] = []
         prefetched_official: Optional[tuple[Optional[list[dict]], list[str], str]] = None
         prefetched_official_meta: dict = {}
-        cached_vocal_profile = None
         if yt_lines and not force_ai:
             if not vocals_path.exists():
                 return _emit_lyrics_result("youtube_sub", "同步字幕", yt_lines, audio_ref=None)
@@ -10272,6 +10616,8 @@ def main() -> int:
                         "同步字幕",
                         yt_ref,
                         audio_ref=audio_16k_yt,
+                        db_ref=db_prof_yt,
+                        step_ref=step_yt,
                     )
             # Stage-2 skipped -> keep these exact human YouTube lines ONLY if they cover vocals and weren't upgraded!
             if cc_covers_vocals and not cc_upgraded_to_duet:
@@ -10426,7 +10772,10 @@ def main() -> int:
                     lrc_synced, audio_16k, db_profile, step_sec, first_onset
                 )
                 if verified_yrc and len(verified_yrc) >= 6:
-                    return _emit_lyrics_result("netease_yrc_verified", "同步歌詞", verified_yrc, audio_ref=audio_16k)
+                    return _emit_lyrics_result(
+                        "netease_yrc_verified", "同步歌詞", verified_yrc,
+                        audio_ref=audio_16k, db_ref=db_profile, step_ref=step_sec,
+                    )
 
         # Fast-path acoustic alignment when we have studio LRC scaffold (~2.0s total with 20ms CTC!):
         # Auto-compensate MV-vs-Spotify intro offset AND enforce 3 acoustic gates:
@@ -10490,6 +10839,8 @@ def main() -> int:
                         "同步歌詞",
                         s2_lines,
                         audio_ref=audio_16k,
+                        db_ref=db_profile,
+                        step_ref=step_sec,
                     )
 
         # Layer 2B: Automatic Shazam audio fingerprinting when title did NOT resolve >=2 multi-song pools or found nothing.
@@ -10570,7 +10921,7 @@ def main() -> int:
                         sub_lang=yt_lang, meta_lang=yt_video_lang, title_hint=full_title_hint,
                     )
                     src = _format_free_asr_source(fb_dev, fb_s2)
-                    return _emit_lyrics_result(src, "同步歌詞", fb_lines, audio_ref=audio_16k)
+                    return _emit_lyrics_result(src, "同步歌詞", fb_lines, audio_ref=audio_16k, db_ref=db_profile, step_ref=step_sec)
             if ai_lines:
                 update("running", 82, "精修歌詞時間軸...")
                 ai_lines, s2_eng = _refine_stage2_words(
@@ -10600,7 +10951,7 @@ def main() -> int:
                             s2_eng = fb_s2
                             used_dev = fb_dev
                             src = _format_free_asr_source(fb_dev, fb_s2)
-                            return _emit_lyrics_result(src, "同步歌詞", ai_lines, audio_ref=audio_16k)
+                            return _emit_lyrics_result(src, "同步歌詞", ai_lines, audio_ref=audio_16k, db_ref=db_profile, step_ref=step_sec)
             if len(shazam_tracks) >= 2:
                 src = "mashup_ctc_align" if s2_eng == "ctc" else ("mashup_qwen3_align" if s2_eng == "qwen3" else "mashup_shazam_align")
             elif used_live:
@@ -10702,7 +11053,7 @@ def main() -> int:
         if not ai_lines:
             raise RuntimeError("暫未能對齊歌詞")
 
-        return _emit_lyrics_result(src, label, ai_lines, audio_ref=audio_16k)
+        return _emit_lyrics_result(src, label, ai_lines, audio_ref=audio_16k, db_ref=db_profile, step_ref=step_sec)
     except Exception as exc:
         update("error", 0, "暫未能載入歌詞", error=str(exc))
         print(f"[LyricsWorker Error] {exc}", file=sys.stderr, flush=True)

@@ -1622,3 +1622,27 @@ body.tv-mode .lyrics-stage.wf-active {
 .full {
   width: 100%;
 }
+
+.lyrics-edit-sheet {
+  max-width: 520px;
+}
+
+.lyrics-textarea {
+  width: 100%;
+  min-height: 260px;
+  max-height: 55dvh;
+  padding: 12px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hi);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.65;
+  resize: vertical;
+  outline: none;
+}
+
+.lyrics-textarea:focus {
+  border-color: var(--blue);
+}

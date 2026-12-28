@@ -2302,6 +2302,74 @@
       if (stage.current) loadLyrics(stage.current.video_id, true);
     });
 
+    // Localhost-only Pillar-3 Verified Lyrics Editor (never shown on public karaoke.xinehub.com)
+    const isLocalHost = (location.hostname === "127.0.0.1" || location.hostname === "localhost");
+    const editBtn = $("btn-edit-lyrics");
+    const editModal = $("lyrics-edit-modal");
+    if (isLocalHost && editBtn && editModal) {
+      editBtn.hidden = false;
+      const closeEditModal = () => { editModal.hidden = true; };
+      const openEditModal = async () => {
+        if (!stage.current || !stage.current.video_id) {
+          showToast("請先播放歌曲", true);
+          return;
+        }
+        $("lyrics-edit-err").textContent = "";
+        const curText = (stage.lyrics || []).map((l) => cleanLyricText(l.text || "")).filter(Boolean).join("\n");
+        $("lyrics-edit-text").value = curText;
+        editModal.hidden = false;
+        if (!curText) {
+          const r = await apiJson(`/api/lyrics/raw/${stage.current.video_id}?mode=pure`);
+          if (r.ok && r.data && typeof r.data.text === "string" && !$("lyrics-edit-text").value) {
+            $("lyrics-edit-text").value = r.data.text;
+          }
+        }
+      };
+      const saveEditModal = async () => {
+        if (!stage.current || !stage.current.video_id) return;
+        const vid = stage.current.video_id;
+        const rawTxt = ($("lyrics-edit-text").value || "").trim();
+        if (!rawTxt) {
+          $("lyrics-edit-err").textContent = "請輸入歌詞";
+          return;
+        }
+        $("lyrics-edit-err").textContent = "";
+        const saveBtn = $("btn-save-lyrics-edit");
+        saveBtn.disabled = true;
+        const origLbl = saveBtn.textContent;
+        saveBtn.textContent = "對齊中...";
+        try {
+          const r = await apiJson("/api/lyrics/override", {
+            method: "POST",
+            body: { video_id: vid, mode: "pure", text: rawTxt },
+          });
+          if (!r.ok || !r.data || !Array.isArray(r.data.lines) || r.data.lines.length === 0) {
+            $("lyrics-edit-err").textContent = (r.data && r.data.detail) || "儲存失敗，請重試";
+            return;
+          }
+          if (stage.current && stage.current.video_id === vid) {
+            clearInterval(stage.lyricsPollTimer);
+            stage.lyrics = r.data.lines;
+            stage.lyricsStatusText = "";
+            stage.renderedTopIdx = -1;
+            stage.renderedBotIdx = -1;
+            buildWaterfallLyrics(stage.lyrics);
+            updateStageEmptyAndStandby();
+          }
+          closeEditModal();
+          showToast("已鎖定驗證歌詞並完成對齊");
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = origLbl;
+        }
+      };
+      editBtn.addEventListener("click", openEditModal);
+      $("btn-close-lyrics-edit").addEventListener("click", closeEditModal);
+      $("btn-cancel-lyrics-edit").addEventListener("click", closeEditModal);
+      editModal.addEventListener("click", (e) => { if (e.target === editModal) closeEditModal(); });
+      $("btn-save-lyrics-edit").addEventListener("click", saveEditModal);
+    }
+
     // Waterfall manual scroll yield: never fight the user's thumb while browsing lyrics
     const wfBox = $("lyrics-waterfall");
     if (wfBox) {

@@ -158,6 +158,10 @@ class KaraokeSeparatorManager:
         self._lyrics_upload_epoch: int = 0
         self._hq_upgrade_backoff: Dict[str, float] = {}
         self._hq_upgrade_min_vram_mb = int(os.environ.get("KARAOKE_HQ_UPGRADE_VRAM_MB", "3500"))
+        self._pending_lyrics_refinements: "OrderedDict[str, str]" = OrderedDict()
+        self._lyrics_refine_max = 200
+        self._lyrics_refine_backoff: Dict[str, float] = {}
+        self._lyrics_refine_min_vram_mb = int(os.environ.get("KARAOKE_LYRICS_REFINE_VRAM_MB", "4000"))
 
         self.cuda_available, self.gpu_name, _, _ = query_nvidia_gpu()
         env_mode = os.environ.get("KARAOKE_DEVICE", "auto").strip().lower()
@@ -227,7 +231,10 @@ class KaraokeSeparatorManager:
                         continue
                     shutil.rmtree(p, ignore_errors=True)
                 elif p.is_file() and p.name.startswith((
-                    "voc_", "inst_", "pre_voc_", "pre_inst_", "hq_voc_", "hq_inst_", "meta_", "hq_upgrade_", "ul_lyrics_"
+                    "voc_", "inst_", "pre_voc_", "pre_inst_", "hq_voc_", "hq_inst_",
+                    "meta_", "hq_upgrade_", "ul_lyrics_",
+                    "refine_voc_", "refine_inst_", "refine_meta_", "refine_out_", "refine_st_",
+                    "custom_lyrics_", "ov_voc_", "ov_inst_", "ov_meta_",
                 )):
                     try:
                         p.unlink(missing_ok=True)
@@ -248,6 +255,10 @@ class KaraokeSeparatorManager:
             # Background idle HQ upgrader: when GPU has ample free VRAM (>= 3.5 GB) and no user jobs are active,
             # silently re-separates older/CPU songs with MelBand RoFormer Inst FVX and replaces them in cache!
             threading.Thread(target=self._bg_gpu_hq_upgrader_loop, daemon=True, name="hq-idle-upgrader").start()
+
+            # Pillar-2 Background Idle Lyrics Refiner: when GPU is idle (>=4 GB free VRAM or Free-Tier Gemini key set),
+            # silently upgrades 'draft' ASR lyrics -> 'refined' via dual-model ensemble + cross-chorus self-voting + Pareto gate!
+            threading.Thread(target=self._bg_lyrics_refiner_loop, daemon=True, name="lyrics-idle-refiner").start()
 
     def _put_lyrics_mem(self, video_id: str, data: dict) -> None:
         with self._lock:
@@ -475,15 +486,20 @@ class KaraokeSeparatorManager:
             if idle_for_lyrics and self.device_mode != "cpu" and has_gpu_ly and free_mb_ly >= 2200:
                 cur_ly = self.get_lyrics(vid, mode)
                 cur_src = str(cur_ly.get("source") or "")
+                cur_qual = str(cur_ly.get("quality") or "")
                 keep_sources = {
                     "netease_yrc_verified",
                     "youtube_sub_ctc", "lrclib_ctc_align",
                     "ctc_forced_align", "live_ctc_align", "mashup_ctc_align",
                     "ctc_phrase_rescue_align", "whisper_ctc_ai",
+                    "firered2_ctc_ai", "firered2_ai",
                     "qwen3_cantonese_hk_ctc_ai", "qwen3_cantonese_hk_ai",
                     "qwen3_asr_ctc_ai", "qwen3_asr_ai",
+                    "ensemble_firered_koelony_ctc_ai", "ensemble_firered_koelony_ai",
+                    "gemini_flash_ctc_ai", "gemini_flash_ai",
+                    "verified_ctc_align", "verified_align",
                 }
-                if cur_src not in keep_sources:
+                if cur_qual not in ("verified", "refined") and cur_src not in keep_sources:
                     self.start_lyrics_generation(
                         vid, mode, force_ai=True,
                         local_vocals_hint=pre_voc_hint, local_inst_hint=pre_inst_hint,
@@ -1383,6 +1399,8 @@ class KaraokeSeparatorManager:
             with self._lock:
                 self._lyrics_mem_cache.pop(video_id, None)
                 self._lyrics_gdrive_missing.pop(video_id, None)
+                self._pending_lyrics_refinements.pop(video_id, None)
+                self._lyrics_refine_backoff.pop(video_id, None)
                 self._bump_lyrics_upload_gen(video_id)
                 for m in ([mode] if mode else list(MODELS.keys())):
                     self._hq_upgrade_backoff.pop(self._job_key(video_id, m), None)
@@ -1402,6 +1420,8 @@ class KaraokeSeparatorManager:
             with self._lock:
                 self._lyrics_mem_cache.clear()
                 self._lyrics_gdrive_missing.clear()
+                self._pending_lyrics_refinements.clear()
+                self._lyrics_refine_backoff.clear()
                 self._lyrics_upload_gen.clear()
                 self._lyrics_upload_epoch += 1
                 self._hq_upgrade_backoff.clear()
@@ -1522,9 +1542,9 @@ class KaraokeSeparatorManager:
                     except Exception:
                         pass
 
-        if not force_ai:
-            existing = self.get_lyrics(video_id, mode)
-            if existing.get("status") == "ready":
+        existing = self.get_lyrics(video_id, mode)
+        if existing.get("status") == "ready":
+            if (not force_ai) or (existing.get("quality") == "verified"):
                 _cleanup_hints()
                 return existing
 
@@ -1546,6 +1566,8 @@ class KaraokeSeparatorManager:
             if force_ai:
                 self._lyrics_mem_cache.pop(video_id, None)
                 self._lyrics_gdrive_missing.pop(video_id, None)
+                self._pending_lyrics_refinements.pop(video_id, None)
+                self._lyrics_refine_backoff.pop(video_id, None)
                 self._bump_lyrics_upload_gen(video_id)
                 try:
                     self._lyrics_file(video_id).unlink(missing_ok=True)
@@ -1731,6 +1753,11 @@ class KaraokeSeparatorManager:
                         raise RuntimeError("暫未能對齊歌詞")
 
                     self._put_lyrics_mem(video_id, data)
+                    if str(data.get("quality") or "") == "draft":
+                        self.enqueue_lyrics_refinement(video_id, mode)
+                    else:
+                        with self._lock:
+                            self._pending_lyrics_refinements.pop(video_id, None)
                     _write_json_atomic(
                         status_file,
                         {"video_id": video_id, "status": "ready", "progress": 100, "stage_text": "歌詞已就緒", "error": None},
@@ -1841,6 +1868,412 @@ class KaraokeSeparatorManager:
             with self._lock:
                 self._lyrics_in_progress.discard(video_id)
             for _tf in (temp_vocals, temp_inst, temp_meta_file):
+                if _tf and _tf.exists():
+                    try:
+                        _tf.unlink()
+                    except Exception:
+                        pass
+
+    # -------------------- Pillar 2: Idle Background Lyrics Refinement --------------------
+    def enqueue_lyrics_refinement(self, video_id: str, mode: str = "pure") -> bool:
+        """Queue a 'draft' lyrics track for silent idle-GPU dual-model/Gemini refinement (bounded LRU)."""
+        if not video_id:
+            return False
+        with self._lock:
+            self._pending_lyrics_refinements[video_id] = mode
+            self._pending_lyrics_refinements.move_to_end(video_id)
+            while len(self._pending_lyrics_refinements) > self._lyrics_refine_max:
+                self._pending_lyrics_refinements.popitem(last=False)
+        return True
+
+    def count_pending_lyrics_refinements(self) -> int:
+        with self._lock:
+            return len(self._pending_lyrics_refinements)
+
+    def _bg_lyrics_refiner_loop(self) -> None:
+        time.sleep(45)
+        while True:
+            refined = False
+            try:
+                refined = bool(self._maybe_refine_one_draft_lyrics())
+            except Exception as exc:
+                self.log.warning("LyricsRefine", f"Idle refiner loop warning: {str(exc)[:240]}")
+            time.sleep(20 if refined else 90)
+
+    def _maybe_refine_one_draft_lyrics(self) -> bool:
+        """Silently upgrade one 'draft' song -> 'refined' when GPU is idle (NEVER disrupts live singers or 'verified' lyrics!)."""
+        if self.pause_new_jobs:
+            return False
+        with self._lock:
+            if self._queued_keys or self._lyrics_in_progress or self._migration_state.get("running"):
+                return False
+            if not self._pending_lyrics_refinements:
+                return False
+
+        has_gemini = bool((self.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")).strip())
+        has_gpu, _, free_mb, _ = query_nvidia_gpu()
+        can_local_gpu = (self.device_mode != "cpu") and has_gpu and (free_mb >= self._lyrics_refine_min_vram_mb)
+        if not has_gemini and not can_local_gpu:
+            return False
+
+        now = time.time()
+        candidate: Optional[tuple[str, str]] = None
+        with self._lock:
+            expired = [k for k, ts in self._lyrics_refine_backoff.items() if ts <= now]
+            for k in expired:
+                self._lyrics_refine_backoff.pop(k, None)
+            for vid, m in list(self._pending_lyrics_refinements.items()):
+                if self._lyrics_refine_backoff.get(vid, 0.0) <= now:
+                    candidate = (vid, m)
+                    break
+        if not candidate:
+            return False
+
+        if not self._lyrics_lock.acquire(blocking=False):
+            return False
+
+        vid, mode = candidate
+        temp_voc: Optional[Path] = None
+        temp_inst: Optional[Path] = None
+        temp_meta: Optional[Path] = None
+        refine_out: Optional[Path] = None
+        refine_st: Optional[Path] = None
+        try:
+            with self._lock:
+                if self.pause_new_jobs or self._queued_keys or self._lyrics_in_progress:
+                    return False
+                start_epoch = self._lyrics_upload_epoch
+                start_gen = self._lyrics_upload_gen.get(vid, 0)
+
+            cur = self.get_lyrics(vid, mode)
+            cur_qual = str(cur.get("quality") or "")
+            if cur.get("status") != "ready" or cur_qual in ("verified", "refined", "official"):
+                with self._lock:
+                    self._pending_lyrics_refinements.pop(vid, None)
+                return False
+
+            # Locate vocals.mp3 privately so Drive cleanup can never race with refinement
+            local_voc = self.get_cache_dir(vid, mode) / "vocals.mp3"
+            if local_voc.exists():
+                temp_voc = TEMP_DIR / f"refine_voc_{vid}_{int(now)}.mp3"
+                shutil.copy2(local_voc, temp_voc)
+            elif self.gdrive.is_configured() and self.gdrive.has_song(vid, mode):
+                temp_voc = TEMP_DIR / f"refine_voc_{vid}_{int(now)}.mp3"
+                if not self.gdrive.download_file(vid, mode, "vocals.mp3", temp_voc):
+                    temp_voc = None
+            if not temp_voc or not temp_voc.exists():
+                with self._lock:
+                    self._lyrics_refine_backoff[vid] = time.time() + 21600
+                return False
+
+            meta = self.get_meta(vid, mode) or {}
+            if (
+                not meta.get("yt_meta_present")
+                and self.gdrive.is_configured()
+                and self.gdrive.has_song(vid, mode)
+            ):
+                remote_meta = self.gdrive.read_json(vid, mode, "meta.json")
+                if isinstance(remote_meta, dict) and remote_meta:
+                    meta = {**meta, **remote_meta}
+            if meta:
+                temp_meta = TEMP_DIR / f"refine_meta_{vid}_{int(now)}.json"
+                temp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+            # Seed private copy of current draft lyrics so live requests remain 100% uninterrupted while refining
+            refine_out = TEMP_DIR / f"refine_out_{vid}_{int(now)}.json"
+            refine_st = TEMP_DIR / f"refine_st_{vid}_{int(now)}.json"
+            seed_payload = {k: v for k, v in cur.items() if k not in ("status", "progress", "stage_text", "_mem_cached_at")}
+            _write_json_atomic(refine_out, seed_payload, stamp_updated_at=False)
+
+            eff_mode = "auto" if can_local_gpu else "cpu"
+            cmd = [
+                sys.executable,
+                "-u",
+                str(LYRICS_WORKER_SCRIPT),
+                f"--video-id={vid}",
+                f"--vocals-path={temp_voc}",
+                f"--out-file={refine_out}",
+                f"--status-file={refine_st}",
+                f"--device-mode={eff_mode}",
+                "--force-ai=0",
+                "--refine-mode=1",
+                f"--title={meta.get('title') or ''}",
+                f"--duration={float(meta.get('duration') or 0.0)}",
+            ]
+            if temp_meta and temp_meta.exists():
+                cmd.append(f"--meta-file={temp_meta}")
+
+            ly_env = os.environ.copy()
+            if eff_mode == "cpu":
+                ly_env["CUDA_VISIBLE_DEVICES"] = "-1"
+            if self.gemini_api_key and not ly_env.get("GEMINI_API_KEY"):
+                ly_env["GEMINI_API_KEY"] = self.gemini_api_key
+            ly_env.setdefault("GEMINI_MAX_DAILY_CALLS", str(self.gemini_max_daily_calls))
+            ly_env["KARAOKE_RUNTIME_DIR"] = str(RUNTIME_DIR)
+
+            self.log.info("LyricsRefine", f"Start idle refinement for {vid} ({mode}) | vram={free_mb:.0f}MB gemini={has_gemini}")
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(BASE_DIR),
+                env=ly_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+            )
+            proc_key = f"refine__{vid}"
+            with self._lock:
+                self._active_procs[proc_key] = proc
+            try:
+                out_log, _ = proc.communicate(timeout=420)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                with self._lock:
+                    self._lyrics_refine_backoff[vid] = time.time() + 21600
+                self.log.warning("LyricsRefine", f"Refinement timeout ({vid}); retry in 6h")
+                return False
+            finally:
+                with self._lock:
+                    self._active_procs.pop(proc_key, None)
+
+            if proc.returncode != 0 or not refine_out.exists():
+                with self._lock:
+                    self._lyrics_refine_backoff[vid] = time.time() + 21600
+                self.log.warning(
+                    "LyricsRefine",
+                    f"Refinement skipped ({vid}, rc={proc.returncode}): {summarize_worker_stderr(out_log or '', max_chars=400)}",
+                )
+                return False
+
+            new_data = json.loads(refine_out.read_text(encoding="utf-8"))
+            if not isinstance(new_data, dict) or not new_data.get("lines"):
+                with self._lock:
+                    self._pending_lyrics_refinements.pop(vid, None)
+                return False
+
+            # Guard against concurrent cache deletion or Pillar-3 verified override while refining!
+            with self._lock:
+                if self._lyrics_upload_epoch != start_epoch or self._lyrics_upload_gen.get(vid, 0) != start_gen:
+                    self._pending_lyrics_refinements.pop(vid, None)
+                    return False
+                cur_mem = self._lyrics_mem_cache.get(vid)
+                if cur_mem and cur_mem.get("quality") == "verified":
+                    self._pending_lyrics_refinements.pop(vid, None)
+                    return False
+                self._bump_lyrics_upload_gen(vid)
+
+            self._put_lyrics_mem(vid, new_data)
+            live_file = self._lyrics_file(vid)
+            live_file.parent.mkdir(parents=True, exist_ok=True)
+            _write_json_atomic(live_file, new_data, stamp_updated_at=False)
+
+            if self.storage_mode == "gdrive" and self.gdrive.is_configured() and self.gdrive.has_song(vid, mode):
+                uploaded_ok = False
+                for _attempt in range(3):
+                    if self.gdrive.upload_single_file(vid, mode, live_file, remote_name="lyrics.json"):
+                        uploaded_ok = True
+                        break
+                    if _attempt < 2:
+                        time.sleep(2.0 * (2 ** _attempt))
+                if uploaded_ok:
+                    try:
+                        live_file.unlink(missing_ok=True)
+                        parent = self.cache_dir / vid
+                        if parent.exists() and not any(parent.iterdir()):
+                            parent.rmdir()
+                    except Exception:
+                        pass
+
+            with self._lock:
+                self._pending_lyrics_refinements.pop(vid, None)
+                self._lyrics_refine_backoff.pop(vid, None)
+            self.log.info(
+                "LyricsRefine",
+                f"Upgraded {vid} -> quality={new_data.get('quality')} source={new_data.get('source')} score={new_data.get('quality_score')}",
+            )
+            self.log.trigger_sync_async()
+            return True
+        except Exception as exc:
+            with self._lock:
+                self._lyrics_refine_backoff[vid] = time.time() + 21600
+            self.log.warning("LyricsRefine", f"Refinement error ({vid}): {str(exc)[:240]}")
+            return False
+        finally:
+            self._lyrics_lock.release()
+            for _tf in (temp_voc, temp_inst, temp_meta, refine_out, refine_st):
+                if _tf and _tf.exists():
+                    try:
+                        _tf.unlink()
+                    except Exception:
+                        pass
+
+    # -------------------- Pillar 3: Physical 100.0% Ground-Truth Verified Override --------------------
+    def override_lyrics_text(self, video_id: str, mode: str, text: str) -> dict:
+        """Align owner-supplied verified plain-text lyrics with 20ms CTC and lock `quality='verified'` permanently."""
+        raw_lines = [
+            re.sub(r"[\x00-\x1f\x7f]+", " ", ln).strip()
+            for ln in (text or "").splitlines()
+            if ln and ln.strip()
+        ]
+        if len(raw_lines) < 2:
+            raise ValueError("歌詞最少需要 2 行")
+        if len(raw_lines) > 300:
+            raise ValueError("歌詞行數上限為 300 行")
+        clean_text = "\n".join(raw_lines)
+        if len(clean_text.encode("utf-8")) > 32768:
+            raise ValueError("歌詞文字長度超過上限 (32 KB)")
+
+        temp_custom = TEMP_DIR / f"custom_lyrics_{video_id}_{time.monotonic_ns()}.txt"
+        temp_voc: Optional[Path] = None
+        temp_inst: Optional[Path] = None
+        temp_meta: Optional[Path] = None
+        sf = self._lyrics_status_file(video_id)
+        key = f"lyrics_override__{video_id}"
+        try:
+            temp_custom.write_text(clean_text, encoding="utf-8")
+            with self._lock:
+                self._lyrics_in_progress.add(video_id)
+                self._pending_lyrics_refinements.pop(video_id, None)
+                self._lyrics_refine_backoff.pop(video_id, None)
+                self._bump_lyrics_upload_gen(video_id)
+
+            _acquire_lock_with_heartbeat(self._lyrics_lock, sf, queued_stage_text="對齊已驗證歌詞中...")
+            try:
+                local_voc = self.get_cache_dir(video_id, mode) / "vocals.mp3"
+                if local_voc.exists():
+                    temp_voc = TEMP_DIR / f"ov_voc_{video_id}_{int(time.time())}.mp3"
+                    shutil.copy2(local_voc, temp_voc)
+                elif self.gdrive.is_configured() and self.gdrive.has_song(video_id, mode):
+                    temp_voc = TEMP_DIR / f"ov_voc_{video_id}_{int(time.time())}.mp3"
+                    if not self.gdrive.download_file(video_id, mode, "vocals.mp3", temp_voc):
+                        temp_voc = None
+                if not temp_voc or not temp_voc.exists():
+                    raise FileNotFoundError("找不到此曲人聲檔，請先完成伴奏分軌再修詞。")
+
+                local_inst = self.get_cache_dir(video_id, mode) / "instrumental.mp3"
+                if local_inst.exists():
+                    temp_inst = TEMP_DIR / f"ov_inst_{video_id}_{int(time.time())}.mp3"
+                    shutil.copy2(local_inst, temp_inst)
+
+                meta = self.get_meta(video_id, mode) or {}
+                if (
+                    not meta.get("yt_meta_present")
+                    and self.gdrive.is_configured()
+                    and self.gdrive.has_song(video_id, mode)
+                ):
+                    remote_meta = self.gdrive.read_json(video_id, mode, "meta.json")
+                    if isinstance(remote_meta, dict) and remote_meta:
+                        meta = {**meta, **remote_meta}
+                if meta:
+                    temp_meta = TEMP_DIR / f"ov_meta_{video_id}_{int(time.time())}.json"
+                    temp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+                out_file = self._lyrics_file(video_id)
+                has_gpu, _, free_mb, _ = query_nvidia_gpu()
+                if self.device_mode == "cpu" or not has_gpu:
+                    eff_mode = "cpu"
+                elif self.device_mode == "gpu":
+                    eff_mode = "gpu"
+                else:
+                    eff_mode = "auto" if free_mb >= 1200 else "cpu"
+
+                cmd = [
+                    sys.executable,
+                    "-u",
+                    str(LYRICS_WORKER_SCRIPT),
+                    f"--video-id={video_id}",
+                    f"--vocals-path={temp_voc}",
+                    f"--out-file={out_file}",
+                    f"--status-file={sf}",
+                    f"--device-mode={eff_mode}",
+                    "--force-ai=0",
+                    f"--custom-lyrics-file={temp_custom}",
+                    f"--title={meta.get('title') or ''}",
+                    f"--duration={float(meta.get('duration') or 0.0)}",
+                ]
+                if temp_inst and temp_inst.exists():
+                    cmd.append(f"--inst-path={temp_inst}")
+                if temp_meta and temp_meta.exists():
+                    cmd.append(f"--meta-file={temp_meta}")
+
+                ly_env = os.environ.copy()
+                if eff_mode == "cpu":
+                    ly_env["CUDA_VISIBLE_DEVICES"] = "-1"
+                ly_env["KARAOKE_RUNTIME_DIR"] = str(RUNTIME_DIR)
+
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(BASE_DIR),
+                    env=ly_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                )
+                with self._lock:
+                    self._active_procs[key] = proc
+                try:
+                    out_log, _ = proc.communicate(timeout=300)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    raise RuntimeError("已驗證歌詞對齊逾時")
+                finally:
+                    with self._lock:
+                        self._active_procs.pop(key, None)
+
+                if proc.returncode != 0 or not out_file.exists():
+                    raise RuntimeError(
+                        f"已驗證歌詞對齊失敗：{summarize_worker_stderr(out_log or '', max_chars=300)}"
+                    )
+
+                data = json.loads(out_file.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or not data.get("lines"):
+                    raise RuntimeError("對齊結果為空")
+                data["quality"] = "verified"
+                data.setdefault("verified_at", time.time())
+                _write_json_atomic(out_file, data, stamp_updated_at=False)
+
+                self._put_lyrics_mem(video_id, data)
+                _write_json_atomic(
+                    sf,
+                    {"video_id": video_id, "status": "ready", "progress": 100, "stage_text": "已驗證歌詞", "error": None},
+                )
+
+                # Synchronously persist verified lyrics to Google Drive BEFORE returning so live state converges!
+                if self.storage_mode == "gdrive" and self.gdrive.is_configured() and self.gdrive.has_song(video_id, mode):
+                    uploaded_ok = False
+                    for _attempt in range(3):
+                        if self.gdrive.upload_single_file(video_id, mode, out_file, remote_name="lyrics.json"):
+                            uploaded_ok = True
+                            break
+                        if _attempt < 2:
+                            time.sleep(2.0 * (2 ** _attempt))
+                    if uploaded_ok:
+                        try:
+                            out_file.unlink(missing_ok=True)
+                            parent = self.cache_dir / video_id
+                            if parent.exists() and not any(parent.iterdir()):
+                                parent.rmdir()
+                        except Exception:
+                            pass
+                    else:
+                        self.log.warning("Lyrics", f"Drive upload failed for verified lyrics ({video_id}); kept local copy")
+
+                self.log.info("Lyrics", f"Verified custom lyrics locked for {video_id} ({len(data['lines'])} lines)")
+                self.log.trigger_sync_async()
+                return {"status": "ready", "progress": 100, "stage_text": data.get("source_label", "已驗證歌詞"), **data}
+            finally:
+                self._lyrics_lock.release()
+        finally:
+            with self._lock:
+                self._lyrics_in_progress.discard(video_id)
+            for _tf in (temp_custom, temp_voc, temp_inst, temp_meta):
                 if _tf and _tf.exists():
                     try:
                         _tf.unlink()

@@ -1515,6 +1515,9 @@ def generate_lyrics(req: LyricsRequest, request: Request):
         raise HTTPException(status_code=429, detail="歌詞請求過於頻繁，請稍後再試。")
 
     if req.force_ai:
+        existing_verified = gw.get_cached_lyrics(req.video_id, req.mode)
+        if existing_verified and existing_verified.get("quality") == "verified":
+            return {"status": "ready", "progress": 100, "stage_text": existing_verified.get("source_label", "已驗證歌詞"), **existing_verified}
         if not gw.has_song(req.video_id, req.mode):
             raise HTTPException(status_code=404, detail="請先完成伴奏分軌再對齊歌詞")
         if not gw._can_force_ai_lyrics(req.video_id):
