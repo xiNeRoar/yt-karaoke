@@ -176,6 +176,9 @@ class KaraokeSeparatorManager:
         self.rate_limit_per_10min = 5
         self.max_clients = 100
         self.max_video_duration_min = 15
+        # Optional Zero-Cost Free-Tier Gemini 2.5 Flash lyrics fallback (strictly opt-in; never committed!)
+        self.gemini_api_key = ""
+        self.gemini_max_daily_calls = 40
 
         self.gdrive = GoogleDriveStorage(GDRIVE_INDEX_FILE, enable_remote=not _IS_TEST_MODE)
         self.log = CloudSyncedLogger(
@@ -576,25 +579,29 @@ class KaraokeSeparatorManager:
                     self.max_clients = max(5, min(500, int(cfg["max_clients"])))
                 if cfg.get("max_video_duration_min"):
                     self.max_video_duration_min = max(1, min(180, int(cfg["max_video_duration_min"])))
+                if isinstance(cfg.get("gemini_api_key"), str):
+                    self.gemini_api_key = cfg["gemini_api_key"].strip()
+                if cfg.get("gemini_max_daily_calls") is not None:
+                    self.gemini_max_daily_calls = max(0, min(500, int(cfg["gemini_max_daily_calls"])))
             except Exception:
                 pass
 
     def save_config(self) -> None:
         try:
-            _write_json_atomic(
-                CONFIG_FILE,
-                {
-                    "cache_dir": str(self.cache_dir),
-                    "max_cache_mb": self.max_cache_mb,
-                    "storage_mode": self.storage_mode,
-                    "pause_new_jobs": self.pause_new_jobs,
-                    "max_queue_size": self.max_queue_size,
-                    "rate_limit_per_10min": self.rate_limit_per_10min,
-                    "max_clients": self.max_clients,
-                    "max_video_duration_min": self.max_video_duration_min,
-                },
-                stamp_updated_at=False,
-            )
+            payload = {
+                "cache_dir": str(self.cache_dir),
+                "max_cache_mb": self.max_cache_mb,
+                "storage_mode": self.storage_mode,
+                "pause_new_jobs": self.pause_new_jobs,
+                "max_queue_size": self.max_queue_size,
+                "rate_limit_per_10min": self.rate_limit_per_10min,
+                "max_clients": self.max_clients,
+                "max_video_duration_min": self.max_video_duration_min,
+                "gemini_max_daily_calls": self.gemini_max_daily_calls,
+            }
+            if self.gemini_api_key:
+                payload["gemini_api_key"] = self.gemini_api_key
+            _write_json_atomic(CONFIG_FILE, payload, stamp_updated_at=False)
         except Exception:
             pass
 
@@ -1671,6 +1678,10 @@ class KaraokeSeparatorManager:
                 ly_env = os.environ.copy()
                 if eff_mode == "cpu":
                     ly_env["CUDA_VISIBLE_DEVICES"] = "-1"
+                if self.gemini_api_key and not ly_env.get("GEMINI_API_KEY"):
+                    ly_env["GEMINI_API_KEY"] = self.gemini_api_key
+                ly_env.setdefault("GEMINI_MAX_DAILY_CALLS", str(self.gemini_max_daily_calls))
+                ly_env["KARAOKE_RUNTIME_DIR"] = str(RUNTIME_DIR)
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(BASE_DIR),

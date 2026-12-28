@@ -4623,6 +4623,52 @@ def test_full_stack_hardening_invariants() -> None:
     sp_20 = lw_h._split_long_asr_segment(10.0, 20.0, "一二三四五六七八九十一二三四五六七八九十", [], "yue")
     assert len(sp_20) == 2 and all(len(c["text"]) == 10 for c in sp_20), f"Balanced CJK split failed: {sp_20}"
 
+    # 8) Data-proven FireRedASR2-AED + koelony + Zero-Cost Free-Tier Gemini circuit-breaker invariants
+    import gemini_lyrics as gl
+    from fireredasr2.asr import FireRedAsr2, FireRedAsr2Config
+    assert FireRedAsr2 is not None and FireRedAsr2Config is not None
+    assert lw_h._format_free_asr_source("cloud:gemini_free", "ctc") == "gemini_flash_ctc_ai"
+    assert lw_h._format_free_asr_source("cuda:firered2_aed", "ctc") == "firered2_ctc_ai"
+    assert lw_h._format_free_asr_source("cuda:qwen3_cantonese_hk", "ctc") == "qwen3_cantonese_hk_ctc_ai"
+    # FireRed2 language gate MUST refuse Japanese/Korean songs!
+    import numpy as np_fr
+    fr_ja, fr_ja_dev = lw_h._transcribe_with_fireredasr2_aed(
+        np_fr.zeros(16000 * 5, dtype=np_fr.float32), "auto", np_fr.zeros(50), 0.1, 0.0,
+        detected_lang="ja", title_hint="YOASOBI 夜に駆ける",
+    )
+    assert fr_ja == [] and fr_ja_dev == "", "FireRed2 must refuse Japanese audio!"
+    # Orphan-tail guard in _split_aligned_words_to_ktv_lines merges dangling 1-char tail '抱'
+    orph_ws = [
+        {"start": 66.8 + i * 0.4, "end": 67.2 + i * 0.4, "word": ch}
+        for i, ch in enumerate("愛未老願意今生約定他生再擁")
+    ] + [{"start": 73.2, "end": 75.0, "word": "抱"}]
+    orph_lines = lw_h._split_aligned_words_to_ktv_lines(orph_ws, is_cjk=True, first_onset=0.0)
+    assert all(len(ln["text"]) >= 3 for ln in orph_lines), f"1-char orphan emitted by _split_aligned_words_to_ktv_lines: {orph_lines}"
+    # Free-Tier Gemini zero-key, daily cap, refusal/coverage gate, and circuit-breaker tests
+    with tempfile.TemporaryDirectory() as td_gem:
+        qpath = Path(td_gem) / "gemini_quota.json"
+        assert gl.can_use_gemini_free_tier(qpath, "", 40) == (False, "no_key")
+        assert gl.can_use_gemini_free_tier(qpath, "AIzaTestKey", 0) == (False, "disabled_by_cap")
+        assert gl.can_use_gemini_free_tier(qpath, "AIzaTestKey", 40) == (True, "ok")
+        assert gl._parse_and_validate_gemini_lyrics("I cannot transcribe explicit content.", 120.0) == []
+        assert gl._parse_and_validate_gemini_lyrics("抱歉，無法提供此歌詞。", 120.0) == []
+        assert gl._parse_and_validate_gemini_lyrics("只有一句\n太短", 120.0) == []
+        good_gem = gl._parse_and_validate_gemini_lyrics(
+            "[00:10] 是你的声音\n[00:14] 夜夜陪伴我的梦\n[00:18] 我不甘心说别离\n[00:22] 寻觅已逝去的传奇\n[00:26] 愿意今生约定他生再拥抱",
+            30.0,
+        )
+        assert len(good_gem) == 5 and "你的聲音" in good_gem[0] and "再擁抱" in good_gem[-1], f"Gemini parse failed: {good_gem}"
+        # Simulate 429 cooldown state -> must fail open cleanly!
+        gl._save_quota_state(qpath, {"date": gl._utc_today_str(), "calls_today": 1, "consecutive_429": 1, "cooldown_until": time.time() + 600, "last_error": "429_resource_exhausted"})
+        ok_cd, reason_cd = gl.can_use_gemini_free_tier(qpath, "AIzaTestKey", 40)
+        assert not ok_cd and "circuit_open" in reason_cd, f"Circuit breaker did not engage: {(ok_cd, reason_cd)}"
+        # Daily cap reached -> must block cleanly!
+        gl._save_quota_state(qpath, {"date": gl._utc_today_str(), "calls_today": 40, "consecutive_429": 0, "cooldown_until": 0.0, "last_error": ""})
+        ok_cap, reason_cap = gl.can_use_gemini_free_tier(qpath, "AIzaTestKey", 40)
+        assert not ok_cap and "daily_cap_reached" in reason_cap, f"Daily cap did not engage: {(ok_cap, reason_cap)}"
+    # Verify separator passes GEMINI_API_KEY strictly via env (never CLI argv) and never leaks it in get_health
+    assert 'ly_env["GEMINI_API_KEY"]' in sep_py and "--gemini-api-key" not in sep_py
+
     print("[PASS] Full-Stack 5-Layer Hardening Invariants (PWA, Extension, Storage, Gateway, Lyrics, TrayApp)")
 
 

@@ -22,6 +22,9 @@ dependencies = [
     "pypinyin>=0.53.0",
     "pykakasi>=2.3.0",
     "hangul-romanize>=0.1.0",
+    "kaldiio>=2.18.0",
+    "kaldi-native-fbank>=1.24.0",
+    "sentencepiece>=0.2.0",
 ]
 
 [[tool.uv.index]]
