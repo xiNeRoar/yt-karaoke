@@ -5039,7 +5039,11 @@ def test_web_acceleration_and_k_room_completeness_v270() -> None:
 
                 # Host directly plays a different song locally -> added_by MUST reset to '房主' (never inherit '小美')!
                 ws_h.send_json({"type": "host_sync", "video_id": "ddddddddddd", "title": "房主自選", "duration": 180.0, "paused": False})
-                snap_now = test_rm.get_room_public_state(code)
+                for _ in range(12):
+                    snap_now = test_rm.get_room_public_state(code)
+                    if snap_now and (snap_now.get("current") or {}).get("video_id") == "ddddddddddd":
+                        break
+                    time.sleep(0.02)
                 assert snap_now and snap_now["current"]["video_id"] == "ddddddddddd"
                 assert snap_now["current"]["added_by"] == "房主", f"Stale added_by leaked onto Host song: {snap_now['current']}"
 
@@ -5240,6 +5244,7 @@ def test_legal_boilerplate_desc_hooks_title_card_and_low_conf_ctc_invariants() -
     assert "desc_uncensored_upgrade" in lw_src and "YouTube Description (Official)" in lw_src
     assert "YouTube Human Subtitles (Official)" in lw_src
     assert "low_conf_distorted" in lw_src and "sc_li < 0.04" in lw_src
+    assert "allow_local_patch: bool = True" in lw_src and "allow_local_patch=allow_local_arb" in lw_src
 
     import numpy as np
     db20_fx = np.full(8000, -18.0, dtype=np.float32)  # 160s active singing

@@ -9398,6 +9398,7 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
     device_mode: str,
     first_onset: float,
     title_hint: str = "",
+    allow_local_patch: bool = True,
 ) -> tuple[list[dict], bool, int]:
     """First-Principles Post-CTC Acoustic-Text Arbiter:
     Zero cost (0ms, 0 VRAM) on healthy official songs. Fires ONLY when CTC phoneme confidence collapses on:
@@ -9425,7 +9426,7 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
     # Structural invariant: when CTC ran on the song (`len(scored) >= 6`), a line MISSING `_ctc_conf`
     # means CTC alignment FAILED completely on that block -> score = 0.0 (NOT 1.0!).
     local_spans: list[tuple[int, int]] = []
-    if not is_global_collapse and med_sc >= 0.14:
+    if allow_local_patch and not is_global_collapse and med_sc >= 0.14:
         local_thr = min(0.14, max(0.06, 0.42 * med_sc))
         bridge_thr = min(0.16, max(0.08, 0.48 * med_sc))
         n_ln = len(lines)
@@ -11227,9 +11228,17 @@ def main() -> int:
                     title_hint=full_title_hint,
                 )
                 if s2_eng == "ctc":
+                    # Native video-authored lyrics (uploader's own YouTube Description / Human Subtitles) already match
+                    # THIS exact video: keep global collapse check (med_sc < 0.10), skip local Case-B Qwen3-ASR rewrite
+                    # so heavy-vocoder/auto-tune choruses never waste 5.5GB VRAM or risk corrupting official text!
+                    allow_local_arb = not (
+                        (lrc_src or "").startswith("YouTube Description")
+                        or (lrc_src or "").startswith("YouTube Human Subtitles")
+                    )
                     ai_lines, arb_rejected, arb_patched = _arbitrate_low_confidence_spans_with_qwen3_asr(
                         ai_lines, audio_16k, db_profile, step_sec, args.device_mode, first_onset,
                         title_hint=full_title_hint,
+                        allow_local_patch=allow_local_arb,
                     )
                     if arb_rejected:
                         update("running", 86, "偵測到改詞版本，改用 AI 實聽轉錄...")
