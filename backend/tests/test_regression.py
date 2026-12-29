@@ -4771,7 +4771,18 @@ def test_three_pillar_eventual_consistency_lyrics_architecture() -> None:
     assert n_fixes == 1 and voted[4]["text"] == "誰明浪子心底的哀愁", f"Cross-chorus self-voting failed: fixes={n_fixes}, L4={voted[4]}"
     assert voted[0]["text"] == "今天起不再為你回頭" and voted[2]["text"] == "明日路遙遠也要獨行"
 
-    # 5) Pillar 2 & 3 Manager State Machine: Idle refinement queue + 'verified' immutability under force_ai=True
+    # 5) Pillar 2 & 3 Manager State Machine: Idle refinement queue + legacy free-ASR auto-enqueue + 'verified' immutability
+    legacy_vid = "LegacyAsr11"
+    sep_mod.manager._put_lyrics_mem(legacy_vid, {
+        "video_id": legacy_vid,
+        "source": "qwen3_cantonese_hk_ctc_ai",
+        "lines": [{"start": 1.0, "end": 3.0, "text": "舊版單模型快取", "words": []}],
+    })
+    with sep_mod.manager._lock:
+        assert legacy_vid in sep_mod.manager._pending_lyrics_refinements, "Legacy unrefined free-ASR song must auto-enqueue for Pillar-2 refinement!"
+        sep_mod.manager._pending_lyrics_refinements.pop(legacy_vid, None)
+    sep_mod.manager.clear_lyrics_mem_cache(legacy_vid)
+
     test_vid = "Verified123"
     sep_mod.manager.enqueue_lyrics_refinement(test_vid, "pure")
     assert sep_mod.manager.count_pending_lyrics_refinements() >= 1

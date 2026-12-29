@@ -261,6 +261,7 @@ class KaraokeSeparatorManager:
             threading.Thread(target=self._bg_lyrics_refiner_loop, daemon=True, name="lyrics-idle-refiner").start()
 
     def _put_lyrics_mem(self, video_id: str, data: dict) -> None:
+        should_enqueue = False
         with self._lock:
             stamped = dict(data)
             stamped["_mem_cached_at"] = time.time()
@@ -269,6 +270,17 @@ class KaraokeSeparatorManager:
             while len(self._lyrics_mem_cache) > self._lyrics_mem_max:
                 self._lyrics_mem_cache.popitem(last=False)
             self._lyrics_gdrive_missing.pop(video_id, None)
+            qual = str(data.get("quality") or "").strip().lower()
+            src = str(data.get("source") or "").strip().lower()
+            is_legacy_free_asr = (not qual) and any(
+                src.startswith(p) for p in ("firered2_", "qwen3_cantonese_hk_", "qwen3_asr_", "whisper_")
+            )
+            if qual == "draft" or is_legacy_free_asr:
+                should_enqueue = True
+            elif qual in ("refined", "official", "verified"):
+                self._pending_lyrics_refinements.pop(video_id, None)
+        if should_enqueue:
+            self.enqueue_lyrics_refinement(video_id, "pure")
 
     def _mark_lyrics_missing(self, video_id: str) -> None:
         with self._lock:
@@ -1891,14 +1903,14 @@ class KaraokeSeparatorManager:
             return len(self._pending_lyrics_refinements)
 
     def _bg_lyrics_refiner_loop(self) -> None:
-        time.sleep(45)
+        time.sleep(15)
         while True:
             refined = False
             try:
                 refined = bool(self._maybe_refine_one_draft_lyrics())
             except Exception as exc:
                 self.log.warning("LyricsRefine", f"Idle refiner loop warning: {str(exc)[:240]}")
-            time.sleep(20 if refined else 90)
+            time.sleep(10 if refined else 90)
 
     def _maybe_refine_one_draft_lyrics(self) -> bool:
         """Silently upgrade one 'draft' song -> 'refined' when GPU is idle (NEVER disrupts live singers or 'verified' lyrics!)."""
