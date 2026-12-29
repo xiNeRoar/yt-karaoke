@@ -3668,7 +3668,10 @@ def test_adversarial_pipeline_audit_fixes() -> None:
     ext_src = (ROOT / "extension" / "content.js").read_text(encoding="utf-8")
     bg_src = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
     pw_src = (ROOT / "extension" / "pitch-worklet.js").read_text(encoding="utf-8")
-    assert 'download_file(video_id, mode, "instrumental.mp3"' in sep_src, "Drive instrumental.mp3 parity missing!"
+    assert (
+        'download_file(video_id, mode, "instrumental.mp3"' in sep_src
+        or ('_materialize_stem_copy(video_id, mode, "instrumental.mp3"' in sep_src and "self.gdrive.download_file(video_id, mode, filename, dest)" in sep_src)
+    ), "Drive instrumental.mp3 parity missing!"
     assert '"audio_ver": audio_ver' in sep_src and '"audio_ver": audio_ver' in gw_src, "audio_ver missing from status endpoints!"
     assert "buildAudioPath" in ext_src and "pollFailCount >= 8" in ext_src, "Extension cache versioning / poll timeout missing!"
     assert r"(?:\?v=[A-Za-z0-9_.-]{1,48})?" in bg_src, "background.js AUDIO_STREAM must allow versioned ?v= query!"
@@ -4616,6 +4619,60 @@ def test_full_stack_hardening_invariants() -> None:
         wdir_nopid = Path(td_pid) / "nopid_pure_123456"
         wdir_nopid.mkdir()
         assert sep_mod._is_active_worker_dir(wdir_nopid) is False
+        # Concurrent startup GC MUST preserve live PID staging dirs (refine/lyrics/override/hq_upgrade) & live _pid<PID>_ files
+        # while removing dead PID dirs/files!
+        jobs_sub = Path(td_pid) / "jobs"
+        jobs_sub.mkdir()
+        live_refine = Path(td_pid) / f"refine_Iwj1dwcsgi8_{os.getpid()}_999"
+        live_refine.mkdir()
+        (live_refine / ".worker.pid").write_text(str(os.getpid()), encoding="utf-8")
+        (live_refine / "vocals.mp3").write_bytes(b"ID3" + b"\x00" * 64)
+        dead_refine = Path(td_pid) / "refine_Iwj1dwcsgi8_99999999_888"
+        dead_refine.mkdir()
+        (dead_refine / ".worker.pid").write_text("99999999", encoding="utf-8")
+        (dead_refine / "vocals.mp3").write_bytes(b"stale")
+        live_ul = Path(td_pid) / f"ul_lyrics_Iwj1dwcsgi8_pid{os.getpid()}_123.json"
+        live_ul.write_text("{}", encoding="utf-8")
+        dead_ul = Path(td_pid) / "ul_lyrics_Iwj1dwcsgi8_pid99999999_123.json"
+        dead_ul.write_text("{}", encoding="utf-8")
+        legacy_refine_voc = Path(td_pid) / "refine_voc_Iwj1dwcsgi8_123.mp3"
+        legacy_refine_voc.write_bytes(b"orphan")
+        sep_mod._cleanup_stale_temp_entries(Path(td_pid), jobs_sub)
+        assert (live_refine / "vocals.mp3").exists(), "Concurrent startup GC deleted live refine staging vocals.mp3!"
+        assert live_ul.exists(), "Concurrent startup GC deleted live PID upload snapshot!"
+        assert not dead_refine.exists(), "Dead PID staging dir was not cleaned up!"
+        assert not dead_ul.exists(), "Dead PID temp file was not cleaned up!"
+        assert not legacy_refine_voc.exists(), "Orphaned legacy refine_voc_ file was not cleaned up!"
+        # _materialize_stem_copy must gracefully survive local-reaper FileNotFoundError & fall back to gdrive, rejecting 0-byte stems
+        orig_temp_dir = sep_mod.TEMP_DIR
+        try:
+            sep_mod.TEMP_DIR = Path(td_pid)
+            st_dir = sep_mod._create_pid_staging_dir("refine", "Iwj1dwcsgi8")
+            assert (st_dir / ".worker.pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+            dest_voc = st_dir / "vocals.mp3"
+            mgr_mat = sep_mod.KaraokeSeparatorManager.__new__(sep_mod.KaraokeSeparatorManager)
+            mgr_mat.cache_dir = Path(td_pid) / "cache"
+            mgr_mat.get_cache_dir = lambda v, m: mgr_mat.cache_dir / v / m
+            class _StubGDrive:
+                def is_configured(self): return True
+                def has_song(self, v, m): return True
+                def download_file(self, v, m, fn, dst):
+                    dst.write_bytes(b"MP3DATA" * 16)
+                    return True
+            mgr_mat.gdrive = _StubGDrive()
+            assert mgr_mat._materialize_stem_copy("Iwj1dwcsgi8", "pure", "vocals.mp3", dest_voc) is True
+            assert dest_voc.exists() and dest_voc.stat().st_size > 0
+            # Reject 0-byte local stem and still recover from Drive
+            bad_local = mgr_mat.get_cache_dir("Iwj1dwcsgi8", "pure")
+            bad_local.mkdir(parents=True, exist_ok=True)
+            (bad_local / "vocals.mp3").write_bytes(b"")
+            dest_voc2 = st_dir / "vocals2.mp3"
+            assert mgr_mat._materialize_stem_copy("Iwj1dwcsgi8", "pure", "vocals.mp3", dest_voc2) is True
+            assert dest_voc2.exists() and dest_voc2.stat().st_size > 0
+            sep_mod._cleanup_staging_hints(dest_voc, dest_voc2)
+            assert not st_dir.exists(), "_cleanup_staging_hints did not remove empty staging dir!"
+        finally:
+            sep_mod.TEMP_DIR = orig_temp_dir
     assert ".worker.pid" in (ROOT / "backend" / "worker.py").read_text(encoding="utf-8")
 
     # 7) Production credit closure (colon-less EN 'Mastered by', bilingual role, Assistant Engineers),

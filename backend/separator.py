@@ -83,7 +83,7 @@ def _is_pid_alive(pid: int) -> bool:
 
 
 def _is_active_worker_dir(work_dir: Path) -> bool:
-    """Protect live worker temp directories from startup cleanup via .worker.pid liveness."""
+    """Protect live worker & staging temp directories from startup cleanup via .worker.pid liveness."""
     pid_file = work_dir / ".worker.pid"
     if not pid_file.exists():
         return False
@@ -92,6 +92,88 @@ def _is_active_worker_dir(work_dir: Path) -> bool:
         return _is_pid_alive(pid)
     except Exception:
         return False
+
+
+_LIVE_PID_FILE_RE = re.compile(r"_pid(\d+)_")
+_STAGING_DIR_PREFIXES = ("refine_", "lyrics_", "override_", "hq_upgrade_", "hq_stems_", "sep_stems_")
+
+
+def _create_pid_staging_dir(prefix: str, video_id: str) -> Path:
+    """Create a per-operation temp directory stamped with .worker.pid so concurrent startups never delete live files."""
+    d = TEMP_DIR / f"{prefix}_{video_id}_{os.getpid()}_{time.monotonic_ns()}"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / ".worker.pid").write_text(str(os.getpid()), encoding="utf-8")
+    return d
+
+
+def _is_live_pid_temp_file(path: Path) -> bool:
+    """Return True if a top-level temp file carries a live creator _pid<PID>_ marker."""
+    m = _LIVE_PID_FILE_RE.search(path.name)
+    if not m:
+        return False
+    try:
+        return _is_pid_alive(int(m.group(1)))
+    except Exception:
+        return False
+
+
+def _cleanup_staging_hints(*paths: Optional[Path]) -> None:
+    """Remove transient hint files and their PID-protected staging dir once consumed."""
+    parents: set[Path] = set()
+    for p in paths:
+        if not p:
+            continue
+        try:
+            if p.parent != TEMP_DIR and p.parent.name.startswith(_STAGING_DIR_PREFIXES):
+                parents.add(p.parent)
+            if p.exists():
+                p.unlink(missing_ok=True)
+        except Exception:
+            pass
+    for parent in parents:
+        try:
+            remaining = [c for c in parent.iterdir() if c.name != ".worker.pid"]
+            if not remaining:
+                shutil.rmtree(parent, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _cleanup_stale_temp_entries(temp_dir: Path, jobs_dir: Path, log=None) -> None:
+    """Remove orphaned temp dirs/files from dead sessions while preserving any live PID-owned staging dirs/files."""
+    if not temp_dir.exists():
+        return
+    active_job_stems: set[str] = set()
+    for p in temp_dir.iterdir():
+        if p.name != "jobs" and p.is_dir():
+            if _is_active_worker_dir(p):
+                parts = p.name.rsplit("_", 2)
+                if len(parts) == 3 and parts[1] in MODELS:
+                    active_job_stems.add(f"{parts[0]}__{parts[1]}.json")
+                if log is not None:
+                    log.warning("Startup", f"Preserved live worker temp dir: {p.name}")
+                continue
+            shutil.rmtree(p, ignore_errors=True)
+        elif p.is_file() and p.name.startswith((
+            "voc_", "inst_", "pre_voc_", "pre_inst_", "hq_voc_", "hq_inst_",
+            "meta_", "hq_upgrade_", "ul_lyrics_",
+            "refine_voc_", "refine_inst_", "refine_meta_", "refine_out_", "refine_st_",
+            "custom_lyrics_", "ov_voc_", "ov_inst_", "ov_meta_",
+        )):
+            if _is_live_pid_temp_file(p):
+                continue
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+    if jobs_dir.exists():
+        for p in jobs_dir.glob("*.json"):
+            if p.name in active_job_stems:
+                continue
+            try:
+                p.unlink()
+            except Exception:
+                pass
 
 
 def find_ffmpeg_dir() -> Optional[str]:
@@ -220,33 +302,7 @@ class KaraokeSeparatorManager:
 
         # Clean stale temp jobs & orphaned stem/meta files from prior session (never touch karaoke_live.log* or active workers)
         if not _IS_TEST_MODE:
-            active_job_stems: set[str] = set()
-            for p in TEMP_DIR.iterdir():
-                if p.name != "jobs" and p.is_dir():
-                    if _is_active_worker_dir(p):
-                        parts = p.name.rsplit("_", 2)
-                        if len(parts) == 3:
-                            active_job_stems.add(f"{parts[0]}__{parts[1]}.json")
-                        self.log.warning("Startup", f"Preserved live worker temp dir: {p.name}")
-                        continue
-                    shutil.rmtree(p, ignore_errors=True)
-                elif p.is_file() and p.name.startswith((
-                    "voc_", "inst_", "pre_voc_", "pre_inst_", "hq_voc_", "hq_inst_",
-                    "meta_", "hq_upgrade_", "ul_lyrics_",
-                    "refine_voc_", "refine_inst_", "refine_meta_", "refine_out_", "refine_st_",
-                    "custom_lyrics_", "ov_voc_", "ov_inst_", "ov_meta_",
-                )):
-                    try:
-                        p.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-            for p in JOBS_DIR.glob("*.json"):
-                if p.name in active_job_stems:
-                    continue
-                try:
-                    p.unlink()
-                except Exception:
-                    pass
+            _cleanup_stale_temp_entries(TEMP_DIR, JOBS_DIR, log=self.log)
 
             # Background zero-local-disk reaper: automatically retries & migrates any song stranded on local disk
             # (e.g. after a transient Google Drive 403 rate-limit spike) so local disk ALWAYS returns to 0.0 MB!
@@ -353,8 +409,8 @@ class KaraokeSeparatorManager:
         vid = candidate["video_id"]
         mode = candidate["mode"]
         key = self._job_key(vid, mode)
-        staging_root = TEMP_DIR / f"hq_upgrade_{vid}_{int(now)}"
-        staging_status = TEMP_DIR / f"hq_upgrade_{vid}_{int(now)}.json"
+        staging_root = _create_pid_staging_dir("hq_upgrade", vid)
+        staging_status = staging_root / "status.json"
         pre_voc_hint: Optional[Path] = None
         pre_inst_hint: Optional[Path] = None
         upgraded_ok = False
@@ -367,7 +423,6 @@ class KaraokeSeparatorManager:
             if (not has_gpu) or (free_mb < self._hq_upgrade_min_vram_mb):
                 return False
 
-            staging_root.mkdir(parents=True, exist_ok=True)
             self.log.info(
                 "HQUpgrade",
                 f"Start idle MelBand Inst FVX upgrade for {vid} ({mode}) | free_vram={free_mb:.0f}MB",
@@ -440,16 +495,15 @@ class KaraokeSeparatorManager:
             upgraded_meta["upgraded_at"] = time.time()
             _write_json_atomic(meta_file, upgraded_meta, stamp_updated_at=False)
 
-            # Prepare hot stem copies before uploading/deleting staging so Qwen3 lyrics upgrade runs with 0s download!
+            # Prepare hot stem copies inside PID-protected staging dir before uploading/deleting staging
             try:
-                pre_voc_hint = TEMP_DIR / f"hq_voc_{vid}_{int(time.time())}.mp3"
+                hq_stems_dir = _create_pid_staging_dir("hq_stems", vid)
+                pre_voc_hint = hq_stems_dir / "vocals.mp3"
                 shutil.copy2(staged_song_dir / "vocals.mp3", pre_voc_hint)
-                pre_inst_hint = TEMP_DIR / f"hq_inst_{vid}_{int(time.time())}.mp3"
+                pre_inst_hint = hq_stems_dir / "instrumental.mp3"
                 shutil.copy2(staged_song_dir / "instrumental.mp3", pre_inst_hint)
             except Exception:
-                for _p in (pre_voc_hint, pre_inst_hint):
-                    if _p and _p.exists():
-                        _p.unlink(missing_ok=True)
+                _cleanup_staging_hints(pre_voc_hint, pre_inst_hint)
                 pre_voc_hint = None
                 pre_inst_hint = None
 
@@ -483,17 +537,8 @@ class KaraokeSeparatorManager:
         finally:
             self._worker_lock.release()
             shutil.rmtree(staging_root, ignore_errors=True)
-            try:
-                staging_status.unlink(missing_ok=True)
-            except Exception:
-                pass
             if not upgraded_ok:
-                for _p in (pre_voc_hint, pre_inst_hint):
-                    if _p and _p.exists():
-                        try:
-                            _p.unlink()
-                        except Exception:
-                            pass
+                _cleanup_staging_hints(pre_voc_hint, pre_inst_hint)
 
         # Run optional 20ms CTC lyrics upgrade AFTER releasing _worker_lock so user separation jobs are NEVER blocked!
         # Re-check idle state AND live free VRAM (>= 2200MB required for idle background upgrade): never contend with user GPU load!
@@ -532,12 +577,7 @@ class KaraokeSeparatorManager:
         except Exception:
             pass
         finally:
-            for _p in (pre_voc_hint, pre_inst_hint):
-                if _p and _p.exists():
-                    try:
-                        _p.unlink()
-                    except Exception:
-                        pass
+            _cleanup_staging_hints(pre_voc_hint, pre_inst_hint)
         return True
 
     def _bg_gdrive_reaper_loop(self) -> None:
@@ -1117,21 +1157,26 @@ class KaraokeSeparatorManager:
                         upload_epoch = self._lyrics_upload_epoch
                         upload_vid_gen = self._lyrics_upload_gen.get(video_id, 0)
 
-                    # Snapshot vocals & instrumental into private temp files so lyrics & Shazam start immediately!
+                    # Snapshot vocals & instrumental into PID-protected temp files so lyrics & Shazam start immediately!
                     local_voc = local_song_dir / "vocals.mp3"
                     local_inst = local_song_dir / "instrumental.mp3"
-                    if local_voc.exists():
+                    sep_stems_dir: Optional[Path] = None
+                    if local_voc.exists() or local_inst.exists():
+                        sep_stems_dir = _create_pid_staging_dir("sep_stems", video_id)
+                    if local_voc.exists() and sep_stems_dir is not None:
                         try:
-                            pre_voc_hint = TEMP_DIR / f"pre_voc_{video_id}_{int(time.time())}.mp3"
+                            pre_voc_hint = sep_stems_dir / "vocals.mp3"
                             shutil.copy2(local_voc, pre_voc_hint)
                         except Exception:
                             pre_voc_hint = None
-                    if local_inst.exists():
+                    if local_inst.exists() and sep_stems_dir is not None:
                         try:
-                            pre_inst_hint = TEMP_DIR / f"pre_inst_{video_id}_{int(time.time())}.mp3"
+                            pre_inst_hint = sep_stems_dir / "instrumental.mp3"
                             shutil.copy2(local_inst, pre_inst_hint)
                         except Exception:
                             pre_inst_hint = None
+                    if sep_stems_dir is not None and not pre_voc_hint and not pre_inst_hint:
+                        shutil.rmtree(sep_stems_dir, ignore_errors=True)
 
                     # Flip to 'ready' IMMEDIATELY so browser plays from local NVMe with ZERO Drive-upload wait!
                     cur = self._read_job_status(video_id, mode) or {}
@@ -1220,12 +1265,7 @@ class KaraokeSeparatorManager:
                             meta_hint=pre_meta_hint,
                         )
                     except Exception:
-                        for _p in (pre_voc_hint, pre_inst_hint):
-                            if _p and _p.exists():
-                                try:
-                                    _p.unlink()
-                                except Exception:
-                                    pass
+                        _cleanup_staging_hints(pre_voc_hint, pre_inst_hint)
             finally:
                 self._worker_lock.release()
         except Exception as exc:
@@ -1617,6 +1657,26 @@ class KaraokeSeparatorManager:
         t.start()
         return init
 
+    def _materialize_stem_copy(self, video_id: str, mode: str, filename: str, dest: Path) -> bool:
+        """Copy stem from local cache or download from Google Drive into `dest`, verifying non-empty bytes."""
+        local_src = self.get_cache_dir(video_id, mode) / filename
+        if local_src.exists():
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(local_src, dest)
+                if dest.exists() and dest.stat().st_size > 0:
+                    return True
+            except OSError:
+                pass
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if self.gdrive.is_configured() and self.gdrive.has_song(video_id, mode):
+            if self.gdrive.download_file(video_id, mode, filename, dest):
+                return True
+        return False
+
     def _run_lyrics_worker(
         self,
         video_id: str,
@@ -1629,9 +1689,7 @@ class KaraokeSeparatorManager:
         upload_done_event: Optional[threading.Event] = None,
     ) -> None:
         key = f"lyrics__{video_id}"
-        temp_vocals: Optional[Path] = local_vocals_hint
-        temp_inst: Optional[Path] = local_inst_hint
-        temp_meta_file: Optional[Path] = None
+        staging_dir: Optional[Path] = None
         try:
             _acquire_lock_with_heartbeat(
                 self._lyrics_lock,
@@ -1639,42 +1697,20 @@ class KaraokeSeparatorManager:
                 queued_stage_text="排隊對齊歌詞中...",
             )
             try:
+                staging_dir = _create_pid_staging_dir("lyrics", video_id)
+                local_voc = self.get_cache_dir(video_id, mode) / "vocals.mp3"
                 if local_vocals_hint and local_vocals_hint.exists():
                     vocals_path = local_vocals_hint
                 else:
-                    local_voc = self.get_cache_dir(video_id, mode) / "vocals.mp3"
-                    if local_voc.exists():
-                        # Snapshot into a private temp file so Drive upload cleanup can NEVER delete it mid-run!
-                        temp_vocals = TEMP_DIR / f"voc_{video_id}_{int(time.time())}.mp3"
-                        shutil.copy2(local_voc, temp_vocals)
-                        vocals_path = temp_vocals
-                    elif self.gdrive.is_configured() and self.gdrive.has_song(video_id, mode):
-                        temp_vocals = TEMP_DIR / f"voc_{video_id}_{int(time.time())}.mp3"
-                        if self.gdrive.download_file(video_id, mode, "vocals.mp3", temp_vocals):
-                            vocals_path = temp_vocals
-                        else:
-                            vocals_path = local_voc
-                    else:
-                        vocals_path = local_voc
+                    staged_voc = staging_dir / "vocals.mp3"
+                    vocals_path = staged_voc if self._materialize_stem_copy(video_id, mode, "vocals.mp3", staged_voc) else local_voc
 
+                local_inst = self.get_cache_dir(video_id, mode) / "instrumental.mp3"
                 if local_inst_hint and local_inst_hint.exists():
                     inst_path = local_inst_hint
                 else:
-                    local_inst = self.get_cache_dir(video_id, mode) / "instrumental.mp3"
-                    if local_inst.exists():
-                        temp_inst = TEMP_DIR / f"inst_{video_id}_{int(time.time())}.mp3"
-                        shutil.copy2(local_inst, temp_inst)
-                        inst_path = temp_inst
-                    elif self.gdrive.is_configured() and self.gdrive.has_song(video_id, mode):
-                        # P1-1 Drive Parity: download instrumental.mp3 alongside vocals.mp3 so concert MC banter
-                        # filtering and full-mix Shazam work identically in Google Drive mode!
-                        temp_inst = TEMP_DIR / f"inst_{video_id}_{int(time.time())}.mp3"
-                        if self.gdrive.download_file(video_id, mode, "instrumental.mp3", temp_inst):
-                            inst_path = temp_inst
-                        else:
-                            inst_path = local_inst
-                    else:
-                        inst_path = local_inst
+                    staged_inst = staging_dir / "instrumental.mp3"
+                    inst_path = staged_inst if self._materialize_stem_copy(video_id, mode, "instrumental.mp3", staged_inst) else local_inst
                 out_file = self._lyrics_file(video_id)
                 has_gpu, _, free_mb, _ = query_nvidia_gpu()
                 if self.device_mode == "cpu" or not has_gpu:
@@ -1694,9 +1730,10 @@ class KaraokeSeparatorManager:
                     remote_meta = self.gdrive.read_json(video_id, mode, "meta.json")
                     if isinstance(remote_meta, dict) and remote_meta:
                         meta = {**(meta or {}), **remote_meta}
+                temp_meta_file: Optional[Path] = None
                 if meta:
                     try:
-                        temp_meta_file = TEMP_DIR / f"meta_{video_id}_{int(time.time())}.json"
+                        temp_meta_file = staging_dir / "meta.json"
                         temp_meta_file.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
                     except Exception:
                         temp_meta_file = None
@@ -1792,7 +1829,7 @@ class KaraokeSeparatorManager:
                         and self.gdrive.is_configured()
                         and (upload_done_event is not None or self.gdrive.has_song(video_id, mode))
                     ):
-                        snap_file = TEMP_DIR / f"ul_lyrics_{video_id}_{time.monotonic_ns()}.json"
+                        snap_file = TEMP_DIR / f"ul_lyrics_{video_id}_pid{os.getpid()}_{time.monotonic_ns()}.json"
                         try:
                             shutil.copy2(out_file, snap_file)
                             orig_mtime_ns = out_file.stat().st_mtime_ns
@@ -1889,12 +1926,9 @@ class KaraokeSeparatorManager:
         finally:
             with self._lock:
                 self._lyrics_in_progress.discard(video_id)
-            for _tf in (temp_vocals, temp_inst, temp_meta_file):
-                if _tf and _tf.exists():
-                    try:
-                        _tf.unlink()
-                    except Exception:
-                        pass
+            if staging_dir and staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            _cleanup_staging_hints(local_vocals_hint, local_inst_hint)
 
     # -------------------- Pillar 2: Idle Background Lyrics Refinement --------------------
     def enqueue_lyrics_refinement(self, video_id: str, mode: str = "pure") -> bool:
@@ -1955,11 +1989,7 @@ class KaraokeSeparatorManager:
             return False
 
         vid, mode = candidate
-        temp_voc: Optional[Path] = None
-        temp_inst: Optional[Path] = None
-        temp_meta: Optional[Path] = None
-        refine_out: Optional[Path] = None
-        refine_st: Optional[Path] = None
+        staging_dir: Optional[Path] = None
         try:
             with self._lock:
                 if self.pause_new_jobs or self._queued_keys or self._lyrics_in_progress:
@@ -1974,16 +2004,11 @@ class KaraokeSeparatorManager:
                     self._pending_lyrics_refinements.pop(vid, None)
                 return False
 
-            # Locate vocals.mp3 privately so Drive cleanup can never race with refinement
-            local_voc = self.get_cache_dir(vid, mode) / "vocals.mp3"
-            if local_voc.exists():
-                temp_voc = TEMP_DIR / f"refine_voc_{vid}_{int(now)}.mp3"
-                shutil.copy2(local_voc, temp_voc)
-            elif self.gdrive.is_configured() and self.gdrive.has_song(vid, mode):
-                temp_voc = TEMP_DIR / f"refine_voc_{vid}_{int(now)}.mp3"
-                if not self.gdrive.download_file(vid, mode, "vocals.mp3", temp_voc):
-                    temp_voc = None
-            if not temp_voc or not temp_voc.exists():
+            # Isolate all transient refinement artifacts inside a PID-protected staging dir so concurrent
+            # manager startups or Drive cleanups can NEVER delete vocals.mp3 mid-flight!
+            staging_dir = _create_pid_staging_dir("refine", vid)
+            temp_voc = staging_dir / "vocals.mp3"
+            if not self._materialize_stem_copy(vid, mode, "vocals.mp3", temp_voc):
                 with self._lock:
                     self._lyrics_refine_backoff[vid] = time.time() + 21600
                 return False
@@ -1997,15 +2022,22 @@ class KaraokeSeparatorManager:
                 remote_meta = self.gdrive.read_json(vid, mode, "meta.json")
                 if isinstance(remote_meta, dict) and remote_meta:
                     meta = {**meta, **remote_meta}
+            temp_meta: Optional[Path] = None
             if meta:
-                temp_meta = TEMP_DIR / f"refine_meta_{vid}_{int(now)}.json"
+                temp_meta = staging_dir / "meta.json"
                 temp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
 
             # Seed private copy of current draft lyrics so live requests remain 100% uninterrupted while refining
-            refine_out = TEMP_DIR / f"refine_out_{vid}_{int(now)}.json"
-            refine_st = TEMP_DIR / f"refine_st_{vid}_{int(now)}.json"
+            refine_out = staging_dir / "refine_out.json"
+            refine_st = staging_dir / "refine_st.json"
             seed_payload = {k: v for k, v in cur.items() if k not in ("status", "progress", "stage_text", "_mem_cached_at")}
             _write_json_atomic(refine_out, seed_payload, stamp_updated_at=False)
+
+            # Re-verify vocals existence right before spawning worker (fail-closed guard)
+            if not temp_voc.exists() or temp_voc.stat().st_size <= 0:
+                with self._lock:
+                    self._lyrics_refine_backoff[vid] = time.time() + 21600
+                return False
 
             eff_mode = "auto" if can_local_gpu else "cpu"
             cmd = [
@@ -2125,12 +2157,8 @@ class KaraokeSeparatorManager:
             return False
         finally:
             self._lyrics_lock.release()
-            for _tf in (temp_voc, temp_inst, temp_meta, refine_out, refine_st):
-                if _tf and _tf.exists():
-                    try:
-                        _tf.unlink()
-                    except Exception:
-                        pass
+            if staging_dir and staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
     # -------------------- Pillar 3: Physical 100.0% Ground-Truth Verified Override --------------------
     def override_lyrics_text(self, video_id: str, mode: str, text: str) -> dict:
@@ -2148,10 +2176,8 @@ class KaraokeSeparatorManager:
         if len(clean_text.encode("utf-8")) > 32768:
             raise ValueError("歌詞文字長度超過上限 (32 KB)")
 
-        temp_custom = TEMP_DIR / f"custom_lyrics_{video_id}_{time.monotonic_ns()}.txt"
-        temp_voc: Optional[Path] = None
-        temp_inst: Optional[Path] = None
-        temp_meta: Optional[Path] = None
+        staging_dir = _create_pid_staging_dir("override", video_id)
+        temp_custom = staging_dir / "custom_lyrics.txt"
         sf = self._lyrics_status_file(video_id)
         key = f"lyrics_override__{video_id}"
         try:
@@ -2164,21 +2190,12 @@ class KaraokeSeparatorManager:
 
             _acquire_lock_with_heartbeat(self._lyrics_lock, sf, queued_stage_text="對齊已驗證歌詞中...")
             try:
-                local_voc = self.get_cache_dir(video_id, mode) / "vocals.mp3"
-                if local_voc.exists():
-                    temp_voc = TEMP_DIR / f"ov_voc_{video_id}_{int(time.time())}.mp3"
-                    shutil.copy2(local_voc, temp_voc)
-                elif self.gdrive.is_configured() and self.gdrive.has_song(video_id, mode):
-                    temp_voc = TEMP_DIR / f"ov_voc_{video_id}_{int(time.time())}.mp3"
-                    if not self.gdrive.download_file(video_id, mode, "vocals.mp3", temp_voc):
-                        temp_voc = None
-                if not temp_voc or not temp_voc.exists():
+                temp_voc = staging_dir / "vocals.mp3"
+                if not self._materialize_stem_copy(video_id, mode, "vocals.mp3", temp_voc):
                     raise FileNotFoundError("找不到此曲人聲檔，請先完成伴奏分軌再修詞。")
 
-                local_inst = self.get_cache_dir(video_id, mode) / "instrumental.mp3"
-                if local_inst.exists():
-                    temp_inst = TEMP_DIR / f"ov_inst_{video_id}_{int(time.time())}.mp3"
-                    shutil.copy2(local_inst, temp_inst)
+                temp_inst_cand = staging_dir / "instrumental.mp3"
+                temp_inst: Optional[Path] = temp_inst_cand if self._materialize_stem_copy(video_id, mode, "instrumental.mp3", temp_inst_cand) else None
 
                 meta = self.get_meta(video_id, mode) or {}
                 if (
@@ -2189,8 +2206,9 @@ class KaraokeSeparatorManager:
                     remote_meta = self.gdrive.read_json(video_id, mode, "meta.json")
                     if isinstance(remote_meta, dict) and remote_meta:
                         meta = {**meta, **remote_meta}
+                temp_meta: Optional[Path] = None
                 if meta:
-                    temp_meta = TEMP_DIR / f"ov_meta_{video_id}_{int(time.time())}.json"
+                    temp_meta = staging_dir / "meta.json"
                     temp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
 
                 out_file = self._lyrics_file(video_id)
@@ -2295,12 +2313,8 @@ class KaraokeSeparatorManager:
         finally:
             with self._lock:
                 self._lyrics_in_progress.discard(video_id)
-            for _tf in (temp_custom, temp_voc, temp_inst, temp_meta):
-                if _tf and _tf.exists():
-                    try:
-                        _tf.unlink()
-                    except Exception:
-                        pass
+            if staging_dir and staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 manager = KaraokeSeparatorManager()

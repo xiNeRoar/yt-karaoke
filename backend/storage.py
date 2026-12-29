@@ -244,7 +244,17 @@ class GoogleDriveStorage:
             timeout=60,
             creationflags=CREATE_NO_WINDOW,
         )
-        return res.returncode == 0 and dest.exists()
+        if res.returncode == 0 and dest.exists():
+            try:
+                if dest.stat().st_size > 0:
+                    return True
+            except OSError:
+                pass
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
 
     def upload_single_file(self, video_id: str, mode: str, local_file: Path, remote_name: Optional[str] = None) -> bool:
         exe = self.refresh_binary()
