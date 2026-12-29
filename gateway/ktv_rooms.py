@@ -294,6 +294,20 @@ def _format_duration_sec(sec: float) -> str:
     return f"{m}:{s:02d}"
 
 
+def format_audio_ver(meta: Optional[dict]) -> str:
+    """Canonical cache-busting audio version tag shared across separator, gateway, search, and PWA Cache API."""
+    if not isinstance(meta, dict):
+        return "gpu_hq"
+    q_tier = str(meta.get("quality_tier") or "gpu_hq")
+    m_tag = re.sub(r"[^a-zA-Z0-9]+", "", str(meta.get("model") or ""))[:14]
+    try:
+        c_ts = int(float(meta.get("created_at") or 0))
+    except Exception:
+        c_ts = 0
+    ver_parts = [p for p in (q_tier, m_tag, str(c_ts) if c_ts > 0 else "") if p]
+    return "_".join(ver_parts) or q_tier
+
+
 def _extract_yt_initial_data(html_text: str) -> Optional[dict]:
     markers = ("var ytInitialData = ", "window[\"ytInitialData\"] = ", "ytInitialData = ")
     idx = -1
@@ -573,6 +587,7 @@ def search_songs_unified(
             "duration_text": _format_duration_sec(dur),
             "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
             "cached": True,
+            "audio_ver": format_audio_ver(it),
         }
 
     if not q_raw:
@@ -710,6 +725,7 @@ class RoomState:
         "paused": True,
         "lyrics_enabled": True,
         "lyrics_offset": 0.0,
+        "mv_enabled": False,
         "current_time": 0.0,
         "duration": 0.0,
         "loading_text": "",
@@ -854,6 +870,7 @@ class PartyRoomManager:
                     "duration": eff_dur,
                     "thumbnail": f"https://i.ytimg.com/vi/{initial_video_id}/hqdefault.jpg",
                     "added_by": "房主",
+                    "audio_ver": format_audio_ver(meta) if self._is_cached(initial_video_id) else "",
                 }
             self._rooms[code] = rm
             res = {
@@ -907,6 +924,18 @@ class PartyRoomManager:
             return None
         with self._lock:
             return rm.snapshot()
+
+    def is_video_in_room(self, code: str, video_id: str) -> bool:
+        """Check whether video_id is currently playing or queued in the given room (for Zero-Trust guest lyrics read)."""
+        if not video_id or not VIDEO_ID_RE.match(video_id):
+            return False
+        rm = self.get_room(code)
+        if not rm:
+            return False
+        with self._lock:
+            if rm.current and rm.current.get("video_id") == video_id:
+                return True
+            return any(q.get("video_id") == video_id for q in rm.queue)
 
     def list_rooms_summary(self) -> list[dict]:
         """Return compact live summaries of active Party Rooms for admin telemetry."""
@@ -1008,6 +1037,7 @@ class PartyRoomManager:
             "added_by_peer_id": added_by_peer_id,
             "added_at": time.time(),
             "cached": cached,
+            "audio_ver": format_audio_ver(meta) if cached else "",
             "sep_status": status_str,
             "sep_progress": progress,
         }
@@ -1101,6 +1131,8 @@ class PartyRoomManager:
                             q["cached"] = c_new
                             q["sep_status"] = st_new
                             q["sep_progress"] = p_new
+                            if c_new and not q.get("audio_ver"):
+                                q["audio_ver"] = format_audio_ver(self._get_song_meta(q["video_id"]) or {})
                             changed = True
             return changed
         finally:
@@ -1324,6 +1356,7 @@ class PartyRoomManager:
                         "duration": entry.get("duration", 0),
                         "thumbnail": entry.get("thumbnail", ""),
                         "added_by": entry.get("added_by", peer.name),
+                        "audio_ver": entry.get("audio_ver", ""),
                     }
                     rm.player["paused"] = False
                     rm.player["current_time"] = 0.0
@@ -1348,6 +1381,7 @@ class PartyRoomManager:
                         "video_id": entry["video_id"],
                         "title": entry["title"],
                         "artist": entry.get("artist", ""),
+                        "audio_ver": entry.get("audio_ver", ""),
                         "by": peer.name,
                     },
                 )
@@ -1360,6 +1394,48 @@ class PartyRoomManager:
                 )
                 await self.broadcast_state(code, toast=toast)
                 changed = await asyncio.to_thread(self.refresh_queue_statuses, code, True)
+                if changed:
+                    await self.broadcast_state(code)
+            return
+
+        if mtype == "queue_play":
+            uid = str(msg.get("uid") or "")
+            picked = None
+            with self._lock:
+                if peer.role == "host" or rm.current is None:
+                    idx = next((i for i, q in enumerate(rm.queue) if q.get("uid") == uid), -1)
+                    if idx >= 0:
+                        picked = rm.queue.pop(idx)
+                        rm.current = {
+                            "video_id": picked["video_id"],
+                            "title": picked["title"],
+                            "artist": picked.get("artist", ""),
+                            "duration": picked.get("duration", 0),
+                            "thumbnail": picked.get("thumbnail", ""),
+                            "added_by": picked.get("added_by", peer.name),
+                            "audio_ver": picked.get("audio_ver", ""),
+                        }
+                        rm.player["paused"] = False
+                        rm.player["current_time"] = 0.0
+                        rm.player["duration"] = float(picked.get("duration") or 0.0)
+                        rm.player["semitones"] = 0
+                        rm.player["loading_text"] = "準備伴奏..."
+                        rm.player["autoplay_blocked"] = False
+            if picked:
+                await self.send_to_hosts(
+                    code,
+                    {
+                        "type": "cmd",
+                        "action": "play_video",
+                        "video_id": picked["video_id"],
+                        "title": picked["title"],
+                        "artist": picked.get("artist", ""),
+                        "audio_ver": picked.get("audio_ver", ""),
+                        "by": peer.name,
+                    },
+                )
+                await self.broadcast_state(code, toast=f"▶ {peer.name} 即播《{picked['title']}》")
+                changed = await asyncio.to_thread(self.refresh_queue_statuses, code, False)
                 if changed:
                     await self.broadcast_state(code)
             return
@@ -1457,6 +1533,25 @@ class PartyRoomManager:
             await self.broadcast_state(code, toast=f"💬 {peer.name} {'開啟' if en else '關閉'}了 KTV 歌詞")
             return
 
+        if mtype == "seek":
+            sec = round(_finite_float(msg.get("value"), 0.0, 86400.0, 0.0), 2)
+            with self._lock:
+                dur = float(rm.player.get("duration") or 0.0)
+                if dur > 0:
+                    sec = min(sec, dur)
+                rm.player["current_time"] = round(sec, 1)
+            await self.send_to_hosts(code, {"type": "cmd", "action": "seek", "value": sec, "by": peer.name})
+            await self.broadcast_state(code)
+            return
+
+        if mtype == "set_mv_enabled":
+            en = bool(msg.get("enabled", False))
+            with self._lock:
+                rm.player["mv_enabled"] = en
+            await self.send_to_hosts(code, {"type": "cmd", "action": "set_mv_enabled", "enabled": en, "by": peer.name})
+            await self.broadcast_state(code, toast=f"🎬 {peer.name} {'開啟' if en else '關閉'}了 MV 畫面")
+            return
+
         if mtype == "set_lyrics_offset":
             off = round(_finite_float(msg.get("value"), -5.0, 5.0, 0.0), 1)
             with self._lock:
@@ -1481,6 +1576,7 @@ class PartyRoomManager:
                         "duration": next_item.get("duration", 0),
                         "thumbnail": next_item.get("thumbnail", ""),
                         "added_by": next_item.get("added_by", "朋友"),
+                        "audio_ver": next_item.get("audio_ver", ""),
                     }
                     rm.player["paused"] = False
                     rm.player["current_time"] = 0.0
@@ -1496,6 +1592,7 @@ class PartyRoomManager:
                         "video_id": next_item["video_id"],
                         "title": next_item["title"],
                         "artist": next_item.get("artist", ""),
+                        "audio_ver": next_item.get("audio_ver", ""),
                         "by": peer.name,
                     },
                 )
@@ -1559,7 +1656,7 @@ class PartyRoomManager:
                             "artist": sanitize_short_text(msg.get("artist") or "", 60),
                             "duration": int(round(_finite_float(msg.get("duration"), 0.0, 86400.0, 0.0))),
                             "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
-                            "added_by": (rm.current or {}).get("added_by", "房主"),
+                            "added_by": "房主",
                         }
                     elif msg.get("title") and rm.current:
                         rm.current["title"] = sanitize_short_text(msg.get("title"), 120)
@@ -1577,6 +1674,8 @@ class PartyRoomManager:
                     rm.player["lyrics_enabled"] = bool(msg.get("lyrics_enabled"))
                 if "lyrics_offset" in msg:
                     rm.player["lyrics_offset"] = round(_finite_float(msg.get("lyrics_offset"), -5.0, 5.0, 0.0), 1)
+                if "mv_enabled" in msg:
+                    rm.player["mv_enabled"] = bool(msg.get("mv_enabled"))
                 if "current_time" in msg:
                     rm.player["current_time"] = round(_finite_float(msg.get("current_time"), 0.0, 86400.0, 0.0), 1)
                 if "duration" in msg:

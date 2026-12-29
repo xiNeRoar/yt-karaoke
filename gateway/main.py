@@ -27,6 +27,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.middleware.gzip import GZipMiddleware
 
 _APP_DIR = Path(__file__).resolve().parent
 _RAW_BASE = os.environ.get(
@@ -69,6 +70,7 @@ from ktv_rooms import (
     ROOM_CODE_RE,
     build_safe_room_base_url,
     extract_client_ip,
+    format_audio_ver,
     is_allowed_origin,
     is_private_or_loopback_ip,
     search_songs_unified,
@@ -592,6 +594,7 @@ class GatewayState:
                                 "video_id": vid,
                                 "mode": "pure",
                                 "title": entry.get("title") or vid,
+                                "artist": entry.get("artist") or entry.get("channel") or "",
                                 "duration": entry.get("duration") or 0,
                                 "size_mb": entry.get("size_mb") or 0,
                                 "created_at": entry.get("created_at") or time.time(),
@@ -1083,7 +1086,22 @@ rooms = PartyRoomManager(
     is_gpu_available_fn=lambda: bool(gw.gpu_online and not gw.gpu_pause_new and GPU_NODE_URL),
 )
 
-app = FastAPI(title="YouTube AI Karaoke 24/7 Gateway", version="1.2.0", docs_url=None, redoc_url=None, openapi_url=None)
+class SelectiveGZipMiddleware:
+    """Compress JSON/HTML/JS/CSS/SVG payloads while zero-copy bypassing binary /api/audio/ & WebSockets."""
+
+    def __init__(self, app, minimum_size: int = 500, compresslevel: int = 6) -> None:
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path", "").startswith("/api/audio/"):
+            await self.app(scope, receive, send)
+            return
+        await self._gzip(scope, receive, send)
+
+
+app = FastAPI(title="YouTube AI Karaoke 24/7 Gateway", version="1.3.0", docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(SelectiveGZipMiddleware, minimum_size=500, compresslevel=6)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -1112,6 +1130,8 @@ async def cors_and_security(request: Request, call_next):
         )
         if request.url.path.startswith("/api/auth/") or request.url.path.startswith("/api/rooms"):
             resp.headers["Cache-Control"] = "no-store"
+        elif request.url.path.startswith("/static/") and "v=" in str(request.url.query):
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return resp
 
     if request.method == "OPTIONS":
@@ -1130,11 +1150,15 @@ async def cors_and_security(request: Request, call_next):
         elif path not in ("/api/health", "/api/auth/activate", "/api/auth/verify", "/api/internal/sync-auth", "/api/rooms/join"):
             rc = (request.headers.get("x-room-code") or "").strip()
             rk = (request.headers.get("x-room-key") or "").strip()
+            lyr_vid = path[len("/api/lyrics/"):] if path.startswith("/api/lyrics/") else ""
             guest_allowed = (
                 request.method == "GET"
                 and bool(rc and rk and ROOM_CODE_RE.match(rc))
-                and path in ("/api/search", f"/api/rooms/{rc}")
                 and rooms.verify_guest_key(rc, rk)
+                and (
+                    path in ("/api/search", f"/api/rooms/{rc}")
+                    or (bool(lyr_vid) and VIDEO_ID_RE.match(lyr_vid) is not None and rooms.is_video_in_room(rc, lyr_vid))
+                )
             )
             if not guest_allowed:
                 payload = json.dumps({"detail": err_msg, "auth_required": True}, ensure_ascii=False)
@@ -1294,8 +1318,7 @@ def get_status(video_id: str, mode: Literal["pure"] = "pure"):
     if gw.has_song(video_id, mode):
         meta = gw.get_song_meta(video_id, mode)
         q_tier = meta.get("quality_tier") or "gpu_hq"
-        c_ts = int(float(meta.get("created_at") or 0))
-        audio_ver = f"{q_tier}_{c_ts}" if c_ts > 0 else q_tier
+        audio_ver = format_audio_ver(meta)
         return {
             "video_id": video_id,
             "mode": mode,

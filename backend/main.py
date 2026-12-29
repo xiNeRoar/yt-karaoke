@@ -12,6 +12,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.middleware.gzip import GZipMiddleware
 
 from invites import InviteManager
 from ktv_rooms import (
@@ -192,7 +193,22 @@ rooms = PartyRoomManager(
     get_song_meta_fn=lambda vid: manager.get_meta(vid, "pure") or {},
     is_gpu_available_fn=lambda: not manager.pause_new_jobs,
 )
-app = FastAPI(title="YouTube Karaoke AI Backend", version="2.3.0", docs_url=None, redoc_url=None, openapi_url=None)
+class SelectiveGZipMiddleware:
+    """Compress JSON/HTML/JS/CSS/SVG payloads while zero-copy bypassing binary /api/audio/ & WebSockets."""
+
+    def __init__(self, app, minimum_size: int = 500, compresslevel: int = 6) -> None:
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path", "").startswith("/api/audio/"):
+            await self.app(scope, receive, send)
+            return
+        await self._gzip(scope, receive, send)
+
+
+app = FastAPI(title="YouTube Karaoke AI Backend", version="2.7.0", docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(SelectiveGZipMiddleware, minimum_size=500, compresslevel=6)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -251,6 +267,8 @@ async def security_and_cors_middleware(request: Request, call_next):
     )
     if req_path.startswith("/api/rooms"):
         resp.headers["Cache-Control"] = "no-store"
+    elif req_path.startswith("/static/") and "v=" in str(request.url.query):
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     return resp
 
 

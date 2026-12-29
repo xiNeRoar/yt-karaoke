@@ -275,6 +275,16 @@ class KaraokeSeparatorManager:
             is_legacy_free_asr = (not qual) and any(
                 src.startswith(p) for p in ("firered2_", "qwen3_cantonese_hk_", "qwen3_asr_", "whisper_")
             )
+            if is_legacy_free_asr and not os.environ.get("GEMINI_API_KEY", "").strip():
+                # Only auto-enqueue legacy free-ASR tracks for Chinese/Cantonese dual ensemble if their text is Hanzi-dominant
+                # (never enqueue pure English/Japanese/Korean legacy tracks into the Chinese-only local refiner).
+                sample_txt = "".join(str(x.get("text") or "") for x in (data.get("lines") or [])[:20])
+                hanzi_n = len(re.findall(r"[\u4e00-\u9fff]", sample_txt))
+                non_zh_n = len(re.findall(r"[\u3040-\u30ff\uac00-\ud7af]", sample_txt))
+                alpha_n = len(re.findall(r"[A-Za-z]", sample_txt))
+                tot_n = max(1, hanzi_n + non_zh_n + alpha_n)
+                if hanzi_n < 4 or non_zh_n >= 4 or (hanzi_n / float(tot_n)) < 0.35:
+                    is_legacy_free_asr = False
             if qual == "draft" or is_legacy_free_asr:
                 should_enqueue = True
             elif qual in ("refined", "official", "verified"):

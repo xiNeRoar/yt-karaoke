@@ -8912,6 +8912,110 @@ def _split_aligned_words_to_ktv_lines(
     return out_lines
 
 
+_ZH_COVER_EXPLICIT_RE = re.compile(
+    r"(中文版|粵語版|粤语版|廣東話版|广东话版|國語版|国语版|中文翻唱|中国语|中国語|中國語|中文填詞|中文填词|粵語翻唱|粤语翻唱|廣東話翻唱|广东话翻唱)",
+    re.IGNORECASE,
+)
+_EN_COVER_EXPLICIT_RE = re.compile(
+    r"(english\s*(?:ver\.?|version|cover|dub)|eng\.?\s*(?:ver\.?|cover)|英文版|英語翻唱|英语翻唱)",
+    re.IGNORECASE,
+)
+
+
+def _infer_non_chinese_meta_lang(
+    title_hint: str = "",
+    desc_hint: str = "",
+    sub_lang: str = "",
+    meta_lang: str = "",
+) -> str:
+    """Return canonical Qwen3 language name ('Japanese' | 'Korean' | 'English') when metadata/script
+    unambiguously identifies a non-Chinese track (and title does NOT declare a Chinese/English cover).
+    Returns '' when ambiguous or Chinese/Cantonese.
+    """
+    is_zh_cover = bool(_ZH_COVER_EXPLICIT_RE.search(title_hint or ""))
+    is_en_cover = bool(_EN_COVER_EXPLICIT_RE.search(title_hint or ""))
+    if is_en_cover:
+        return "English"
+    for raw_l in (sub_lang, meta_lang):
+        sl = (raw_l or "").strip().lower().split("-")[0].split("_")[0]
+        if not sl:
+            continue
+        if sl in ("ja", "jpn", "japanese"):
+            return "" if is_zh_cover else "Japanese"
+        if sl in ("ko", "kor", "korean"):
+            return "" if is_zh_cover else "Korean"
+        if sl in ("en", "eng", "english") and not re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", title_hint or ""):
+            return "English"
+    if not is_zh_cover:
+        t_txt = title_hint or ""
+        d_txt = (desc_hint or "")[:800]
+        if re.search(r"[\u3040-\u30ff]", t_txt) or len(re.findall(r"[\u3040-\u30ff]", d_txt)) >= 4:
+            return "Japanese"
+        if re.search(r"[\uac00-\ud7af]", t_txt) or len(re.findall(r"[\uac00-\ud7af]", d_txt)) >= 4:
+            return "Korean"
+    return ""
+
+
+def _is_verified_chinese_or_cantonese_song(
+    audio_16k: Optional[np.ndarray],
+    db_profile: Optional[np.ndarray],
+    step_sec: float,
+    first_onset: float,
+    device_mode: str,
+    detected_lang: str = "",
+    title_hint: str = "",
+    desc_hint: str = "",
+    sub_lang: str = "",
+    meta_lang: str = "",
+) -> tuple[bool, str]:
+    """STRICT FAIL-CLOSED gate for Chinese/Cantonese-only ASR models (FireRedASR2-AED & FireRed2 x koelony).
+
+    NEVER fails open on empty/unknown detected_lang, NEVER runs on Japanese/Korean/English songs even if their
+    YouTube title is in English (e.g. anime ending songs with Japanese description or Japanese vocals), and
+    verifies actual sung audio via _detect_sung_audio_language before permitting Chinese-only decoding.
+    """
+    is_zh_cover = bool(_ZH_COVER_EXPLICIT_RE.search(title_hint or ""))
+    # 1) Reject explicit non-Chinese ISO metadata codes
+    for raw_l in (sub_lang, meta_lang):
+        sl = (raw_l or "").strip().lower().split("-")[0].split("_")[0]
+        if sl and sl not in ("zh", "yue", "cmn", "chinese", "cantonese") and not is_zh_cover:
+            return False, f"meta_{sl}"
+
+    # 2) Reject Japanese Kana / Korean Hangul in title or YouTube description (unless explicit Chinese cover)
+    non_zh_meta = _infer_non_chinese_meta_lang(
+        title_hint=title_hint, desc_hint=desc_hint, sub_lang=sub_lang, meta_lang=meta_lang
+    )
+    if non_zh_meta in ("Japanese", "Korean"):
+        return False, f"script_{non_zh_meta.lower()}"
+
+    # 3) Reject non-Chinese caller-supplied detected_lang
+    dl = (detected_lang or "").strip().lower()
+    if dl and dl not in ("yue", "zh", "cantonese", "chinese"):
+        return False, f"caller_{dl}"
+
+    # 4) Mandatory ground-truth acoustic language ID on actual vocals audio (fail-closed!)
+    audio_lang = ""
+    if audio_16k is not None and len(audio_16k) >= 16000 * 8:
+        try:
+            audio_lang, _prob = _detect_sung_audio_language(
+                audio_16k, db_profile, step_sec, first_onset, device_mode, expected_lang="zh"
+            )
+            audio_lang = (audio_lang or "").strip().lower()
+        except Exception:
+            audio_lang = ""
+
+    if audio_lang:
+        if audio_lang in ("zh", "yue", "cantonese", "chinese"):
+            eff = "yue" if (audio_lang in ("yue", "cantonese") or dl in ("yue", "cantonese")) else "zh"
+            return True, eff
+        return False, f"audio_{audio_lang}"
+
+    # Audio ID unavailable/short: fail-closed unless positive Chinese language + Hanzi title proof!
+    if dl in ("yue", "zh", "cantonese", "chinese") and re.search(r"[\u4e00-\u9fff]", title_hint or ""):
+        return True, ("yue" if dl in ("yue", "cantonese") else "zh")
+    return False, "unverified_lang"
+
+
 def _transcribe_with_qwen3_asr(
     audio_16k: np.ndarray,
     device_mode: str,
@@ -8920,6 +9024,9 @@ def _transcribe_with_qwen3_asr(
     first_onset: float,
     title_hint: str = "",
     pre_chunks: Optional[list[tuple[float, float, np.ndarray]]] = None,
+    desc_hint: str = "",
+    sub_lang: str = "",
+    meta_lang: str = "",
 ) -> tuple[list[dict], str]:
     """SOTA Singing-Aware Free Transcription using adaptive VRAM-tiered Qwen3-ASR:
     - Tier 1 (>=5.6 GB free VRAM): Qwen3-ASR-1.7B + koelony/Qwen3-ASR-1.7B-Cantonese-HK
@@ -8975,50 +9082,68 @@ def _transcribe_with_qwen3_asr(
             )
 
     has_yue_title = bool(re.search(r"(粵語|粤语|廣東話|广东话|cantonese|cantopop)", title_hint or "", re.IGNORECASE))
+    meta_non_zh = _infer_non_chinese_meta_lang(
+        title_hint=title_hint, desc_hint=desc_hint, sub_lang=sub_lang, meta_lang=meta_lang
+    )
 
-    # Stage A / B (100% audio-grounded language detection, zero title-clickbait hijacks!):
-    # Run 1-chunk language-ID scout on base model first when >=3 chunks; if audio is Cantonese
-    # (or Chinese audio + explicit Cantonese title), switch straight to Cantonese-HK without
-    # wasting 7/8 of Stage A decode; otherwise keep chunk 0 and transcribe remaining chunks on base!
+    # Stage A (100% full-song majority-vote multilingual pass — NEVER gamble on 1 scout chunk or any() hijack!):
+    # Transcribe all chunks with base multilingual Qwen3-ASR first, then:
+    # 1) Apply majority-language consistency: if the song is predominantly Japanese/Korean/English (or metadata
+    #    confirms Japanese/Korean and stray chunks flipped to Chinese/Cantonese on fast loanwords), re-decode
+    #    ONLY those script-incompatible outlier chunks with the dominant language!
+    # 2) Switch to Cantonese-HK (koelony) ONLY when Chinese/Cantonese is a strict majority AND non-Chinese
+    #    metadata does not contradict it.
     chunk_texts: list[str] = []
     chunk_langs: list[str] = []
     is_cantonese = False
     used_cantonese_hk = False
 
     model = None
-    switched_early = False
     try:
         model = _load_asr(base_repo)
-        if len(batch_audio) >= 3:
-            scout_idx = min(1, len(batch_audio) - 1)
-            res_scout = model.transcribe(audio=[batch_audio[scout_idx]], language=None, return_time_stamps=False)
-            sc_lang = str(getattr(res_scout[0], "language", "") or "").strip() if res_scout else ""
-            sc_txt = str(getattr(res_scout[0], "text", "") or "").strip() if res_scout else ""
-            sc_trad = to_hk_traditional(sc_txt)
-            if (
-                sc_lang.lower() == "cantonese"
-                or len(_HK_CANTONESE_EXTRA_RE.findall(sc_trad)) >= 2
-                or (has_yue_title and sc_lang.lower() in ("chinese", "cantonese"))
-            ):
-                is_cantonese = True
-                switched_early = True
-            else:
-                rest_indices = [k for k in range(len(batch_audio)) if k != scout_idx]
-                res_rest = model.transcribe(
-                    audio=[batch_audio[k] for k in rest_indices], language=None, return_time_stamps=False
-                )
-                chunk_texts = [""] * len(batch_audio)
-                chunk_langs = [""] * len(batch_audio)
-                chunk_texts[scout_idx] = sc_txt
-                chunk_langs[scout_idx] = sc_lang
-                for k, r in zip(rest_indices, res_rest):
-                    chunk_langs[k] = str(getattr(r, "language", "") or "").strip()
-                    chunk_texts[k] = str(getattr(r, "text", "") or "").strip()
-        else:
-            res_base = model.transcribe(audio=batch_audio, language=None, return_time_stamps=False)
-            for r in res_base:
-                chunk_langs.append(str(getattr(r, "language", "") or "").strip())
-                chunk_texts.append(str(getattr(r, "text", "") or "").strip())
+        # When YouTube metadata/description unambiguously confirms Japanese or Korean (and NOT a Chinese/English cover),
+        # lock the Qwen3 decoder directly to that language on Pass 1 so fast Katakana loanwords (e.g. world currencies
+        # or anime lyrics) decode natively in Japanese/Korean instead of drifting into English/Chinese hallucinations!
+        forced_pass1_lang = meta_non_zh if meta_non_zh in ("Japanese", "Korean") else None
+        res_base = model.transcribe(audio=batch_audio, language=forced_pass1_lang, return_time_stamps=False)
+        for r in res_base:
+            chunk_langs.append(forced_pass1_lang or str(getattr(r, "language", "") or "").strip())
+            chunk_texts.append(str(getattr(r, "text", "") or "").strip())
+
+        if forced_pass1_lang is None:
+            # Majority-language consistency repair for script-incompatible outlier chunks
+            non_empty_idx = [k for k, t in enumerate(chunk_texts) if len(re.sub(r"\s+", "", t)) >= 2]
+            lang_counts: dict[str, int] = {}
+            for k in non_empty_idx:
+                lg = (chunk_langs[k] or "").strip()
+                if lg:
+                    lang_counts[lg] = lang_counts.get(lg, 0) + 1
+            tot_ne = max(1, len(non_empty_idx))
+            dom_lang = max(lang_counts, key=lambda k: lang_counts[k]) if lang_counts else ""
+            dom_cnt = lang_counts.get(dom_lang, 0)
+
+            if dom_lang in ("Japanese", "Korean") and dom_cnt / float(tot_ne) >= 0.50:
+                outlier_idx = [
+                    k for k in range(len(batch_audio))
+                    if (chunk_langs[k] or "").lower() not in (dom_lang.lower(), "english")
+                ]
+                if outlier_idx:
+                    res_fix = model.transcribe(
+                        audio=[batch_audio[k] for k in outlier_idx],
+                        language=dom_lang,
+                        return_time_stamps=False,
+                    )
+                    for k, r in zip(outlier_idx, res_fix):
+                        fix_t = str(getattr(r, "text", "") or "").strip()
+                        if fix_t:
+                            chunk_texts[k] = fix_t
+                            chunk_langs[k] = dom_lang
+                    print(
+                        f"[Lyrics] Qwen3-ASR majority-language consistency re-decoded {len(outlier_idx)}/{len(batch_audio)} "
+                        f"outlier chunks as {dom_lang}.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
     except Exception as exc:
         print(f"[Lyrics] Qwen3-ASR-{tier_tag} skipped (fallback to Whisper): {exc}", file=sys.stderr, flush=True)
         return [], ""
@@ -9027,11 +9152,27 @@ def _transcribe_with_qwen3_asr(
             del model
         _release_torch_vram()
 
-    if not switched_early:
-        joined_trad = to_hk_traditional(" ".join(chunk_texts))
-        yue_markers = len(_HK_CANTONESE_EXTRA_RE.findall(joined_trad))
-        has_yue_lang = any(lg.lower() == "cantonese" for lg in chunk_langs)
-        is_cantonese = has_yue_lang or yue_markers >= 2 or (has_yue_title and any(lg.lower() in ("chinese", "cantonese") for lg in chunk_langs))
+    # Strict majority gate for Cantonese-HK specialization (NEVER trigger from 1 stray chunk on a JP/KR/EN song!)
+    ne_langs = [(lg or "").lower() for lg, tx in zip(chunk_langs, chunk_texts) if len(re.sub(r"\s+", "", tx)) >= 2]
+    tot_ne = max(1, len(ne_langs))
+    yue_cnt = sum(1 for lg in ne_langs if lg == "cantonese")
+    zh_cnt = sum(1 for lg in ne_langs if lg == "chinese")
+    zh_yue_cnt = yue_cnt + zh_cnt
+    other_max = max(
+        sum(1 for lg in ne_langs if lg == "japanese"),
+        sum(1 for lg in ne_langs if lg == "korean"),
+        sum(1 for lg in ne_langs if lg == "english"),
+    )
+    joined_trad = to_hk_traditional(" ".join(chunk_texts))
+    yue_markers = len(_HK_CANTONESE_EXTRA_RE.findall(joined_trad))
+    kana_hangul_n = len(re.findall(r"[\u3040-\u30ff\uac00-\ud7af]", " ".join(chunk_texts)))
+    is_zh_majority = (zh_yue_cnt / float(tot_ne) >= 0.50) and (zh_yue_cnt > other_max)
+    if meta_non_zh not in ("Japanese", "Korean", "English") and is_zh_majority and kana_hangul_n < 6:
+        is_cantonese = (
+            yue_cnt >= max(1, int(round(zh_yue_cnt * 0.40)))
+            or yue_markers >= 3
+            or has_yue_title
+        )
 
     if is_cantonese:
         hk_model = None
@@ -9039,15 +9180,13 @@ def _transcribe_with_qwen3_asr(
             hk_model = _load_asr(hk_repo)
             res_hk = hk_model.transcribe(audio=batch_audio, language="Cantonese", return_time_stamps=False)
             hk_texts = [str(getattr(r, "text", "") or "").strip() for r in res_hk]
-            min_len = 8 if switched_early else max(8, int(0.5 * sum(len(t) for t in chunk_texts)))
+            min_len = max(8, int(0.5 * sum(len(t) for t in chunk_texts)))
             if sum(len(t) for t in hk_texts) >= min_len:
                 chunk_texts = hk_texts
                 chunk_langs = ["Cantonese"] * len(chunks)
                 used_cantonese_hk = True
         except Exception as exc:
             print(f"[Lyrics] Qwen3-ASR-{tier_tag}-Cantonese-HK skipped (keeping base Qwen3-ASR): {exc}", file=sys.stderr, flush=True)
-            if switched_early:
-                return [], ""
         finally:
             if hk_model is not None:
                 del hk_model
@@ -9452,20 +9591,25 @@ def _transcribe_with_fireredasr2_aed(
     first_onset: float,
     detected_lang: str = "yue",
     title_hint: str = "",
+    desc_hint: str = "",
+    sub_lang: str = "",
+    meta_lang: str = "",
 ) -> tuple[list[dict], str]:
     """Data-proven SOTA local Cantonese/Mandarin singing transcriber (FireRedTeam/FireRedASR2-AED).
 
     Empirically achieved 7.62% Macro CER across 10 diverse Cantopop genres (vs koelony 9.51% / base Qwen3 12.69%)
-    while using only ~2.3 GB VRAM in BF16. Automatically hands off explicit HK profanity/slang parodies to
-    `koelony/Qwen3-ASR-1.7B-Cantonese-HK` when GPU headroom permits.
+    while using only ~2.3 GB VRAM in BF16. Strictly fail-closed to verified Chinese/Cantonese songs only!
     """
     if device_mode == "cpu" or audio_16k is None or len(audio_16k) < 16000 * 3:
         return [], ""
-    # FireRedASR2-AED supports Chinese (Mandarin + 20 dialects incl. Cantonese) & English only — never run on JA/KO!
-    if detected_lang and detected_lang.lower() not in ("yue", "zh", "cantonese", "chinese", "en", "english"):
+    ok_zh, eff_zh_lang = _is_verified_chinese_or_cantonese_song(
+        audio_16k, db_profile, step_sec, first_onset, device_mode,
+        detected_lang=detected_lang, title_hint=title_hint,
+        desc_hint=desc_hint, sub_lang=sub_lang, meta_lang=meta_lang,
+    )
+    if not ok_zh:
         return [], ""
-    if re.search(r"[\u3040-\u30ff\uac00-\ud7af]", title_hint or ""):
-        return [], ""
+    detected_lang = eff_zh_lang
     free_mb = query_free_vram_mb()
     if free_mb < FIRERED2_AED_MIN_VRAM_MB:
         return [], ""
@@ -9562,6 +9706,9 @@ def fallback_free_transcribe(
     title_hint: str = "",
     audio_16k: Optional[np.ndarray] = None,
     detected_lang: str = "",
+    desc_hint: str = "",
+    sub_lang: str = "",
+    meta_lang: str = "",
 ) -> tuple[list[dict], str]:
     """Tiered free transcription used ONLY when NO official or description lyrics exist:
     1. Optional Zero-Cost Free-Tier Gemini 2.5 Flash (ONLY if billing-disabled GEMINI_API_KEY configured & circuit OK),
@@ -9598,31 +9745,24 @@ def fallback_free_transcribe(
         except Exception as exc:
             print(f"[Lyrics] Gemini Free-Tier stage skipped ({exc}); using local GPU ASR.", file=sys.stderr, flush=True)
 
-    # Step 1: Data-proven Local GPU Singing Champion (FireRedASR2-AED) for Cantonese / Mandarin!
+    # Step 1: Data-proven Local GPU Singing Champion (FireRedASR2-AED) for verified Cantonese / Mandarin ONLY!
     if audio_16k is not None and len(audio_16k) > 0 and device_mode != "cpu":
-        eff_lang = (detected_lang or "").strip().lower()
-        if not eff_lang and not re.search(r"[\u3040-\u30ff\uac00-\ud7af]", title_hint or ""):
-            if re.search(r"(粵語|粤语|廣東話|广东话|cantonese|cantopop)", title_hint or "", re.IGNORECASE):
-                eff_lang = "yue"
-            elif re.search(r"[\u4e00-\u9fff]", title_hint or ""):
-                # Quick audio language ID so we never feed Japanese Kanji songs into FireRed2!
-                try:
-                    det_l, _ = _detect_sung_audio_language(audio_16k, db_profile, step_sec, first_onset, device_mode)
-                    eff_lang = (det_l or "").lower()
-                except Exception:
-                    eff_lang = ""
-        if eff_lang in ("yue", "zh", "cantonese", "chinese"):
-            fr_lines, fr_dev = _transcribe_with_fireredasr2_aed(
-                audio_16k, device_mode, db_profile, step_sec, first_onset,
-                detected_lang=eff_lang, title_hint=title_hint,
-            )
-            if fr_lines:
-                return fr_lines, fr_dev
+        fr_lines, fr_dev = _transcribe_with_fireredasr2_aed(
+            audio_16k, device_mode, db_profile, step_sec, first_onset,
+            detected_lang=(detected_lang or "").strip().lower(),
+            title_hint=title_hint,
+            desc_hint=desc_hint,
+            sub_lang=sub_lang,
+            meta_lang=meta_lang,
+        )
+        if fr_lines:
+            return fr_lines, fr_dev
 
-    # Step 2: Multilingual Local GPU SOTA (Qwen3-ASR-1.7B + koelony/Qwen3-ASR-1.7B-Cantonese-HK)
+    # Step 2: Multilingual Local GPU SOTA (Qwen3-ASR-1.7B + majority-voted Cantonese-HK, 52 languages)
     if audio_16k is not None and len(audio_16k) > 0:
         q_lines, q_dev = _transcribe_with_qwen3_asr(
-            audio_16k, device_mode, db_profile, step_sec, first_onset, title_hint=title_hint
+            audio_16k, device_mode, db_profile, step_sec, first_onset,
+            title_hint=title_hint, desc_hint=desc_hint, sub_lang=sub_lang, meta_lang=meta_lang,
         )
         if q_lines:
             return q_lines, q_dev
@@ -9896,11 +10036,12 @@ def _run_dual_local_ensemble_refinement(
     title_hint: str,
     sub_lang: str = "",
     meta_lang: str = "",
+    desc_hint: str = "",
 ) -> tuple[list[dict], str]:
     """Pillar-2 Local Idle Refinement: orthogonal dual-architecture ASR ensemble
     (FireRedASR2-AED Conformer-AED x koelony Qwen3-ASR-1.7B Cantonese-HK LLM)
     + whole-song cross-chorus self-voting + 20ms MMS_FA CTC alignment.
-    Sequential model load/unload keeps peak GPU VRAM <= 5.1 GB.
+    Strictly fail-closed to acoustically verified Chinese/Cantonese songs ONLY!
     """
     from lyrics_refiner import (
         _cantonese_colloquial_ratio,
@@ -9913,9 +10054,17 @@ def _run_dual_local_ensemble_refinement(
     free_mb = query_free_vram_mb()
     if free_mb < FIRERED2_AED_MIN_VRAM_MB:
         return [], ""
-    if re.search(r"[\u3040-\u30ff\uac00-\ud7af]", title_hint or ""):
-        return [], ""
-    if detected_lang and detected_lang.lower() not in ("yue", "zh", "cantonese", "chinese", ""):
+    ok_zh, eff_zh_reason = _is_verified_chinese_or_cantonese_song(
+        audio_16k, db_profile, step_sec, first_onset, device_mode,
+        detected_lang=detected_lang, title_hint=title_hint,
+        desc_hint=desc_hint, sub_lang=sub_lang, meta_lang=meta_lang,
+    )
+    if not ok_zh:
+        print(
+            f"[LyricsRefine] Skipping Chinese/Cantonese dual ensemble (non-Chinese song: {eff_zh_reason}).",
+            file=sys.stderr,
+            flush=True,
+        )
         return [], ""
 
     chunks = _split_audio_for_qwen3_asr(audio_16k, db_profile, step_sec, first_onset, max_sec=28.0)
@@ -10332,11 +10481,12 @@ def main() -> int:
                     print(f"[LyricsRefine] Gemini path skipped ({exc}); running local dual ensemble.", file=sys.stderr, flush=True)
 
             # Path B: 100% Free Local Dual-Architecture Ensemble (FireRedASR2-AED x koelony) + Cross-Chorus Self-Voting
+            # Strictly fail-closed on acoustic audio language ID (never trust contaminated old_lines alone!)
             det_l_r = detect_lyrics_language([str(ln.get("text") or "") for ln in old_lines], sub_lang=yt_lang) if old_lines else ""
             ens_lines, ens_src = _run_dual_local_ensemble_refinement(
                 audio_16k_r, args.device_mode, db_prof_r, step_r, onset_r,
                 detected_lang=det_l_r, title_hint=full_title_hint,
-                sub_lang=yt_lang, meta_lang=yt_video_lang,
+                sub_lang=yt_lang, meta_lang=yt_video_lang, desc_hint=yt_desc,
             )
             if ens_lines:
                 new_m = compute_lyrics_quality_score(ens_lines, db_profile=db_prof_r, step_sec=step_r)
@@ -10914,6 +11064,7 @@ def main() -> int:
                     vocals_path, args.device_mode, db_profile, step_sec, first_onset,
                     title_hint=full_title_hint, audio_16k=audio_16k,
                     detected_lang=(lang_out.get("lang") or cached_probe_lang_info.get("lang") or ""),
+                    desc_hint=yt_desc, sub_lang=yt_lang, meta_lang=yt_video_lang,
                 )
                 if fb_lines:
                     fb_lines, fb_s2 = _refine_stage2_words(
@@ -10941,6 +11092,7 @@ def main() -> int:
                             vocals_path, args.device_mode, db_profile, step_sec, first_onset,
                             title_hint=full_title_hint, audio_16k=audio_16k,
                             detected_lang=(lang_out.get("lang") or cached_probe_lang_info.get("lang") or ""),
+                            desc_hint=yt_desc, sub_lang=yt_lang, meta_lang=yt_video_lang,
                         )
                         if fb_lines:
                             fb_lines, fb_s2 = _refine_stage2_words(
@@ -10984,6 +11136,7 @@ def main() -> int:
                     vocals_path, args.device_mode, db_profile, step_sec, first_onset,
                     title_hint=full_title_hint, audio_16k=audio_16k,
                     detected_lang=(cached_probe_lang_info.get("lang") or ""),
+                    desc_hint=yt_desc, sub_lang=yt_lang, meta_lang=yt_video_lang,
                 )
                 rescued_pools = (
                     search_official_lyrics_pools_by_sung_phrases(fallback_ai_lines, artist_hint=f"{title} {yt_artist}".strip())
@@ -11023,6 +11176,7 @@ def main() -> int:
                                     vocals_path, args.device_mode, db_profile, step_sec, first_onset,
                                     title_hint=full_title_hint, audio_16k=audio_16k,
                                     detected_lang=(lang_out_r.get("lang") or cached_probe_lang_info.get("lang") or ""),
+                                    desc_hint=yt_desc, sub_lang=yt_lang, meta_lang=yt_video_lang,
                                 )
                             if fallback_ai_lines:
                                 ai_lines = fallback_ai_lines
@@ -11035,6 +11189,7 @@ def main() -> int:
                             vocals_path, args.device_mode, db_profile, step_sec, first_onset,
                             title_hint=full_title_hint, audio_16k=audio_16k,
                             detected_lang=(lang_out_r.get("lang") or cached_probe_lang_info.get("lang") or ""),
+                            desc_hint=yt_desc, sub_lang=yt_lang, meta_lang=yt_video_lang,
                         )
                     ai_lines = fallback_ai_lines
             if not ai_lines and fallback_ai_lines:

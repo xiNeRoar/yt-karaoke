@@ -8,10 +8,11 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Karaoke" />
   <title>Karaoke</title>
+  <link rel="preconnect" href="https://i.ytimg.com" crossorigin />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/icon.svg" />
-  <link rel="stylesheet" href="/static/app.css?v=2.6.0" />
+  <link rel="stylesheet" href="/static/app.css?v=2.7.1" />
 </head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -42,6 +43,10 @@
         <span id="brand-title">Karaoke</span>
       </div>
       <div class="top-actions">
+        <button id="btn-top-tv" class="pill-btn desktop-tv-btn" type="button" title="開啟全螢幕電視 K 房舞台">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+          <span>電視舞台</span>
+        </button>
         <button id="btn-room-sheet" class="pill-btn" type="button">
           <span id="room-live-dot" class="live-dot" hidden></span>
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>
@@ -224,16 +229,40 @@
 
     <!-- ==================== VIEW 3: REMOTE CONTROL (GUEST IN K 房) ==================== -->
     <main id="view-remote" class="view-pane" hidden>
-      <div class="surface-card now-card">
-        <img id="rm-thumb" class="now-thumb" alt="" hidden />
-        <div class="now-meta">
-          <div class="now-status-row">
-            <span id="rm-status-pill" class="status-pill">待機中</span>
-            <span id="rm-time-text" class="time-num"></span>
+      <div class="surface-card stack-sm">
+        <div class="now-card">
+          <img id="rm-thumb" class="now-thumb" alt="" hidden />
+          <div class="now-meta">
+            <div class="now-status-row">
+              <span id="rm-status-pill" class="status-pill">待機中</span>
+              <span id="rm-time-text" class="time-num"></span>
+            </div>
+            <div id="rm-title" class="now-title">未播放</div>
+            <div id="rm-artist" class="now-sub"></div>
           </div>
-          <div id="rm-title" class="now-title">未播放</div>
-          <div id="rm-artist" class="now-sub"></div>
-          <div class="thin-bar"><div id="rm-prog" class="thin-bar-fill"></div></div>
+        </div>
+        <div id="rm-scrub-wrap" class="rm-scrub-wrap">
+          <input id="rm-scrubber" class="slider rm-scrubber" type="range" min="0" max="100" step="0.5" value="0" aria-label="電視播放進度" />
+          <div class="thin-bar" hidden><div id="rm-prog" class="thin-bar-fill"></div></div>
+        </div>
+      </div>
+
+      <!-- Synchronized Follow-Along Lyrics on Guest Phone (zero local audio, 60fps synced to TV!) -->
+      <div id="rm-lyrics-card" class="surface-card rm-lyrics-card" hidden>
+        <div class="row-between">
+          <span class="card-k">同步歌詞</span>
+          <div class="rm-lyr-tools">
+            <div class="seg-inline">
+              <button id="rm-off-down" class="seg-mini" type="button">−0.2s</button>
+              <button id="rm-off-val" class="seg-mini val" type="button">0.0s</button>
+              <button id="rm-off-up" class="seg-mini" type="button">+0.2s</button>
+            </div>
+            <button id="rm-follow-toggle" class="tool-pill active" type="button">收起</button>
+          </div>
+        </div>
+        <div id="rm-lyrics-box" class="rm-lyrics-box">
+          <div id="rm-lyrics-empty" class="rm-lyrics-empty">載入歌詞中...</div>
+          <div id="rm-wf-list" class="rm-wf-list"></div>
         </div>
       </div>
 
@@ -280,8 +309,11 @@
 
       <div class="surface-card stack-sm">
         <div class="row-between">
-          <span class="card-k">彈幕</span>
-          <button id="rm-lyrics-toggle" class="tool-pill active" type="button">歌詞 開</button>
+          <span class="card-k">畫面與彈幕</span>
+          <div class="rm-lyr-tools">
+            <button id="rm-mv-toggle" class="tool-pill" type="button">MV 關</button>
+            <button id="rm-lyrics-toggle" class="tool-pill active" type="button">歌詞 開</button>
+          </div>
         </div>
         <div class="chip-row">
           <button class="chip" type="button" data-cheer="好聽">好聽</button>
@@ -341,14 +373,15 @@
         </button>
       </div>
 
-      <!-- Idle State: Create or Join -->
+      <!-- Idle State: Join TV Remote OR Host Here (Zero ambiguity, zero verbose copy) -->
       <div id="sheet-idle" class="stack-md">
-        <button id="btn-create-room" class="btn-solid full lg" type="button">建立 K 房</button>
-        <div class="divider"><span>或</span></div>
         <div class="inline-form">
-          <input id="join-code-input" class="field-input mono-code" type="text" inputmode="numeric" maxlength="7" placeholder="輸入 6 位房號" autocomplete="off" />
-          <button id="btn-join-code" class="btn-outline" type="button">加入</button>
+          <input id="join-code-input" class="field-input mono-code" type="text" inputmode="numeric" maxlength="7" placeholder="輸入電視 6 位房號" autocomplete="off" />
+          <button id="btn-join-code" class="btn-solid" type="button">連線遙控</button>
         </div>
+        <button id="tv-url-hint" class="micro-hint" type="button">電視瀏覽器開 /tv 取房號</button>
+        <div class="divider"><span>或</span></div>
+        <button id="btn-create-room" class="btn-outline full lg" type="button">本機播聲 · 建立 K 房</button>
         <div id="sheet-err" class="form-err"></div>
       </div>
 
@@ -395,7 +428,7 @@
     </div>
   </div>
 
-  <script src="/static/qr.js?v=2.6.0"></script>
-  <script src="/static/app.js?v=2.6.0"></script>
+  <script src="/static/qr.js?v=2.7.1"></script>
+  <script src="/static/app.js?v=2.7.1"></script>
 </body>
 </html>

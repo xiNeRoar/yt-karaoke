@@ -4525,7 +4525,7 @@ def test_full_stack_hardening_invariants() -> None:
     wf_css = (ROOT / "gateway" / "static" / "app.css").read_text(encoding="utf-8")
     wf_js = (ROOT / "gateway" / "static" / "app.js").read_text(encoding="utf-8")
     kr_py = (ROOT / "gateway" / "ktv_rooms.py").read_text(encoding="utf-8")
-    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=2.6.0" in wf_html
+    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=2.7.1" in wf_html
     for tok in (".lyrics-waterfall", "mask-image:", ".wf-line.is-active", ".wf-word.w-cur", "body.stage-tab-active .app-shell", "body.tv-mode .lyrics-waterfall", ".yt-badge"):
         assert tok in wf_css, f"Missing waterfall/search CSS invariant: {tok}"
     for tok in ("buildWaterfallLyrics", "renderWaterfallFrame", "paintWaterfallWords", "scrollWaterfallToNode", "seekToLyricTime", "wfManualUntil", "searchSeq", "yt-badge"):
@@ -4721,7 +4721,7 @@ def test_three_pillar_eventual_consistency_lyrics_architecture() -> None:
     assert lr.classify_initial_lyrics_quality("ctc_forced_align", {"ctc_median": 0.35}) == "official"
     assert lr.classify_initial_lyrics_quality("ctc_forced_align", {"ctc_median": 0.11}) == "draft"
 
-    # 2) Pillar 2: Strict Pareto monotonicity gate
+    # 2) Pillar 2: Strict Pareto monotonicity gate (including minimum CTC floor against wrong-language gibberish!)
     old_m = {"score": 0.45, "ctc_median": 0.32, "vocal_coverage": 0.92, "line_count": 20}
     ok_imp, _ = lr.should_accept_refinement(old_m, {"score": 0.56, "ctc_median": 0.48, "vocal_coverage": 0.93, "line_count": 20}, "ensemble")
     assert ok_imp, "Pareto gate must accept genuine acoustic improvement"
@@ -4731,6 +4731,42 @@ def test_three_pillar_eventual_consistency_lyrics_architecture() -> None:
     assert not ok_deg, "Pareto gate must reject acoustic regression"
     ok_few, _ = lr.should_accept_refinement(old_m, {"score": 0.80, "ctc_median": 0.80, "vocal_coverage": 0.95, "line_count": 2}, "gemini")
     assert not ok_few, "Pareto gate must reject truncated <4 line output"
+    # Wrong-language gibberish (ctc=0.0895 on legacy file with old_ctc=0.0!) MUST BE REJECTED by minimum CTC floor!
+    ok_gib, r_gib = lr.should_accept_refinement(
+        {"score": 0.22, "ctc_median": 0.0, "vocal_coverage": 0.88, "line_count": 40},
+        {"score": 0.2972, "ctc_median": 0.0895, "vocal_coverage": 0.9542, "line_count": 76},
+        "ensemble",
+    )
+    assert not ok_gib and "ensemble_low_ctc" in r_gib, f"Pareto gate accepted wrong-language ctc=0.0895 gibberish: {r_gib}"
+
+    # 2B) Strict Fail-Closed Chinese/Cantonese Acoustic Language Gate (prevents English-titled JP/KR songs like Iwj1dwcsgi8 from EVER entering FireRed2/koelony!)
+    import lyrics_worker as lw_lang
+    assert lw_lang._infer_non_chinese_meta_lang(
+        title_hint="FX Fighter Kurumi-chan Full Ending Lyrics [JP/ROM/EN/MONEY]",
+        desc_hint="FX戦士くるみちゃん エンディング歌詞（フル）",
+    ) == "Japanese"
+    assert lw_lang._infer_non_chinese_meta_lang(
+        title_hint="「エイリアンエイリアン」中国語歌ってみた【Mes】",
+        desc_hint="エイリアンエイリアン 中国語カバー",
+    ) == "", "Explicit Chinese cover of JP song must NOT be misclassified as Japanese!"
+    # Fail-closed check: empty detected_lang + short/unverified audio + English title MUST return False!
+    ok_fc, r_fc = lw_lang._is_verified_chinese_or_cantonese_song(
+        np.zeros(16000 * 4, dtype=np.float32), np.zeros(40, dtype=np.float32), 0.1, 0.0, "cpu",
+        detected_lang="",
+        title_hint="FX Fighter Kurumi-chan Full Ending Lyrics [JP/ROM/EN/MONEY]",
+        desc_hint="FX戦士くるみちゃん エンディング歌詞（フル）",
+    )
+    assert not ok_fc and "script_japanese" in r_fc, f"Fail-closed gate leaked JP-desc song: {(ok_fc, r_fc)}"
+    ok_fc2, r_fc2 = lw_lang._is_verified_chinese_or_cantonese_song(
+        np.zeros(16000 * 4, dtype=np.float32), np.zeros(40, dtype=np.float32), 0.1, 0.0, "cpu",
+        detected_lang="",
+        title_hint="Some English Title",
+        desc_hint="",
+    )
+    assert not ok_fc2 and r_fc2 == "unverified_lang", f"Fail-closed gate failed open on unknown lang: {(ok_fc2, r_fc2)}"
+    # Verify Qwen3-ASR no longer uses 1-chunk scout or any() Cantonese hijack!
+    lw_src_q = (ROOT / "backend" / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert "switched_early" not in lw_src_q and "is_zh_majority" in lw_src_q and "forced_pass1_lang" in lw_src_q
 
     # 3) Pillar 2: Orthogonal dual-model ROVER fusion (agreement, acoustic CTC arbitration, EN code-switch, register prior)
     same_txt, same_d = lr.merge_dual_asr_texts("風繼續吹不忍遠離", "风继续吹不忍远离")
@@ -4847,6 +4883,182 @@ def test_three_pillar_eventual_consistency_lyrics_architecture() -> None:
     print("[PASS] 3-Pillar Eventual-Consistency Lyrics Architecture (Quality State Machine, Pareto Gate, Ensemble, Cross-Chorus Voting, Verified Override Security)")
 
 
+def test_web_acceleration_and_k_room_completeness_v270() -> None:
+    """Verify v2.7.0 Web Performance Acceleration & Complete K-Room (Party Room) Invariants:
+    - SelectiveGZipMiddleware compresses JS/CSS/JSON (>=500B) while bypassing binary /api/audio/* & WebSockets.
+    - Immutable Cache-Control on versioned /static/*?v=2.7.0 while keeping /m no-cache & /api/rooms no-store.
+    - Canonical format_audio_ver parity across search, status, separator, and PWA Cache API ('ktv-pwa-stems-v1').
+    - Parallel lyrics + audio start, 0.000ms vocal hot-attach phase lock, Queue #1 stem/lyrics prefetch, and 0ms local search.
+    - Complete K-Room Guest Remote E2E: seek, set_mv_enabled, set_lyrics_offset, queue_play, host_sync added_by reset,
+      and Zero-Trust room-scoped GET /api/lyrics/{vid} for synchronized guest follow-along lyrics.
+    """
+    import importlib.util
+    from fastapi.testclient import TestClient
+    import ktv_rooms as kr
+    import main as bmain
+
+    # 1) Canonical format_audio_ver parity with separator.py
+    meta_sample = {"quality_tier": "gpu_hq", "model": "mel_band_roformer_fvx.ckpt", "created_at": 1700000000}
+    av = kr.format_audio_ver(meta_sample)
+    assert av == "gpu_hq_melbandroforme_1700000000", f"Unexpected format_audio_ver: {av}"
+    sr = kr.search_songs_unified("", [{"video_id": "wjX3PaFEIaI", "title": "孤勇者", "duration": 242, **meta_sample}], include_youtube=False)
+    assert len(sr) == 1 and sr[0]["audio_ver"] == av
+
+    # 2) SelectiveGZipMiddleware + Immutable Static Caching on backend
+    orig_ws = bmain.WORKER_SECRET
+    orig_rooms = bmain.rooms
+    test_rm = kr.PartyRoomManager(
+        get_status_fn=lambda vid: {"status": "ready", "progress": 100},
+        trigger_separate_fn=lambda vid, cip="": {"status": "ready", "progress": 100},
+        trigger_lyrics_fn=lambda vid: {"status": "ready"},
+        is_cached_fn=lambda vid: True,
+        get_song_meta_fn=lambda vid: {"title": "測試歌", "duration": 210, **meta_sample},
+        is_gpu_available_fn=lambda: True,
+    )
+    bmain.WORKER_SECRET = ""
+    bmain.rooms = test_rm
+    try:
+        client = TestClient(bmain.app, client=("127.0.0.1", 50000))
+        r_js = client.get("/static/app.js?v=2.7.1", headers={"Accept-Encoding": "gzip"})
+        assert r_js.status_code == 200
+        assert r_js.headers.get("content-encoding") == "gzip", f"Expected gzip on /static/app.js, got {r_js.headers}"
+        assert "immutable" in r_js.headers.get("cache-control", ""), f"Expected immutable Cache-Control: {r_js.headers}"
+        r_html = client.get("/m", headers={"Accept-Encoding": "gzip"})
+        assert r_html.status_code == 200 and r_html.headers.get("cache-control") == "no-cache"
+
+        # 3) K-Room E2E: seek, set_mv_enabled, set_lyrics_offset, queue_play, and host_sync added_by reset
+        cr = client.post("/api/rooms", json={}).json()
+        code, hsec, gkey = cr["code"], cr["host_secret"], cr["guest_key"]
+        assert client.post("/api/rooms", json={}).headers.get("cache-control") == "no-store"
+
+        with client.websocket_connect(f"/ws/room/{code}") as ws_h:
+            ws_h.send_json({"type": "auth", "role": "host", "key": hsec, "name": "電視主機"})
+            _ = ws_h.receive_json()
+            with client.websocket_connect(f"/ws/room/{code}") as ws_g:
+                ws_g.send_json({"type": "auth", "role": "guest", "key": gkey, "name": "小美"})
+                _ = ws_g.receive_json()
+                _ = ws_h.receive_json()
+
+                # Guest adds Song 1 (auto-starts on idle TV) + Song 2 & Song 3 into queue
+                ws_g.send_json({"type": "queue_add", "video_id": "aaaaaaaaaaa", "title": "第一首", "duration": 200})
+                play1 = None
+                for _ in range(6):
+                    m = ws_h.receive_json()
+                    if m.get("type") == "cmd" and m.get("action") == "play_video":
+                        play1 = m
+                    if play1:
+                        break
+                assert play1 and play1["video_id"] == "aaaaaaaaaaa" and play1["audio_ver"] == av
+                _ = ws_g.receive_json()
+
+                ws_g.send_json({"type": "queue_add", "video_id": "bbbbbbbbbbb", "title": "第二首", "duration": 210})
+                ws_g.send_json({"type": "queue_add", "video_id": "ccccccccccc", "title": "第三首", "duration": 220})
+                uid3 = ""
+                for _ in range(8):
+                    mg = ws_g.receive_json()
+                    if mg.get("type") == "state" and len(mg["state"]["queue"]) == 2:
+                        uid3 = mg["state"]["queue"][1]["uid"]
+                        break
+                assert uid3
+                assert test_rm.is_video_in_room(code, "aaaaaaaaaaa") is True
+                assert test_rm.is_video_in_room(code, "ccccccccccc") is True
+                assert test_rm.is_video_in_room(code, "zzzzzzzzzzz") is False
+
+                # Guest sends seek, set_mv_enabled, set_lyrics_offset -> Host receives all 3 commands!
+                ws_h.send_json({"type": "host_sync", "video_id": "aaaaaaaaaaa", "duration": 200.0, "current_time": 12.0, "paused": False})
+                ws_g.send_json({"type": "seek", "value": 48.5})
+                ws_g.send_json({"type": "set_mv_enabled", "enabled": True})
+                ws_g.send_json({"type": "set_lyrics_offset", "value": -0.4})
+                seen_actions = {}
+                for _ in range(16):
+                    mh = ws_h.receive_json()
+                    if mh.get("type") == "cmd":
+                        seen_actions[mh["action"]] = mh
+                    if {"seek", "set_mv_enabled", "set_lyrics_offset"}.issubset(seen_actions):
+                        break
+                assert abs(seen_actions["seek"]["value"] - 48.5) < 0.05
+                assert seen_actions["set_mv_enabled"]["enabled"] is True
+                assert abs(seen_actions["set_lyrics_offset"]["value"] - (-0.4)) < 0.05
+
+                # Host directly plays a different song locally -> added_by MUST reset to '房主' (never inherit '小美')!
+                ws_h.send_json({"type": "host_sync", "video_id": "ddddddddddd", "title": "房主自選", "duration": 180.0, "paused": False})
+                snap_now = test_rm.get_room_public_state(code)
+                assert snap_now and snap_now["current"]["video_id"] == "ddddddddddd"
+                assert snap_now["current"]["added_by"] == "房主", f"Stale added_by leaked onto Host song: {snap_now['current']}"
+
+                # Host triggers queue_play on Song 3 (uid3) -> immediately pops & plays Song 3!
+                ws_h.send_json({"type": "queue_play", "uid": uid3})
+                got_qp = None
+                for _ in range(10):
+                    mh = ws_h.receive_json()
+                    if mh.get("type") == "cmd" and mh.get("action") == "play_video" and mh.get("video_id") == "ccccccccccc":
+                        got_qp = mh
+                        break
+                assert got_qp is not None, "queue_play did not start selected queue track!"
+    finally:
+        bmain.WORKER_SECRET = orig_ws
+        bmain.rooms = orig_rooms
+
+    # 4) Gateway Zero-Trust Room-Scoped Guest Lyrics Read (allows active/queued room song, blocks arbitrary songs & POST!)
+    gw_dir = str(ROOT / "gateway")
+    sys.path.insert(0, gw_dir)
+    orig_req_auth = os.environ.get("REQUIRE_AUTH")
+    try:
+        os.environ["REQUIRE_AUTH"] = "true"
+        if "gateway_main_v270" in sys.modules:
+            del sys.modules["gateway_main_v270"]
+        spec = importlib.util.spec_from_file_location("gateway_main_v270", str(ROOT / "gateway" / "main.py"))
+        gw_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gw_mod)
+        gw_mod.gw._put_lyrics_ram("aaaaaaaaaaa", {"video_id": "aaaaaaaaaaa", "lines": [{"start": 1.0, "end": 3.0, "text": "同步歌詞測試"}]})
+        gw_mod.gw._put_lyrics_ram("zzzzzzzzzzz", {"video_id": "zzzzzzzzzzz", "lines": [{"start": 1.0, "end": 3.0, "text": "房外歌曲"}]})
+        rm_g = gw_mod.rooms.create_room(initial_video_id="aaaaaaaaaaa", initial_title="房內歌曲")
+        hdr_g = {"X-Room-Code": rm_g["code"], "X-Room-Key": rm_g["guest_key"], "Accept-Encoding": "gzip"}
+        # Room song GET /api/lyrics/aaaaaaaaaaa -> 200 OK!
+        r_ok = gw_client_res = TestClient(gw_mod.app).get("/api/lyrics/aaaaaaaaaaa?mode=pure", headers=hdr_g)
+        assert r_ok.status_code == 200 and r_ok.json()["lines"][0]["text"] == "同步歌詞測試"
+        # Non-room song GET /api/lyrics/zzzzzzzzzzz -> 401 Unauthorized!
+        r_out = TestClient(gw_mod.app).get("/api/lyrics/zzzzzzzzzzz?mode=pure", headers=hdr_g)
+        assert r_out.status_code == 401, f"Guest key leaked lyrics for song outside room: {r_out.status_code}"
+        # POST /api/lyrics with guest key -> 401 Unauthorized!
+        r_post = TestClient(gw_mod.app).post("/api/lyrics", json={"video_id": "aaaaaaaaaaa"}, headers=hdr_g)
+        assert r_post.status_code == 401
+    finally:
+        if orig_req_auth is None:
+            os.environ.pop("REQUIRE_AUTH", None)
+        else:
+            os.environ["REQUIRE_AUTH"] = orig_req_auth
+        if gw_dir in sys.path:
+            sys.path.remove(gw_dir)
+
+    # 5) Frontend Static Invariants & Zero-XSS Audit on gateway/static/app.js
+    app_js = (ROOT / "gateway" / "static" / "app.js").read_text(encoding="utf-8")
+    idx_html = (ROOT / "gateway" / "static" / "index.html").read_text(encoding="utf-8")
+    for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
+        assert forbidden not in app_js, f"Forbidden XSS sink {forbidden} found in gateway/static/app.js!"
+    for tok in (
+        'STEM_CACHE_NAME = "ktv-pwa-stems-v1"',
+        "prefetchNextQueuedSong",
+        "filterCatalogLocal",
+        "syncGuestFollowLyrics",
+        "renderGuestLyricsFrame",
+        "this.ctx.currentTime < this.startCtxTime",
+        'type: "seek"',
+        'type: "set_mv_enabled"',
+        'type: "queue_play"',
+        "myStartGen !== stage._startGen",
+    ):
+        assert tok in app_js, f"Missing v2.7.0 frontend invariant: {tok}"
+    # Verify parallel lyrics launch BEFORE await engine.loadAndPlay!
+    play_body = app_js.split("const playReadyAudio =")[1].split("if (song.cached && song.audio_ver)")[0]
+    assert play_body.index("ensureLyricsStarted()") < play_body.index("await engine.loadAndPlay("), (
+        "Lyrics loading must start in parallel BEFORE awaiting engine.loadAndPlay!"
+    )
+    for id_tok in ('id="rm-scrubber"', 'id="rm-lyrics-card"', 'id="rm-mv-toggle"', 'id="rm-off-down"', 'id="btn-top-tv"'):
+        assert id_tok in idx_html, f"Missing v2.7.0 UI element in index.html: {id_tok}"
+    print("[PASS] v2.7.0 Web Acceleration (SelectiveGZip, Stem Cache API, Prefetch, 0ms Search) & Complete K-Room Remote Invariants")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -4881,6 +5093,7 @@ def main() -> int:
     test_qwen3_semantic_probe_and_post_ctc_arbiter()
     test_full_stack_hardening_invariants()
     test_three_pillar_eventual_consistency_lyrics_architecture()
+    test_web_acceleration_and_k_room_completeness_v270()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

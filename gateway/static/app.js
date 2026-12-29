@@ -186,6 +186,74 @@
     }
   }
 
+  // ==================== STEM CACHE API + CLIENT LYRICS/SEARCH CACHES ====================
+  const STEM_CACHE_NAME = "ktv-pwa-stems-v1";
+  const STEM_CACHE_MAX = 24;
+  const stemPrefetchInflight = new Set();
+  const lyricsMemCache = new Map();
+  const searchQueryCache = new Map();
+
+  async function readStemCache(path) {
+    if (typeof caches === "undefined" || !caches || typeof caches.open !== "function") return null;
+    try {
+      const cache = await caches.open(STEM_CACHE_NAME);
+      const hit = await cache.match(path);
+      if (!hit || !hit.ok) return null;
+      const buf = await hit.arrayBuffer();
+      return buf && buf.byteLength > 16384 ? buf : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  async function writeStemCache(path, rawBuf) {
+    if (typeof caches === "undefined" || !caches || typeof caches.open !== "function") return;
+    if (!rawBuf || rawBuf.byteLength <= 16384) return;
+    try {
+      const cache = await caches.open(STEM_CACHE_NAME);
+      await cache.put(path, new Response(rawBuf.slice(0), { headers: { "Content-Type": "audio/mpeg" } }));
+      const keys = await cache.keys();
+      if (keys.length > STEM_CACHE_MAX) {
+        const excess = keys.length - STEM_CACHE_MAX;
+        for (let i = 0; i < excess; i++) {
+          await cache.delete(keys[i]);
+        }
+      }
+    } catch (_e) {}
+  }
+
+  function putLyricsCache(videoId, lines) {
+    if (!videoId || !Array.isArray(lines) || lines.length === 0) return;
+    lyricsMemCache.delete(videoId);
+    lyricsMemCache.set(videoId, lines);
+    while (lyricsMemCache.size > 40) {
+      lyricsMemCache.delete(lyricsMemCache.keys().next().value);
+    }
+  }
+
+  function extractClientVideoId(raw) {
+    const s = String(raw || "").trim();
+    if (!s || s.length > 300) return "";
+    if (VIDEO_ID_RE.test(s)) return s;
+    try {
+      const u = new URL(s.includes("://") ? s : `https://${s}`);
+      const h = u.hostname.toLowerCase().replace(/^www\./, "");
+      if (h === "youtu.be") {
+        const seg = u.pathname.replace(/^\/+/, "").split("/")[0] || "";
+        return VIDEO_ID_RE.test(seg) ? seg : "";
+      }
+      if (h === "youtube.com" || h.endsWith(".youtube.com")) {
+        const v = u.searchParams.get("v") || "";
+        if (VIDEO_ID_RE.test(v)) return v;
+        const parts = u.pathname.split("/").filter(Boolean);
+        if (parts.length >= 2 && ["shorts", "embed", "live", "v"].includes(parts[0])) {
+          return VIDEO_ID_RE.test(parts[1]) ? parts[1] : "";
+        }
+      }
+    } catch (_e) {}
+    return "";
+  }
+
   // ==================== WEB AUDIO ENGINE (SOLO + HOST) ====================
   class KaraokeAudioEngine {
     constructor() {
@@ -263,7 +331,7 @@
 
         if (this.ctx.audioWorklet) {
           try {
-            await this.ctx.audioWorklet.addModule("/static/pitch-worklet.js?v=2.3.0");
+            await this.ctx.audioWorklet.addModule("/static/pitch-worklet.js?v=2.7.1");
             this.pitchNode = new AudioWorkletNode(this.ctx, "karaoke-pitch-processor", {
               numberOfInputs: 1,
               numberOfOutputs: 1,
@@ -297,9 +365,13 @@
         this._bufCache.set(path, v);
         return v;
       }
-      const res = await fetch(path, { headers: apiHeaders() });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const raw = await res.arrayBuffer();
+      let raw = await readStemCache(path);
+      if (!raw) {
+        const res = await fetch(path, { headers: apiHeaders() });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        raw = await res.arrayBuffer();
+        writeStemCache(path, raw);
+      }
       const decoded = await this.ctx.decodeAudioData(raw.slice(0));
       this._bufCache.set(path, decoded);
       // Bound uncompressed Float32 PCM cache (2 buffers on touch/iOS to prevent Safari Jetsam tab kills)
@@ -361,12 +433,22 @@
         if (this.loadedVid !== vid || expectedGen !== this._loadGen) return;
         this.vocBuf = buf;
         if (this.playing && !this.vocSrc && this.ctx && this.ctx.state === "running") {
-          const pos = this.getCurrentTime();
           const vs = this.ctx.createBufferSource();
           vs.buffer = this.vocBuf;
           vs.connect(this.vocGain);
-          vs.start(this.ctx.currentTime + 0.02, Math.min(pos + 0.02, Math.max(0, this.vocBuf.duration - 0.05)));
-          this.vocSrc = vs;
+          const maxVocOff = Math.max(0, this.vocBuf.duration - 0.05);
+          if (this.ctx.currentTime < this.startCtxTime) {
+            // Sample-accurate 0.000ms phase lock when vocals finish within the 30ms start lookahead window!
+            vs.start(this.startCtxTime, Math.min(Math.max(0, this.offsetSec), maxVocOff));
+            this.vocSrc = vs;
+          } else {
+            const targetWhen = this.ctx.currentTime + 0.025;
+            const exactPos = this.offsetSec + (targetWhen - this.startCtxTime);
+            if (exactPos < maxVocOff) {
+              vs.start(targetWhen, Math.max(0, exactPos));
+              this.vocSrc = vs;
+            }
+          }
         }
       } catch (_e) {
       } finally {
@@ -485,10 +567,35 @@
     loadingText: "",
     lyricsStatusText: "",
     autoplayBlocked: false,
+    _startGen: 0,
+    catalogItems: [],
     lastSearchItems: [],
+    searchLoadingMore: false,
     rmVocalDragging: false,
     rmMasterDragging: false,
+    rmScrubDragging: false,
+    rmFollowOpen: true,
+    rmLyricsVid: "",
+    rmLyricsLines: [],
+    rmLyricsFetchingVid: "",
+    rmLyricsPollTimer: null,
+    rmWfNodes: [],
+    rmWfActiveIdx: -1,
+    rmWfNextIdx: -1,
+    rmWfManualUntil: 0,
   };
+
+  function setAutoplayBlocked(blocked) {
+    stage.autoplayBlocked = !!blocked;
+    const btn = $("btn-unlock-audio");
+    if (!btn) return;
+    btn.hidden = !stage.autoplayBlocked;
+    if (stage.autoplayBlocked) {
+      requestAnimationFrame(() => {
+        try { btn.focus(); } catch (_e) {}
+      });
+    }
+  }
 
   // ==================== ROOM WEBSOCKET CLIENT (BOTH HOST & GUEST) ====================
   const room = {
@@ -640,6 +747,7 @@
       semitones: engine.semitones,
       lyrics_enabled: stage.lyricsVisible,
       lyrics_offset: stage.lyricsOffset,
+      mv_enabled: !!stage.mvOn,
       loading_text: stage.loadingText || "",
       autoplay_blocked: !!stage.autoplayBlocked,
     });
@@ -669,8 +777,7 @@
         sendHostSync();
       } else {
         engine.resume().then(() => {
-          stage.autoplayBlocked = !engine.playing && !!engine.instBuf;
-          $("btn-unlock-audio").hidden = !stage.autoplayBlocked;
+          setAutoplayBlocked(!engine.playing && !!engine.instBuf);
           if (engine.playing) syncMv("playVideo");
           updatePlayButtons();
           sendHostSync();
@@ -680,14 +787,14 @@
       if (engine.instBuf) {
         engine.ensureContext().then((running) => {
           if (running) {
+            stage.wfManualUntil = 0;
+            stage.wfActiveIdx = -2;
             engine.startAt(0);
-            stage.autoplayBlocked = false;
-            $("btn-unlock-audio").hidden = true;
+            setAutoplayBlocked(false);
             syncMv("seekTo", [0, true]);
             syncMv("playVideo");
           } else {
-            stage.autoplayBlocked = true;
-            $("btn-unlock-audio").hidden = false;
+            setAutoplayBlocked(true);
           }
           updatePlayButtons();
           sendHostSync();
@@ -695,6 +802,23 @@
       } else {
         sendHostSync();
       }
+    } else if (a === "seek") {
+      const t = Math.max(0, Math.min(engine.duration || 86400, Number(msg.value) || 0));
+      if (engine.instBuf) {
+        stage.wfManualUntil = 0;
+        stage.wfActiveIdx = -2;
+        if (engine.playing) engine.startAt(t);
+        else engine.offsetSec = t;
+        $("scrubber").value = String(t);
+        $("time-cur").textContent = fmtTime(t);
+        syncMv("seekTo", [t, true]);
+      }
+      sendHostSync();
+    } else if (a === "set_mv_enabled") {
+      stage.mvOn = !!msg.enabled;
+      mountMv();
+      updateStageControls();
+      sendHostSync();
     } else if (a === "set_lyrics_enabled") {
       stage.lyricsVisible = !!msg.enabled;
       updateStageControls();
@@ -708,6 +832,8 @@
         video_id: String(msg.video_id),
         title: String(msg.title || msg.video_id),
         artist: String(msg.artist || ""),
+        audio_ver: String(msg.audio_ver || ""),
+        cached: !!msg.audio_ver,
       });
     }
   }
@@ -721,6 +847,8 @@
         startSong(st.current);
       } else if (!st.current && !stage.current && Array.isArray(st.queue) && st.queue.length > 0) {
         sendWs({ type: "skip_next" });
+      } else if (stage.current && engine.instBuf) {
+        prefetchNextQueuedSong();
       }
     }
     updateChrome();
@@ -804,14 +932,18 @@
         $("sheet-err").textContent = (r.data && r.data.detail) || "找不到此房號";
         return;
       }
+      stage._startGen++;
       engine._loadGen++;
       engine.stopSources();
       clearInterval(stage.sepPollTimer);
       clearInterval(stage.lyricsPollTimer);
+      clearInterval(stage.rmLyricsPollTimer);
       stage.current = null;
       stage.loadingText = "";
       stage.lyricsStatusText = "";
-      stage.autoplayBlocked = false;
+      setAutoplayBlocked(false);
+      stage.rmLyricsVid = "";
+      stage.rmLyricsLines = [];
       appState.role = "guest";
       appState.roomCode = String(r.data.code);
       appState.roomKey = String(r.data.guest_key);
@@ -853,6 +985,9 @@
       }
     }
     disconnectRoomWs();
+    clearInterval(stage.rmLyricsPollTimer);
+    stage.rmLyricsVid = "";
+    stage.rmLyricsLines = [];
     setTvFullscreen(false);
     appState.role = "solo";
     appState.roomCode = "";
@@ -974,6 +1109,10 @@
     $("sheet-host").hidden = role !== "host";
     $("sheet-guest").hidden = role !== "guest";
     const gc = room.snapshot ? Number(room.snapshot.guest_count || 0) : 0;
+    const tvHint = $("tv-url-hint");
+    if (tvHint) {
+      tvHint.textContent = `電視打開：${location.host}/tv`;
+    }
     if (role === "host") {
       renderQrInto($("sheet-qr-box"), appState.roomUrl, 176);
       $("sheet-code").textContent = fmtRoomCode(appState.roomCode);
@@ -1104,7 +1243,10 @@
     const items = stage.lastSearchItems || [];
     list.textContent = "";
     if (items.length === 0) {
-      list.appendChild(el("div", { className: "empty-msg", textContent: "沒有結果" }));
+      list.appendChild(el("div", {
+        className: "empty-msg",
+        textContent: stage.searchLoadingMore ? "正在搜尋 YouTube..." : "沒有結果",
+      }));
       return;
     }
 
@@ -1141,7 +1283,81 @@
         el("div", { className: "song-acts" }, acts),
       ]));
     }
+    if (stage.searchLoadingMore) {
+      frag.appendChild(el("div", { className: "search-more-hint", textContent: "正在搜尋更多 YouTube 歌曲..." }));
+    }
     list.appendChild(frag);
+  }
+
+  function filterCatalogLocal(rawQuery) {
+    const q = String(rawQuery || "").trim();
+    const cat = stage.catalogItems || [];
+    if (!q) return cat.slice(0, 500);
+    const directVid = extractClientVideoId(q);
+    if (directVid) {
+      return cat.filter((it) => it && it.video_id === directVid);
+    }
+    const tokens = q.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 12);
+    if (tokens.length === 0) return cat.slice(0, 500);
+    const out = [];
+    for (let i = 0; i < cat.length; i++) {
+      const it = cat[i];
+      if (!it) continue;
+      const hay = `${it.title || ""} ${it.artist || ""} ${it.video_id || ""}`.toLowerCase();
+      let ok = true;
+      for (let j = 0; j < tokens.length; j++) {
+        if (!hay.includes(tokens[j])) { ok = false; break; }
+      }
+      if (ok) {
+        out.push(it);
+        if (out.length >= 24) break;
+      }
+    }
+    return out;
+  }
+
+  function onSearchInputChanged() {
+    const q = ($("search-input").value || "").trim();
+    $("search-clear").hidden = !q;
+    clearTimeout(appState.searchTimer);
+
+    if (!q) {
+      stage.searchLoadingMore = false;
+      if (stage.catalogItems.length > 0) {
+        appState.searchSeq++;
+        stage.lastSearchItems = stage.catalogItems;
+        renderSearchList();
+        return;
+      }
+      runSearch();
+      return;
+    }
+
+    // 0ms instant in-memory catalog filtering — never wipe existing song matches to blank screen!
+    if (stage.catalogItems.length > 0) {
+      const localHits = filterCatalogLocal(q);
+      if (appState.filterCachedOnly) {
+        appState.searchSeq++;
+        stage.searchLoadingMore = false;
+        stage.lastSearchItems = localHits;
+        renderSearchList();
+        return;
+      }
+      const cacheKey = q.toLowerCase();
+      const cachedHit = searchQueryCache.get(cacheKey);
+      if (cachedHit && (Date.now() - cachedHit.ts) < 180000) {
+        appState.searchSeq++;
+        stage.searchLoadingMore = false;
+        stage.lastSearchItems = cachedHit.items;
+        renderSearchList();
+        return;
+      }
+      stage.lastSearchItems = localHits;
+      stage.searchLoadingMore = true;
+      renderSearchList();
+    }
+
+    appState.searchTimer = setTimeout(runSearch, 210);
   }
 
   async function runSearch() {
@@ -1150,9 +1366,21 @@
     const seq = ++appState.searchSeq;
     const list = $("search-list");
     const liveYt = !!q && !appState.filterCachedOnly;
-    if (liveYt && list) {
-      list.textContent = "";
-      list.appendChild(el("div", { className: "empty-msg", textContent: "正在搜尋 YouTube..." }));
+    if (liveYt) {
+      const cacheKey = q.toLowerCase();
+      const cachedHit = searchQueryCache.get(cacheKey);
+      if (cachedHit && (Date.now() - cachedHit.ts) < 180000) {
+        stage.searchLoadingMore = false;
+        stage.lastSearchItems = cachedHit.items;
+        renderSearchList();
+        return;
+      }
+      const localHits = stage.catalogItems.length > 0 ? filterCatalogLocal(q) : [];
+      stage.lastSearchItems = localHits;
+      stage.searchLoadingMore = true;
+      renderSearchList();
+    } else {
+      stage.searchLoadingMore = false;
     }
     const params = new URLSearchParams({
       q,
@@ -1161,17 +1389,32 @@
     });
     const res = await apiJson(`/api/search?${params.toString()}`);
     if (seq !== appState.searchSeq) return;
+    stage.searchLoadingMore = false;
     if (!res.ok) {
-      stage.lastSearchItems = [];
-      list.textContent = "";
-      list.appendChild(el("div", { className: "empty-msg", textContent: (res.data && res.data.detail) || "搜尋失敗" }));
+      if (!stage.lastSearchItems || stage.lastSearchItems.length === 0) {
+        stage.lastSearchItems = [];
+        if (list) {
+          list.textContent = "";
+          list.appendChild(el("div", { className: "empty-msg", textContent: (res.data && res.data.detail) || "搜尋失敗" }));
+        }
+      } else {
+        renderSearchList();
+      }
       return;
     }
     const items = (res.data && res.data.items) || [];
     stage.lastSearchItems = items;
     if (!q) {
+      stage.catalogItems = items;
       appState.catalogTotal = items.length;
       $("catalog-count").textContent = items.length > 0 ? String(items.length) : "";
+    } else if (liveYt && items.length > 0) {
+      const cacheKey = q.toLowerCase();
+      searchQueryCache.delete(cacheKey);
+      searchQueryCache.set(cacheKey, { ts: Date.now(), items });
+      while (searchQueryCache.size > 40) {
+        searchQueryCache.delete(searchQueryCache.keys().next().value);
+      }
     }
     renderSearchList();
   }
@@ -1227,6 +1470,14 @@
 
       const acts = [];
       if (isRoom) {
+        if (appState.role === "host" || !curSong) {
+          acts.push(el("button", {
+            className: "row-play-btn",
+            type: "button",
+            textContent: "即播",
+            onClick: () => sendWs({ type: "queue_play", uid: it.uid }),
+          }));
+        }
         if (idx > 0) {
           acts.push(el("button", {
             className: "row-icon-btn",
@@ -1276,17 +1527,169 @@
     });
   }
 
-  // ==================== GUEST REMOTE VIEW ====================
+  // ==================== GUEST REMOTE VIEW & FOLLOW-ALONG LYRICS ====================
+  function clearGuestFollowLyrics(emptyMsg = "載入歌詞中...") {
+    stage.rmWfNodes = [];
+    stage.rmWfActiveIdx = -1;
+    stage.rmWfNextIdx = -1;
+    const wfList = $("rm-wf-list");
+    if (wfList) {
+      wfList.textContent = "";
+      wfList.classList.remove("has-duet");
+    }
+    const emptyEl = $("rm-lyrics-empty");
+    if (emptyEl) {
+      emptyEl.hidden = !emptyMsg;
+      emptyEl.textContent = emptyMsg;
+    }
+  }
+
+  function buildGuestFollowLyrics(lines) {
+    clearGuestFollowLyrics("");
+    const wfList = $("rm-wf-list");
+    if (!wfList || !Array.isArray(lines) || lines.length === 0) {
+      clearGuestFollowLyrics("純音樂／暫無歌詞");
+      return;
+    }
+    const hasDuet = lines.some((l) => l && (l.speaker === "female" || l.speaker === "all"));
+    wfList.classList.toggle("has-duet", hasDuet);
+    const frag = document.createDocumentFragment();
+    const nodes = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const txt = cleanLyricText(line.text || "");
+      if (!txt) continue;
+      const spk = line.speaker || "male";
+      const row = el("div", {
+        className: `rm-wf-line spk-${spk}`,
+        textContent: txt,
+        onClick: () => {
+          const off = Number(room.snapshot?.player?.lyrics_offset || 0);
+          stage.rmWfManualUntil = 0;
+          sendWs({ type: "seek", value: Math.max(0, Number(line.start || 0) - off) });
+        },
+      });
+      frag.appendChild(row);
+      nodes.push({ el: row, line, cls: "" });
+    }
+    wfList.appendChild(frag);
+    stage.rmWfNodes = nodes;
+    stage.rmWfActiveIdx = -2;
+  }
+
+  async function syncGuestFollowLyrics(videoId) {
+    if (!videoId || !VIDEO_ID_RE.test(videoId)) {
+      clearInterval(stage.rmLyricsPollTimer);
+      stage.rmLyricsVid = "";
+      stage.rmLyricsLines = [];
+      clearGuestFollowLyrics("");
+      return;
+    }
+    if (stage.rmLyricsVid === videoId && (stage.rmLyricsLines.length > 0 || stage.rmLyricsFetchingVid === videoId)) {
+      return;
+    }
+    clearInterval(stage.rmLyricsPollTimer);
+    stage.rmLyricsVid = videoId;
+    stage.rmLyricsLines = [];
+    stage.rmLyricsFetchingVid = videoId;
+
+    const cachedLines = lyricsMemCache.get(videoId);
+    if (cachedLines && cachedLines.length > 0) {
+      stage.rmLyricsFetchingVid = "";
+      stage.rmLyricsLines = cachedLines;
+      buildGuestFollowLyrics(cachedLines);
+      return;
+    }
+
+    clearGuestFollowLyrics("載入同步歌詞...");
+    const fetchOnce = async () => {
+      if (appState.role !== "guest" || stage.rmLyricsVid !== videoId) {
+        clearInterval(stage.rmLyricsPollTimer);
+        return;
+      }
+      const r = await apiJson(`/api/lyrics/${videoId}?mode=pure`);
+      if (appState.role !== "guest" || stage.rmLyricsVid !== videoId) return;
+      stage.rmLyricsFetchingVid = "";
+      const d = r.data || {};
+      if (r.ok && d.status === "ready" && Array.isArray(d.lines) && d.lines.length > 0) {
+        clearInterval(stage.rmLyricsPollTimer);
+        putLyricsCache(videoId, d.lines);
+        stage.rmLyricsLines = d.lines;
+        buildGuestFollowLyrics(d.lines);
+      } else if (!r.ok || d.status === "error") {
+        clearInterval(stage.rmLyricsPollTimer);
+        clearGuestFollowLyrics("暫無同步歌詞");
+      } else {
+        clearGuestFollowLyrics(d.stage_text || "電視準備歌詞中...");
+      }
+    };
+    await fetchOnce();
+    if (stage.rmLyricsVid === videoId && stage.rmLyricsLines.length === 0) {
+      stage.rmLyricsPollTimer = setInterval(fetchOnce, 3500);
+    }
+  }
+
+  function renderGuestLyricsFrame(lt) {
+    const nodes = stage.rmWfNodes;
+    if (!nodes || nodes.length === 0 || !stage.rmFollowOpen) return;
+    let activeIdx = -1;
+    let nextIdx = -1;
+    if (lt < Number(nodes[0].line.start || 0) - 0.15) {
+      nextIdx = 0;
+    } else {
+      let idx = 0;
+      for (let i = 0; i < nodes.length; i++) {
+        if (lt >= Number(nodes[i].line.start || 0) - 0.15) idx = i;
+        else break;
+      }
+      activeIdx = idx;
+      nextIdx = idx + 1 < nodes.length ? idx + 1 : -1;
+    }
+    if (activeIdx !== stage.rmWfActiveIdx || nextIdx !== stage.rmWfNextIdx) {
+      const wasInit = stage.rmWfActiveIdx === -2;
+      stage.rmWfActiveIdx = activeIdx;
+      stage.rmWfNextIdx = nextIdx;
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        let want = "";
+        if (i === activeIdx) want = "is-active";
+        else if (i === nextIdx) want = "is-next";
+        else if ((activeIdx >= 0 && i < activeIdx) || (activeIdx < 0 && nextIdx > 0 && i < nextIdx)) want = "is-past";
+        if (n.cls !== want) {
+          n.el.classList.remove("is-active", "is-next", "is-past");
+          if (want) n.el.classList.add(want);
+          n.cls = want;
+        }
+      }
+      const focusIdx = activeIdx >= 0 ? activeIdx : Math.max(0, nextIdx);
+      const box = $("rm-lyrics-box");
+      const targetEl = nodes[focusIdx] && nodes[focusIdx].el;
+      if (box && !box.hidden && targetEl && box.clientHeight >= 40 && (wasInit || performance.now() >= stage.rmWfManualUntil)) {
+        const rawTop = targetEl.offsetTop - box.clientHeight * 0.36 + targetEl.offsetHeight * 0.5;
+        const clamped = Math.max(0, Math.min(Math.max(0, box.scrollHeight - box.clientHeight), rawTop));
+        if (Math.abs(box.scrollTop - clamped) >= 2) {
+          try {
+            box.scrollTo({ top: clamped, behavior: wasInit ? "auto" : "smooth" });
+          } catch (_e) {
+            box.scrollTop = clamped;
+          }
+        }
+      }
+    }
+  }
+
   function renderGuestRemote() {
     const st = room.snapshot;
     const pill = $("rm-status-pill");
     const timeTxt = $("rm-time-text");
+    const lyrCard = $("rm-lyrics-card");
     if (!st) {
       $("rm-thumb").hidden = true;
       $("rm-title").textContent = "連線中...";
       $("rm-artist").textContent = "";
       if (pill) { pill.textContent = "連線中"; pill.className = "status-pill"; }
       if (timeTxt) timeTxt.textContent = "";
+      if (lyrCard) lyrCard.hidden = true;
       setHidden($("rm-ic-play"), false);
       setHidden($("rm-ic-pause"), true);
       return;
@@ -1297,16 +1700,35 @@
       $("rm-thumb").src = st.current.thumbnail || `https://i.ytimg.com/vi/${st.current.video_id}/hqdefault.jpg`;
       $("rm-title").textContent = st.current.title || st.current.video_id;
       $("rm-artist").textContent = [st.current.added_by ? `由 ${st.current.added_by} 點歌` : "", st.current.artist].filter(Boolean).join(" · ");
+      if (lyrCard) lyrCard.hidden = false;
+      const box = $("rm-lyrics-box");
+      if (box) box.hidden = !stage.rmFollowOpen;
+      const fBtn = $("rm-follow-toggle");
+      if (fBtn) {
+        fBtn.textContent = stage.rmFollowOpen ? "收起" : "展開";
+        fBtn.classList.toggle("active", stage.rmFollowOpen);
+      }
+      syncGuestFollowLyrics(st.current.video_id);
     } else {
       $("rm-thumb").hidden = true;
       $("rm-title").textContent = "尚未點歌";
       $("rm-artist").textContent = "去「點歌」揀歌，電視就會自動播";
+      if (lyrCard) lyrCard.hidden = true;
+      syncGuestFollowLyrics("");
     }
 
     const dur = Number(p.duration || 0);
     const cur = Number(p.current_time || 0);
     const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0;
     $("rm-prog").style.width = `${pct.toFixed(1)}%`;
+    const rmScrub = $("rm-scrubber");
+    if (rmScrub) {
+      rmScrub.disabled = !(st.current && dur > 0);
+      rmScrub.max = String(Math.max(1, dur));
+      if (!stage.rmScrubDragging) {
+        rmScrub.value = String(Math.min(Math.max(1, dur), cur));
+      }
+    }
     if (timeTxt) timeTxt.textContent = (st.current && dur > 0) ? `${fmtTime(cur)} / ${fmtTime(dur)}` : "";
 
     const isPlaying = !!(st.current && !p.paused && !p.loading_text && !p.autoplay_blocked);
@@ -1321,7 +1743,7 @@
         pill.textContent = p.loading_text;
         pill.className = "status-pill warn";
       } else if (p.autoplay_blocked) {
-        pill.textContent = "請點一下電視開始出聲";
+        pill.textContent = "請按電視 OK／點畫面出聲";
         pill.className = "status-pill warn";
       } else if (p.paused) {
         pill.textContent = "電視已暫停";
@@ -1361,6 +1783,19 @@
     const lyrOn = p.lyrics_enabled !== false;
     $("rm-lyrics-toggle").textContent = lyrOn ? "歌詞 開" : "歌詞 關";
     $("rm-lyrics-toggle").classList.toggle("active", lyrOn);
+
+    const mvOn = !!p.mv_enabled;
+    const mvBtn = $("rm-mv-toggle");
+    if (mvBtn) {
+      mvBtn.textContent = mvOn ? "MV 開" : "MV 關";
+      mvBtn.classList.toggle("active", mvOn);
+    }
+
+    const off = Number(p.lyrics_offset || 0);
+    const offEl = $("rm-off-val");
+    if (offEl) {
+      offEl.textContent = off === 0 ? "0.0s" : (off > 0 ? `+${off.toFixed(1)}s` : `${off.toFixed(1)}s`);
+    }
   }
 
   // ==================== STAGE PLAYBACK (SOLO + HOST) ====================
@@ -1391,25 +1826,95 @@
 
   function triggerSoloLookahead() {
     const nextUnready = stage.queue.find((q) => !q.cached && !q.presepStarted);
-    if (!nextUnready) return;
+    if (!nextUnready) {
+      prefetchNextQueuedSong();
+      return;
+    }
     nextUnready.presepStarted = true;
     apiJson("/api/separate", { method: "POST", body: { video_id: nextUnready.video_id, mode: "pure" } })
       .then((r) => {
         if (r.ok && r.data && r.data.status === "ready") {
           nextUnready.cached = true;
+          nextUnready.audio_ver = r.data.audio_ver || nextUnready.audio_ver || "";
           renderQueueView();
+          prefetchNextQueuedSong();
         }
       })
       .catch(() => {});
+  }
+
+  async function prefetchNextQueuedSong() {
+    if (appState.role === "guest") return;
+    const nextItem = (appState.role === "host")
+      ? (room.snapshot && Array.isArray(room.snapshot.queue) ? room.snapshot.queue[0] : null)
+      : stage.queue[0];
+    if (!nextItem || !VIDEO_ID_RE.test(nextItem.video_id || "")) return;
+    if (!nextItem.cached && nextItem.sep_status !== "ready") return;
+    const vid = nextItem.video_id;
+
+    // 1) Prefetch lyrics JSON into bounded client RAM cache (~5KB gzipped -> 0ms next-song lyrics!)
+    if (!lyricsMemCache.has(vid)) {
+      apiJson(`/api/lyrics/${vid}?mode=pure`)
+        .then((r) => {
+          if (r.ok && r.data && r.data.status === "ready" && Array.isArray(r.data.lines) && r.data.lines.length > 0) {
+            putLyricsCache(vid, r.data.lines);
+          }
+        })
+        .catch(() => {});
+    }
+
+    // 2) Prefetch instrumental MP3 bytes into browser Cache API (~4-6MB -> <120ms instant next-song start!)
+    let audioVer = nextItem.audio_ver || "";
+    if (!audioVer) {
+      const catHit = (stage.catalogItems || []).find((c) => c && c.video_id === vid);
+      if (catHit && catHit.audio_ver) audioVer = catHit.audio_ver;
+    }
+    if (!audioVer) {
+      try {
+        const st = await apiJson(`/api/status/${vid}?mode=pure`);
+        if (st.ok && st.data && st.data.status === "ready") {
+          audioVer = st.data.audio_ver || "";
+          nextItem.audio_ver = audioVer;
+        } else {
+          return;
+        }
+      } catch (_e) {
+        return;
+      }
+    }
+    const qv = audioVer ? `?v=${encodeURIComponent(audioVer)}` : "";
+    const instPath = `/api/audio/${vid}/pure/instrumental${qv}`;
+    if (engine._bufCache.has(instPath) || stemPrefetchInflight.has(instPath)) return;
+    const existing = await readStemCache(instPath);
+    if (existing) return;
+    stemPrefetchInflight.add(instPath);
+    try {
+      const res = await fetch(instPath, { headers: apiHeaders() });
+      if (res.ok) {
+        const raw = await res.arrayBuffer();
+        await writeStemCache(instPath, raw);
+      }
+    } catch (_e) {
+    } finally {
+      stemPrefetchInflight.delete(instPath);
+    }
   }
 
   async function startSong(song) {
     // Hard architectural invariant: Guest Remote NEVER plays audio locally on the phone!
     if (appState.role === "guest") return;
     if (!song || !VIDEO_ID_RE.test(song.video_id)) return;
+    // Enrich audio_ver from loaded catalog when available for 0-RTT instant playback
+    if (!song.audio_ver) {
+      const catHit = (stage.catalogItems || []).find((c) => c && c.video_id === song.video_id);
+      if (catHit && catHit.audio_ver) {
+        song = { ...song, cached: true, audio_ver: catHit.audio_ver };
+      }
+    }
     // Single-flight synchronous state commit BEFORE first await prevents double-start & sepPollTimer leaks
-    // when WS play_video + broadcast_state arrive back-to-back!
-    const myStartGen = ++engine._loadGen;
+    // when WS play_video + broadcast_state arrive back-to-back! (Own stage._startGen decoupled from engine._loadGen!)
+    const myStartGen = ++stage._startGen;
+    engine._loadGen++;
     clearInterval(stage.sepPollTimer);
     clearInterval(stage.lyricsPollTimer);
     stage.sepPollTimer = null;
@@ -1420,7 +1925,7 @@
     stage.lyrics = [];
     stage.lyricsOffset = 0.0;
     stage.loadingText = "準備伴奏...";
-    stage.autoplayBlocked = false;
+    setAutoplayBlocked(false);
     stage.renderedTopIdx = -1;
     stage.renderedBotIdx = -1;
     clearWaterfallLyrics();
@@ -1429,7 +1934,6 @@
     $("stage-title").textContent = song.title || song.video_id;
     $("stage-artist").textContent = song.artist || "";
     $("stage-ambient").style.backgroundImage = `url("https://i.ytimg.com/vi/${song.video_id}/hqdefault.jpg")`;
-    $("btn-unlock-audio").hidden = true;
     updatePlayButtons();
     updateStageControls();
     updateStageEmptyAndStandby();
@@ -1438,7 +1942,7 @@
     if (appState.role === "host") sendHostSync();
 
     try { await engine.ensureContext(); } catch (_e) {}
-    if (myStartGen !== engine._loadGen || !stage.current || stage.current.video_id !== song.video_id) return;
+    if (myStartGen !== stage._startGen || !stage.current || stage.current.video_id !== song.video_id) return;
 
     const failCurrentSong = (errMsg) => {
       clearInterval(stage.sepPollTimer);
@@ -1471,41 +1975,62 @@
       $("stage-loading").hidden = true;
     };
 
+    let lyricsStarted = false;
+    const ensureLyricsStarted = () => {
+      if (lyricsStarted) return;
+      lyricsStarted = true;
+      loadLyrics(song.video_id, false);
+    };
+
+    const playReadyAudio = async (audioVer, allowFallback = false) => {
+      clearInterval(stage.sepPollTimer);
+      stage.sepPollTimer = null;
+      setLoad("載入音軌", 88);
+      // Fire lyrics IN PARALLEL with MP3 download/decode so lyrics render at 0.00s!
+      ensureLyricsStarted();
+      try {
+        const running = await engine.loadAndPlay(song.video_id, audioVer || "");
+        if (myStartGen !== stage._startGen || !stage.current || stage.current.video_id !== song.video_id) return true;
+        hideLoad();
+        setAutoplayBlocked(!running);
+        $("scrubber").max = String(Math.max(1, engine.duration));
+        $("time-dur").textContent = fmtTime(engine.duration);
+        updatePlayButtons();
+        mountMv();
+        if (appState.role === "solo") triggerSoloLookahead();
+        else prefetchNextQueuedSong();
+        if (appState.role === "host") sendHostSync();
+        updateTvOverlays();
+        sendPwaHeartbeat(false);
+        return true;
+      } catch (_err) {
+        if (allowFallback) return false;
+        failCurrentSong("音軌載入失敗");
+        return true;
+      }
+    };
+
+    // Fast-path 0-RTT instant playback for cached catalog tracks (falls back cleanly if cache was just evicted)
+    if (song.cached && song.audio_ver) {
+      const fastOk = await playReadyAudio(song.audio_ver, true);
+      if (fastOk || myStartGen !== stage._startGen) return;
+    }
+
     setLoad("準備伴奏", 15);
     const sepRes = await apiJson("/api/separate", {
       method: "POST",
       body: { video_id: song.video_id, mode: "pure" },
     });
-    if (myStartGen !== engine._loadGen || !stage.current || stage.current.video_id !== song.video_id) return;
+    if (myStartGen !== stage._startGen || !stage.current || stage.current.video_id !== song.video_id) return;
     if (!sepRes.ok) {
       failCurrentSong((sepRes.data && sepRes.data.detail) || "無法開始分軌");
       return;
     }
 
     const handleStatus = async (sd) => {
-      if (myStartGen !== engine._loadGen || !stage.current || stage.current.video_id !== song.video_id) return;
+      if (myStartGen !== stage._startGen || !stage.current || stage.current.video_id !== song.video_id) return;
       if (sd.status === "ready") {
-        clearInterval(stage.sepPollTimer);
-        stage.sepPollTimer = null;
-        setLoad("載入音軌", 88);
-        try {
-          const running = await engine.loadAndPlay(song.video_id, sd.audio_ver || "");
-          if (!stage.current || stage.current.video_id !== song.video_id) return;
-          hideLoad();
-          stage.autoplayBlocked = !running;
-          $("btn-unlock-audio").hidden = running;
-          $("scrubber").max = String(Math.max(1, engine.duration));
-          $("time-dur").textContent = fmtTime(engine.duration);
-          updatePlayButtons();
-          mountMv();
-          loadLyrics(song.video_id, false);
-          if (appState.role === "solo") triggerSoloLookahead();
-          if (appState.role === "host") sendHostSync();
-          updateTvOverlays();
-          sendPwaHeartbeat(false);
-        } catch (err) {
-          failCurrentSong("音軌載入失敗");
-        }
+        await playReadyAudio(sd.audio_ver || "", false);
       } else if (sd.status === "error") {
         failCurrentSong(sd.error || sd.stage_text || "分軌失敗");
       } else {
@@ -1518,10 +2043,10 @@
       return;
     }
     await handleStatus(sepRes.data || { status: "running", progress: 15, stage_text: "去人聲中" });
-    if (myStartGen !== engine._loadGen || !stage.current || stage.current.video_id !== song.video_id) return;
+    if (myStartGen !== stage._startGen || !stage.current || stage.current.video_id !== song.video_id) return;
     clearInterval(stage.sepPollTimer);
     stage.sepPollTimer = setInterval(async () => {
-      if (myStartGen !== engine._loadGen || !stage.current || stage.current.video_id !== song.video_id) {
+      if (myStartGen !== stage._startGen || !stage.current || stage.current.video_id !== song.video_id) {
         clearInterval(stage.sepPollTimer);
         stage.sepPollTimer = null;
         return;
@@ -1533,21 +2058,36 @@
 
   async function loadLyrics(videoId, forceAi = false) {
     clearInterval(stage.lyricsPollTimer);
-    stage.lyricsStatusText = "正在載入歌詞...";
     if (forceAi) {
+      lyricsMemCache.delete(videoId);
       stage.lyrics = [];
       stage.renderedTopIdx = -1;
       stage.renderedBotIdx = -1;
       clearWaterfallLyrics();
       $("line-top").textContent = "";
       $("line-bot").textContent = "";
+    } else if (lyricsMemCache.has(videoId)) {
+      const memLines = lyricsMemCache.get(videoId);
+      if (stage.current && stage.current.video_id === videoId && Array.isArray(memLines) && memLines.length > 0) {
+        stage.lyrics = memLines;
+        stage.lyricsStatusText = "";
+        stage.renderedTopIdx = -1;
+        stage.renderedBotIdx = -1;
+        buildWaterfallLyrics(stage.lyrics);
+        updateStageEmptyAndStandby();
+        return;
+      }
     }
+    stage.lyricsStatusText = "正在載入歌詞...";
     updateStageEmptyAndStandby();
     const r = await apiJson("/api/lyrics", {
       method: "POST",
       body: { video_id: videoId, mode: "pure", force_ai: !!forceAi },
     });
     const apply = (d) => {
+      if (d && d.status === "ready" && Array.isArray(d.lines) && d.lines.length > 0) {
+        putLyricsCache(videoId, d.lines);
+      }
       if (!stage.current || stage.current.video_id !== videoId) return;
       if (d && d.status === "ready" && Array.isArray(d.lines) && d.lines.length > 0) {
         clearInterval(stage.lyricsPollTimer);
@@ -2110,12 +2650,19 @@
       const p = room.snapshot.player || {};
       const dur = Number(p.duration || 0);
       const isPlaying = !p.paused && !p.loading_text && !p.autoplay_blocked && dur > 0;
+      const elapsed = (isPlaying && room.lastSyncAt > 0) ? ((performance.now() - room.lastSyncAt) / 1000) : 0;
+      const est = dur > 0 ? Math.min(dur, Number(p.current_time || 0) + elapsed) : Number(p.current_time || 0);
       if (isPlaying && room.lastSyncAt > 0) {
-        const elapsed = (performance.now() - room.lastSyncAt) / 1000;
-        const est = Math.min(dur, Number(p.current_time || 0) + elapsed);
         $("rm-prog").style.width = `${Math.min(100, (est / dur) * 100).toFixed(1)}%`;
+        const rmScrub = $("rm-scrubber");
+        if (rmScrub && !stage.rmScrubDragging) {
+          rmScrub.value = String(est);
+        }
         const tt = $("rm-time-text");
-        if (tt) tt.textContent = `${fmtTime(est)} / ${fmtTime(dur)}`;
+        if (tt && !stage.rmScrubDragging) tt.textContent = `${fmtTime(est)} / ${fmtTime(dur)}`;
+      }
+      if (stage.rmWfNodes.length > 0 && stage.rmFollowOpen) {
+        renderGuestLyricsFrame(est + Number(p.lyrics_offset || 0));
       }
     }
     if (appState.role !== "guest" && stage.current && engine.instBuf) {
@@ -2228,31 +2775,27 @@
       }
     });
 
-    // Search
-    $("search-input").addEventListener("input", () => {
-      $("search-clear").hidden = !$("search-input").value;
-      clearTimeout(appState.searchTimer);
-      appState.searchTimer = setTimeout(runSearch, 280);
-    });
+    // Search (0ms instant local-catalog filter + progressive debounced live YouTube merge)
+    $("search-input").addEventListener("input", onSearchInputChanged);
     $("search-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter") { clearTimeout(appState.searchTimer); runSearch(); }
     });
     $("search-clear").addEventListener("click", () => {
       $("search-input").value = "";
       $("search-clear").hidden = true;
-      runSearch();
+      onSearchInputChanged();
     });
     $("filter-all").addEventListener("click", () => {
       appState.filterCachedOnly = false;
       $("filter-all").classList.add("active");
       $("filter-cached").classList.remove("active");
-      runSearch();
+      onSearchInputChanged();
     });
     $("filter-cached").addEventListener("click", () => {
       appState.filterCachedOnly = true;
       $("filter-cached").classList.add("active");
       $("filter-all").classList.remove("active");
-      runSearch();
+      onSearchInputChanged();
     });
 
     // Stage tools
@@ -2260,6 +2803,7 @@
       stage.mvOn = !stage.mvOn;
       mountMv();
       updateStageControls();
+      if (appState.role === "host") sendHostSync();
     });
     $("btn-lyrics-vis").addEventListener("click", () => {
       stage.lyricsVisible = !stage.lyricsVisible;
@@ -2297,7 +2841,11 @@
     };
     $("off-down").addEventListener("click", () => adjOff(-0.2));
     $("off-up").addEventListener("click", () => adjOff(0.2));
-    $("off-val").addEventListener("click", () => { stage.lyricsOffset = 0; updateStageControls(); });
+    $("off-val").addEventListener("click", () => {
+      stage.lyricsOffset = 0;
+      updateStageControls();
+      if (appState.role === "host") sendHostSync();
+    });
     $("btn-ai-align").addEventListener("click", () => {
       if (stage.current) loadLyrics(stage.current.video_id, true);
     });
@@ -2347,6 +2895,7 @@
             $("lyrics-edit-err").textContent = (r.data && r.data.detail) || "儲存失敗，請重試";
             return;
           }
+          putLyricsCache(vid, r.data.lines);
           if (stage.current && stage.current.video_id === vid) {
             clearInterval(stage.lyricsPollTimer);
             stage.lyrics = r.data.lines;
@@ -2379,14 +2928,19 @@
       wfBox.addEventListener("wheel", pauseWfAutoScroll, { passive: true });
     }
 
-    // Audio unlock button (TV autoplay policy fallback)
-    $("btn-unlock-audio").addEventListener("click", async () => {
+    // Audio unlock button & Smart TV remote / full-stage tap unlock
+    const unlockBlockedAudio = async () => {
       await engine.ensureContext();
       if (engine.instBuf && !engine.playing) engine.startAt(engine.offsetSec);
-      stage.autoplayBlocked = false;
-      $("btn-unlock-audio").hidden = true;
+      setAutoplayBlocked(false);
       updatePlayButtons();
       if (appState.role === "host") sendHostSync();
+    };
+    $("btn-unlock-audio").addEventListener("click", unlockBlockedAudio);
+    $("lyrics-stage").addEventListener("click", (e) => {
+      if (stage.autoplayBlocked && e.target !== $("btn-unlock-audio")) {
+        unlockBlockedAudio();
+      }
     });
 
     // Scrubber (single-commit seek: avoids double-start click from pointerup + change, syncs Host immediately!)
@@ -2461,8 +3015,7 @@
         syncMv("pauseVideo");
       } else {
         await engine.resume();
-        stage.autoplayBlocked = !engine.playing;
-        $("btn-unlock-audio").hidden = !stage.autoplayBlocked;
+        setAutoplayBlocked(!engine.playing);
         if (engine.playing) syncMv("playVideo");
       }
       updatePlayButtons();
@@ -2536,6 +3089,63 @@
       const cur = room.snapshot?.player?.lyrics_enabled !== false;
       sendWs({ type: "set_lyrics_enabled", enabled: !cur });
     });
+    if ($("rm-mv-toggle")) {
+      $("rm-mv-toggle").addEventListener("click", () => {
+        const cur = !!room.snapshot?.player?.mv_enabled;
+        sendWs({ type: "set_mv_enabled", enabled: !cur });
+      });
+    }
+    if ($("rm-scrubber")) {
+      const rmScrub = $("rm-scrubber");
+      let lastRmSeekAt = 0;
+      rmScrub.addEventListener("pointerdown", () => { stage.rmScrubDragging = true; });
+      rmScrub.addEventListener("pointercancel", () => { stage.rmScrubDragging = false; });
+      rmScrub.addEventListener("blur", () => { stage.rmScrubDragging = false; });
+      rmScrub.addEventListener("input", () => {
+        const dur = Number(room.snapshot?.player?.duration || 0);
+        const tt = $("rm-time-text");
+        if (tt && dur > 0) tt.textContent = `${fmtTime(Number(rmScrub.value))} / ${fmtTime(dur)}`;
+      });
+      const commitRmSeek = () => {
+        const nowMs = performance.now();
+        stage.rmScrubDragging = false;
+        if (nowMs - lastRmSeekAt < 80) return;
+        lastRmSeekAt = nowMs;
+        if (room.snapshot && room.snapshot.current) {
+          stage.rmWfManualUntil = 0;
+          sendWs({ type: "seek", value: Number(rmScrub.value) || 0 });
+        }
+      };
+      rmScrub.addEventListener("change", commitRmSeek);
+      rmScrub.addEventListener("pointerup", commitRmSeek);
+    }
+    if ($("rm-off-down")) {
+      const adjRmOff = (delta) => {
+        const cur = Number(room.snapshot?.player?.lyrics_offset || 0);
+        const next = Math.max(-5, Math.min(5, Math.round((cur + delta) * 10) / 10));
+        sendWs({ type: "set_lyrics_offset", value: next });
+      };
+      $("rm-off-down").addEventListener("click", () => adjRmOff(-0.2));
+      $("rm-off-up").addEventListener("click", () => adjRmOff(0.2));
+      $("rm-off-val").addEventListener("click", () => sendWs({ type: "set_lyrics_offset", value: 0 }));
+    }
+    if ($("rm-follow-toggle")) {
+      $("rm-follow-toggle").addEventListener("click", () => {
+        stage.rmFollowOpen = !stage.rmFollowOpen;
+        const box = $("rm-lyrics-box");
+        if (box) box.hidden = !stage.rmFollowOpen;
+        $("rm-follow-toggle").textContent = stage.rmFollowOpen ? "收起" : "展開";
+        $("rm-follow-toggle").classList.toggle("active", stage.rmFollowOpen);
+        if (stage.rmFollowOpen) stage.rmWfActiveIdx = -2;
+      });
+    }
+    const rmLyrBox = $("rm-lyrics-box");
+    if (rmLyrBox) {
+      const pauseRmAutoScroll = () => { stage.rmWfManualUntil = performance.now() + 4000; };
+      rmLyrBox.addEventListener("touchstart", pauseRmAutoScroll, { passive: true });
+      rmLyrBox.addEventListener("touchmove", pauseRmAutoScroll, { passive: true });
+      rmLyrBox.addEventListener("wheel", pauseRmAutoScroll, { passive: true });
+    }
     document.querySelectorAll("[data-cheer]").forEach((b) => {
       b.addEventListener("click", () => sendWs({ type: "danmaku", text: b.dataset.cheer }));
     });
@@ -2550,6 +3160,25 @@
     $("rm-danmaku-in").addEventListener("keydown", (e) => { if (e.key === "Enter") sendDm(); });
 
     // K 房 Modal Sheet (Phone-First Create / Join / Share / Fullscreen TV)
+    if ($("btn-top-tv")) {
+      $("btn-top-tv").addEventListener("click", async () => {
+        if (appState.role === "guest") {
+          openRoomSheet();
+        } else if (appState.role === "host") {
+          setTvFullscreen(true);
+        } else {
+          await createHostRoom(true);
+        }
+      });
+    }
+    if ($("tv-url-hint")) {
+      $("tv-url-hint").addEventListener("click", () => {
+        const tvUrl = `${location.origin}/tv`;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(tvUrl).then(() => showToast(`已複製：${tvUrl}`)).catch(() => {});
+        }
+      });
+    }
     $("btn-room-sheet").addEventListener("click", openRoomSheet);
     $("btn-close-sheet").addEventListener("click", closeRoomSheet);
     $("room-modal").addEventListener("click", (e) => { if (e.target === $("room-modal")) closeRoomSheet(); });
@@ -2599,13 +3228,50 @@
               engine.startAt(engine.offsetSec);
               updatePlayButtons();
             } else {
-              stage.autoplayBlocked = true;
-              $("btn-unlock-audio").hidden = false;
+              setAutoplayBlocked(true);
             }
           }
         }
         if (appState.role !== "guest" && (engine.playing || appState.role === "host")) {
           engine.syncWakeLock(true);
+        }
+      }
+    });
+
+    // Global Desktop & Smart TV Remote Keyboard Ergonomics
+    document.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      if (stage.autoplayBlocked && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        unlockBlockedAudio();
+        return;
+      }
+      if (e.key === "Escape") {
+        if (!$("room-modal").hidden) { closeRoomSheet(); return; }
+        if ($("lyrics-edit-modal") && !$("lyrics-edit-modal").hidden) { $("lyrics-edit-modal").hidden = true; return; }
+        if ($("tune-bar") && !$("tune-bar").hidden) {
+          $("tune-bar").hidden = true;
+          $("btn-lyrics-tune").classList.remove("active");
+          return;
+        }
+      }
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable)) {
+        return;
+      }
+      if (e.key === "/" && !appState.tvFullscreen) {
+        e.preventDefault();
+        switchTab("search");
+        $("search-input").focus();
+      } else if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (appState.role === "guest") {
+          if (room.snapshot && room.snapshot.current) {
+            e.preventDefault();
+            sendWs({ type: "toggle_pause" });
+          }
+        } else if (stage.current) {
+          e.preventDefault();
+          togglePlayPause();
         }
       }
     });

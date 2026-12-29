@@ -158,7 +158,12 @@ def should_accept_refinement(
         return False, f"gemini_acoustic_reject(ctc {old_ctc:.3f}->{new_ctc:.3f}, score {old_sc:.3f}->{new_sc:.3f})"
 
     # Local dual-model ensemble + cross-chorus self-voting: require non-regressing acoustic score
-    if new_sc >= old_sc - 0.015 and new_ctc >= old_ctc - 0.02:
+    # AND strict minimum CTC floor so wrong-language gibberish (e.g. Chinese ASR on JP audio, ctc~0.08)
+    # can NEVER overwrite an existing draft whose legacy file lacked a stored ctc_median!
+    min_ctc = 0.14 if old_ctc <= 0.0 else max(0.11, old_ctc - 0.02)
+    if new_ctc < min_ctc:
+        return False, f"ensemble_low_ctc(ctc {old_ctc:.3f}->{new_ctc:.3f} < {min_ctc:.2f})"
+    if new_sc >= old_sc - 0.015:
         return True, f"ensemble_improved(score {old_sc:.3f}->{new_sc:.3f}, ctc {old_ctc:.3f}->{new_ctc:.3f})"
     return False, f"ensemble_no_gain(score {old_sc:.3f}->{new_sc:.3f}, ctc {old_ctc:.3f}->{new_ctc:.3f})"
 
