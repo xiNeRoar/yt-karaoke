@@ -123,6 +123,303 @@ def _release_torch_vram() -> None:
         pass
 
 
+def _unload_whisper_model(model_obj) -> None:
+    """Explicitly unload CTranslate2 Whisper weights before releasing Python/PyTorch VRAM."""
+    if model_obj is None:
+        return
+    try:
+        inner = getattr(model_obj, "model", model_obj)
+        if hasattr(inner, "unload_model"):
+            inner.unload_model()
+    except Exception:
+        pass
+    del model_obj
+    _release_torch_vram()
+
+
+_IN_QWEN3_SUBPROC = False
+_QWEN3_ISOLATE_TLS = threading.local()
+
+
+def _should_isolate_qwen3() -> bool:
+    """Isolate PyTorch/Transformers Qwen3 stages in a clean child process whenever CTranslate2
+    (which force-loads duplicate libiomp5md.dll/cudnn64_9.dll & its own CUDA pool) is loaded in-process,
+    or when optional Post-CTC arbitration enforces crash-containment (`_QWEN3_ISOLATE_TLS.force`).
+    """
+    if _IN_QWEN3_SUBPROC:
+        return False
+    return bool(
+        getattr(_QWEN3_ISOLATE_TLS, "force", False)
+        or ("ctranslate2" in sys.modules)
+        or os.environ.get("KARAOKE_QWEN3_SUBPROC") == "1"
+    )
+
+
+def _resolve_hf_model_source(repo_id: str) -> tuple[str, bool]:
+    """Resolve a HuggingFace repo to its local snapshot directory if cached (0 network roundtrips),
+    falling back to `(repo_id, False)` only when not yet downloaded.
+    """
+    try:
+        from huggingface_hub import snapshot_download
+        local_dir = snapshot_download(repo_id, local_files_only=True)
+        if local_dir and Path(local_dir).is_dir():
+            return str(local_dir), True
+    except Exception:
+        pass
+    return repo_id, False
+
+
+def _load_hf_cuda_model_and_processor(repo_id: str, dtype):
+    """Load HF AutoModel + AutoProcessor offline-first cleanly onto cuda:0.
+
+    Avoids `device_map='cuda:0'` (`caching_allocator_warmup` + `safetensors` direct-to-CUDA mmap) and avoids
+    `AutoProcessor.from_pretrained` querying huggingface.co on cached snapshots — preventing Windows
+    `0xC0000005` access violations and redundant network latency.
+    """
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "8")
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "25")
+    from transformers import AutoModel, AutoProcessor
+
+    def _from_src(src_path: str, local_only: bool):
+        m = AutoModel.from_pretrained(
+            src_path,
+            dtype=dtype,
+            low_cpu_mem_usage=True,
+            local_files_only=local_only,
+        )
+        try:
+            m = m.to("cuda:0")
+        except Exception:
+            del m
+            _release_torch_vram()
+            raise
+        proc = AutoProcessor.from_pretrained(
+            src_path,
+            fix_mistral_regex=True,
+            local_files_only=local_only,
+        )
+        return m, proc
+
+    src_path, is_local = _resolve_hf_model_source(repo_id)
+    try:
+        return _from_src(src_path, is_local)
+    except Exception as exc:
+        if _is_cuda_runtime_error(exc) or not is_local:
+            raise
+        return _from_src(repo_id, False)
+
+
+def _load_qwen3_asr_model(repo_id: str, dtype, batch_size: int, max_new_tokens: int):
+    """Load Qwen3ASRModel safely onto cuda:0 via `_load_hf_cuda_model_and_processor`."""
+    from qwen_asr import Qwen3ASRModel
+
+    m, proc = _load_hf_cuda_model_and_processor(repo_id, dtype)
+    return Qwen3ASRModel(
+        backend="transformers",
+        model=m,
+        processor=proc,
+        max_inference_batch_size=batch_size,
+        max_new_tokens=max_new_tokens,
+    )
+
+
+def _load_qwen3_forced_aligner_model(dtype, repo_id: str = "Qwen/Qwen3-ForcedAligner-0.6B"):
+    """Load Qwen3ForcedAligner safely onto cuda:0 via `_load_hf_cuda_model_and_processor`."""
+    from qwen_asr import Qwen3ForcedAligner
+    from qwen_asr.inference.qwen3_forced_aligner import Qwen3ForceAlignProcessor
+
+    m, proc = _load_hf_cuda_model_and_processor(repo_id, dtype)
+    return Qwen3ForcedAligner(
+        model=m,
+        processor=proc,
+        aligner_processor=Qwen3ForceAlignProcessor(),
+    )
+
+
+def _run_qwen3_isolated_job(
+    op: str,
+    payload: dict,
+    arrays: dict[str, np.ndarray],
+    timeout_sec: float = 240.0,
+) -> Optional[dict]:
+    """Run a PyTorch/Qwen3 GPU operation inside a clean child process free of CTranslate2 DLL/CUDA state."""
+    job_dir = TEMP_DIR / f"qwen3_{op}_{os.getpid()}_{time.monotonic_ns()}"
+    proc = None
+    try:
+        job_dir.mkdir(parents=True, exist_ok=True)
+        npz_path = job_dir / "inputs.npz"
+        req_path = job_dir / "request.json"
+        out_path = job_dir / "response.json"
+        np.savez(npz_path, **arrays)
+        write_json_atomic(
+            req_path,
+            {"op": op, "payload": payload, "npz": str(npz_path), "out": str(out_path)},
+            stamp_updated_at=False,
+        )
+        cmd = [
+            sys.executable,
+            "-u",
+            str(Path(__file__).resolve()),
+            f"--qwen3-job={req_path}",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(BASE_DIR),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+        )
+        out_txt, _ = proc.communicate(timeout=timeout_sec)
+        for line in (out_txt or "").splitlines():
+            s = line.strip()
+            if s.startswith("[Lyrics"):
+                print(s, file=sys.stderr, flush=True)
+        if proc.returncode == 0 and out_path.exists():
+            return json.loads(out_path.read_text(encoding="utf-8"))
+        print(
+            f"[Lyrics] Isolated Qwen3-{op} subprocess failed (rc={proc.returncode}); degrading safely.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.communicate()
+            except Exception:
+                pass
+        print(
+            f"[Lyrics] Isolated Qwen3-{op} subprocess timed out after {timeout_sec:.0f}s; degrading safely.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    except Exception as exc:
+        print(
+            f"[Lyrics] Isolated Qwen3-{op} subprocess skipped ({exc}); degrading safely.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.communicate()
+            except Exception:
+                pass
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+
+def _handle_qwen3_isolated_job(req_path: Path) -> int:
+    """Entrypoint for `--qwen3-job`: runs inside a clean PyTorch-only child process."""
+    global _IN_QWEN3_SUBPROC
+    _IN_QWEN3_SUBPROC = True
+    add_nvidia_dll_dirs()
+    req = json.loads(req_path.read_text(encoding="utf-8"))
+    op = str(req.get("op") or "")
+    payload = req.get("payload") or {}
+    out_path = Path(req["out"])
+    arr_map: dict[str, np.ndarray] = {}
+    with np.load(req["npz"], allow_pickle=False) as npz:
+        for k in npz.files:
+            arr_map[k] = np.array(npz[k])
+
+    result: dict = {}
+    if op == "probe":
+        clips = [arr_map[f"clip_{i}"] for i in range(int(payload.get("n_clips", 0)))]
+        lang_out: dict = {}
+        out = _qwen3_probe_windows(
+            clips,
+            str(payload.get("device_mode") or "auto"),
+            title_hint=str(payload.get("title_hint") or ""),
+            lang_out=lang_out if payload.get("want_lang_out") else None,
+        )
+        result = {"ok": out is not None, "out": out, "lang_out": lang_out}
+    elif op == "transcribe":
+        aud = arr_map.get("audio_16k")
+        dbp = arr_map.get("db_profile", np.array([], dtype=np.float32))
+        pre_chunks = None
+        if payload.get("has_pre_chunks"):
+            pre_chunks = [
+                (float(s), float(e), arr_map[f"chunk_{i}"])
+                for i, (s, e) in enumerate(payload.get("chunk_times") or [])
+            ]
+        lines, eng = _transcribe_with_qwen3_asr(
+            aud,
+            str(payload.get("device_mode") or "auto"),
+            dbp,
+            float(payload.get("step_sec", 0.1)),
+            float(payload.get("first_onset", 0.0)),
+            title_hint=str(payload.get("title_hint") or ""),
+            pre_chunks=pre_chunks,
+            desc_hint=str(payload.get("desc_hint") or ""),
+            sub_lang=str(payload.get("sub_lang") or ""),
+            meta_lang=str(payload.get("meta_lang") or ""),
+        )
+        result = {"lines": lines, "eng": eng}
+    elif op == "firered2":
+        aud = arr_map["audio_16k"]
+        dbp = arr_map.get("db_profile", np.array([], dtype=np.float32))
+        lines, eng = _transcribe_with_fireredasr2_aed(
+            aud,
+            str(payload.get("device_mode") or "auto"),
+            dbp,
+            float(payload.get("step_sec", 0.1)),
+            float(payload.get("first_onset", 0.0)),
+            detected_lang=str(payload.get("detected_lang") or "yue"),
+            title_hint=str(payload.get("title_hint") or ""),
+            desc_hint=str(payload.get("desc_hint") or ""),
+            sub_lang=str(payload.get("sub_lang") or ""),
+            meta_lang=str(payload.get("meta_lang") or ""),
+        )
+        result = {"lines": lines, "eng": eng}
+    elif op == "stage2_align":
+        aud = arr_map["audio_16k"]
+        dbp = arr_map.get("db_profile", np.array([], dtype=np.float32))
+        out_lines, ok = refine_lines_with_qwen3(
+            list(payload.get("lines") or []),
+            aud,
+            dbp,
+            float(payload.get("step_sec", 0.1)),
+            str(payload.get("device_mode") or "auto"),
+            float(payload.get("first_onset", 0.0)),
+            max_pad_sec=float(payload.get("max_pad_sec", 1.5)),
+            require_all_windows=bool(payload.get("require_all_windows", False)),
+            sub_lang=str(payload.get("sub_lang") or ""),
+            meta_lang=str(payload.get("meta_lang") or ""),
+            detected_lang=str(payload.get("detected_lang") or ""),
+            max_total_sec=payload.get("max_total_sec"),
+        )
+        result = {"lines": out_lines, "ok": bool(ok)}
+    elif op == "ensemble":
+        aud = arr_map["audio_16k"]
+        dbp = arr_map.get("db_profile", np.array([], dtype=np.float32))
+        lines, src = _run_dual_local_ensemble_refinement(
+            aud,
+            str(payload.get("device_mode") or "auto"),
+            dbp,
+            float(payload.get("step_sec", 0.1)),
+            float(payload.get("first_onset", 0.0)),
+            detected_lang=str(payload.get("detected_lang") or ""),
+            title_hint=str(payload.get("title_hint") or ""),
+            sub_lang=str(payload.get("sub_lang") or ""),
+            meta_lang=str(payload.get("meta_lang") or ""),
+            desc_hint=str(payload.get("desc_hint") or ""),
+        )
+        result = {"lines": lines, "src": src}
+    else:
+        raise ValueError(f"Unknown isolated qwen3 op: {op}")
+
+    write_json_atomic(out_path, result, stamp_updated_at=False)
+    return 0
+
+
 WHISPER_MIN_VRAM_MB = 3200  # large-v3-turbo float16 weights (~2.34 GB) + KV cache (~0.85 GB) before WDDM PCIe spill
 
 
@@ -5794,9 +6091,8 @@ def _detect_sung_audio_language(
     except Exception:
         return "", 0.0
     finally:
-        if m_owned is not None:
-            del m_owned
-            _release_torch_vram()
+        _unload_whisper_model(m_owned)
+        m_owned = None
 
 
 def _detect_cantonese_vs_mandarin_audio(
@@ -5864,9 +6160,8 @@ def _detect_cantonese_vs_mandarin_audio(
         except Exception:
             pass
         finally:
-            if m_owned is not None:
-                del m_owned
-                _release_torch_vram()
+            _unload_whisper_model(m_owned)
+            m_owned = None
     return "zh"
 
 
@@ -7953,6 +8248,28 @@ def refine_lines_with_qwen3(
     if not qwen_lang:
         return lines, False
 
+    if _should_isolate_qwen3():
+        iso_res = _run_qwen3_isolated_job(
+            "stage2_align",
+            {
+                "lines": lines,
+                "step_sec": float(step_sec),
+                "device_mode": device_mode,
+                "first_onset": float(first_onset),
+                "max_pad_sec": float(max_pad_sec),
+                "require_all_windows": bool(require_all_windows),
+                "sub_lang": sub_lang,
+                "meta_lang": meta_lang,
+                "detected_lang": lang,
+                "max_total_sec": max_total_sec,
+            },
+            {"audio_16k": audio_16k, "db_profile": db_profile},
+            timeout_sec=240.0,
+        )
+        if iso_res and iso_res.get("ok") and iso_res.get("lines"):
+            return iso_res["lines"], True
+        return lines, False
+
     audio_dur = len(audio_16k) / 16000.0
 
     # Pause-aware, script-aware compact windows (<=38s / <=12 lines) with 1-line halo anchors on continuous edges
@@ -7968,22 +8285,9 @@ def refine_lines_with_qwen3(
         import torch
         if not torch.cuda.is_available():
             return lines, False
-        from qwen_asr import Qwen3ForcedAligner
 
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-        try:
-            aligner = Qwen3ForcedAligner.from_pretrained(
-                "Qwen/Qwen3-ForcedAligner-0.6B",
-                dtype=dtype,
-                device_map="cuda:0",
-                local_files_only=True,
-            )
-        except Exception:
-            aligner = Qwen3ForcedAligner.from_pretrained(
-                "Qwen/Qwen3-ForcedAligner-0.6B",
-                dtype=dtype,
-                device_map="cuda:0",
-            )
+        aligner = _load_qwen3_forced_aligner_model(dtype)
 
         refined = [dict(ln) for ln in lines]
         refined_windows = 0
@@ -8206,8 +8510,8 @@ def align_official_lyrics_with_stable_ts(
                 if used_dev == "cuda":
                     print(f"[Lyrics] Live-align CUDA fallback to CPU: {e}", file=sys.stderr, flush=True)
                     used_dev = "cpu"
+                    _unload_whisper_model(model)
                     model = None
-                    _release_torch_vram()
                     model = _load_stable_whisper_model("cpu")
                     res_lv = _live_section_anchored_align(
                         model, vocals_path, audio_16k, db_profile, step_sec, lead_official_lines, lang, first_onset,
@@ -8245,8 +8549,8 @@ def align_official_lyrics_with_stable_ts(
             if used_dev == "cuda":
                 print(f"[Lyrics] Forced-align CUDA fallback to CPU: {e}", file=sys.stderr, flush=True)
                 used_dev = "cpu"
+                _unload_whisper_model(model)
                 model = None
-                _release_torch_vram()
                 model = _load_stable_whisper_model("cpu")
                 aligned = model.align(
                     align_audio,
@@ -8301,9 +8605,8 @@ def align_official_lyrics_with_stable_ts(
         lines = _attach_projected_duet_counters(lines, lead_official_lines, proj_counters_by_idx)
         return lines, used_dev, False
     finally:
-        if model is not None:
-            del model
-        _release_torch_vram()
+        _unload_whisper_model(model)
+        model = None
 
 
 def _probe_matches_official_lyrics(
@@ -8457,6 +8760,26 @@ def _qwen3_probe_windows(
     free_mb = query_free_vram_mb()
     if free_mb < QWEN3_ASR_06B_MIN_VRAM_MB:
         return None
+    if _should_isolate_qwen3():
+        valid_clips = [c for c in clips if len(c) >= 16000 * 2]
+        if not valid_clips:
+            return None
+        iso_res = _run_qwen3_isolated_job(
+            "probe",
+            {
+                "n_clips": len(valid_clips),
+                "device_mode": device_mode,
+                "title_hint": title_hint,
+                "want_lang_out": isinstance(lang_out, dict),
+            },
+            {f"clip_{i}": c for i, c in enumerate(valid_clips)},
+            timeout_sec=180.0,
+        )
+        if iso_res and iso_res.get("ok"):
+            if isinstance(lang_out, dict) and isinstance(iso_res.get("lang_out"), dict):
+                lang_out.update(iso_res["lang_out"])
+            return iso_res.get("out")
+        return None
     use_17b = free_mb >= QWEN3_ASR_17B_MIN_VRAM_MB
     base_repo = QWEN3_ASR_BASE_MODEL if use_17b else QWEN3_ASR_BASE_MODEL_06B
     hk_repo = QWEN3_ASR_CANTONESE_MODEL if use_17b else QWEN3_ASR_CANTONESE_MODEL_06B
@@ -8464,11 +8787,9 @@ def _qwen3_probe_windows(
         import torch
         if not torch.cuda.is_available():
             return None
-        from qwen_asr import Qwen3ASRModel
     except Exception:
         return None
 
-    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     batch_audio = [(c, 16000) for c in clips if len(c) >= 16000 * 2]
     if not batch_audio:
@@ -8476,16 +8797,7 @@ def _qwen3_probe_windows(
 
     def _load(repo_id: str):
         bs = min(len(batch_audio), 4 if use_17b else (2 if free_mb >= 3200 else 1))
-        try:
-            return Qwen3ASRModel.from_pretrained(
-                repo_id, dtype=dtype, device_map="cuda:0",
-                max_inference_batch_size=bs, max_new_tokens=256, local_files_only=True,
-            )
-        except Exception:
-            return Qwen3ASRModel.from_pretrained(
-                repo_id, dtype=dtype, device_map="cuda:0",
-                max_inference_batch_size=bs, max_new_tokens=256,
-            )
+        return _load_qwen3_asr_model(repo_id, dtype, batch_size=bs, max_new_tokens=256)
 
     has_yue_title = bool(re.search(r"(粵語|粤语|廣東話|广东话|cantonese|cantopop)", title_hint or "", re.IGNORECASE))
     raw_texts: list[str] = []
@@ -8629,8 +8941,7 @@ def fast_probe_transcribe_for_rescue(
             )
             return list(segs), inf
         finally:
-            del m
-            _release_torch_vram()
+            _unload_whisper_model(m)
 
     try:
         segments, info = _run("cuda" if use_cuda else "cpu")
@@ -8711,8 +9022,7 @@ def _recover_unsubtitled_mv_encore_tail(
             )
             return list(segs)
         finally:
-            del m
-            _release_torch_vram()
+            _unload_whisper_model(m)
 
     try:
         raw_segs = _run_tail("cuda" if use_cuda else "cpu")
@@ -9135,6 +9445,34 @@ def _transcribe_with_qwen3_asr(
     free_mb = query_free_vram_mb()
     if free_mb < QWEN3_ASR_06B_MIN_VRAM_MB:
         return [], ""
+    if _should_isolate_qwen3():
+        arrays: dict[str, np.ndarray] = {"db_profile": db_profile}
+        if audio_16k is not None:
+            arrays["audio_16k"] = audio_16k
+        chunk_times: list[list[float]] = []
+        if pre_chunks is not None:
+            for ci, (cs, ce, cpcm) in enumerate(pre_chunks):
+                chunk_times.append([float(cs), float(ce)])
+                arrays[f"chunk_{ci}"] = cpcm
+        iso_res = _run_qwen3_isolated_job(
+            "transcribe",
+            {
+                "device_mode": device_mode,
+                "step_sec": float(step_sec),
+                "first_onset": float(first_onset),
+                "title_hint": title_hint,
+                "has_pre_chunks": pre_chunks is not None,
+                "chunk_times": chunk_times,
+                "desc_hint": desc_hint,
+                "sub_lang": sub_lang,
+                "meta_lang": meta_lang,
+            },
+            arrays,
+            timeout_sec=360.0,
+        )
+        if iso_res:
+            return iso_res.get("lines") or [], str(iso_res.get("eng") or "")
+        return [], ""
     use_17b = free_mb >= QWEN3_ASR_17B_MIN_VRAM_MB
     base_repo = QWEN3_ASR_BASE_MODEL if use_17b else QWEN3_ASR_BASE_MODEL_06B
     hk_repo = QWEN3_ASR_CANTONESE_MODEL if use_17b else QWEN3_ASR_CANTONESE_MODEL_06B
@@ -9143,7 +9481,6 @@ def _transcribe_with_qwen3_asr(
         import torch
         if not torch.cuda.is_available():
             return [], ""
-        from qwen_asr import Qwen3ASRModel, Qwen3ForcedAligner
     except Exception:
         return [], ""
 
@@ -9151,31 +9488,12 @@ def _transcribe_with_qwen3_asr(
     if not chunks:
         return [], ""
 
-    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     batch_audio = [(seg, 16000) for (_, _, seg) in chunks]
 
     def _load_asr(repo_id: str):
         bs = 8 if use_17b else (2 if free_mb >= 3200 else 1)
-        try:
-            return Qwen3ASRModel.from_pretrained(
-                repo_id,
-                dtype=dtype,
-                device_map="cuda:0",
-                max_inference_batch_size=bs,
-                max_new_tokens=512,
-                local_files_only=True,
-            )
-        except Exception as exc:
-            if _is_cuda_runtime_error(exc):
-                raise
-            return Qwen3ASRModel.from_pretrained(
-                repo_id,
-                dtype=dtype,
-                device_map="cuda:0",
-                max_inference_batch_size=bs,
-                max_new_tokens=512,
-            )
+        return _load_qwen3_asr_model(repo_id, dtype, batch_size=bs, max_new_tokens=512)
 
     has_yue_title = bool(re.search(r"(粵語|粤语|廣東話|广东话|cantonese|cantopop)", title_hint or "", re.IGNORECASE))
     meta_non_zh = _infer_non_chinese_meta_lang(
@@ -9244,9 +9562,8 @@ def _transcribe_with_qwen3_asr(
         print(f"[Lyrics] Qwen3-ASR-{tier_tag} skipped (fallback to Whisper): {exc}", file=sys.stderr, flush=True)
         return [], ""
     finally:
-        if model is not None:
-            del model
-        _release_torch_vram()
+        _unload_whisper_model(model)
+        model = None
 
     # Strict majority gate for Cantonese-HK specialization (NEVER trigger from 1 stray chunk on a JP/KR/EN song!)
     ne_langs = [(lg or "").lower() for lg, tx in zip(chunk_langs, chunk_texts) if len(re.sub(r"\s+", "", tx)) >= 2]
@@ -9292,19 +9609,7 @@ def _transcribe_with_qwen3_asr(
     aligner = None
     all_lines: list[dict] = []
     try:
-        try:
-            aligner = Qwen3ForcedAligner.from_pretrained(
-                "Qwen/Qwen3-ForcedAligner-0.6B",
-                dtype=dtype,
-                device_map="cuda:0",
-                local_files_only=True,
-            )
-        except Exception:
-            aligner = Qwen3ForcedAligner.from_pretrained(
-                "Qwen/Qwen3-ForcedAligner-0.6B",
-                dtype=dtype,
-                device_map="cuda:0",
-            )
+        aligner = _load_qwen3_forced_aligner_model(dtype)
 
         for (s_sec, e_sec, seg_pcm), raw_txt, raw_lang in zip(chunks, chunk_texts, chunk_langs):
             txt = (raw_txt or "").strip()
@@ -9473,7 +9778,12 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
                 ref_blobs.append(" ".join((lines[k].get("text") or "") for k in range(lo, hi + 1)))
         if not clips:
             return lines, False, 0
-        probe_out = _qwen3_probe_windows(clips, device_mode, title_hint=title_hint)
+        prev_iso = getattr(_QWEN3_ISOLATE_TLS, "force", False)
+        _QWEN3_ISOLATE_TLS.force = True
+        try:
+            probe_out = _qwen3_probe_windows(clips, device_mode, title_hint=title_hint)
+        finally:
+            _QWEN3_ISOLATE_TLS.force = prev_iso
         if not probe_out:
             return lines, False, 0
         asr_text = " ".join(p.get("text", "") for p in probe_out)
@@ -9514,25 +9824,30 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
         return lines, False, 0
 
     span_cand_map: dict[int, tuple[list[dict], bool]] = {}
-    if len(valid_specs) >= 2:
-        batched_chunks = [(sp_s, sp_e, pcm) for (_, _, sp_s, sp_e, pcm) in valid_specs]
-        all_batched, _ = _transcribe_with_qwen3_asr(
-            audio_16k, device_mode, db_profile, step_sec, first_onset=first_onset,
-            title_hint=title_hint, pre_chunks=batched_chunks,
-        )
-        for idx_s, (_, _, sp_s, sp_e, _) in enumerate(valid_specs):
-            bucket = [
-                cl for cl in all_batched
-                if float(cl["start"]) >= sp_s - 0.5 and float(cl["start"]) <= sp_e + 0.5
-            ]
-            span_cand_map[idx_s] = (bucket, True)
-    else:
-        _, _, sp_s0, sp_e0, pcm0 = valid_specs[0]
-        slice_db0 = db_profile[int(sp_s0 / step_sec) : max(int(sp_s0 / step_sec) + 1, int(sp_e0 / step_sec))]
-        c0, _ = _transcribe_with_qwen3_asr(
-            pcm0, device_mode, slice_db0, step_sec, first_onset=0.0, title_hint=title_hint
-        )
-        span_cand_map[0] = (c0, False)
+    prev_iso = getattr(_QWEN3_ISOLATE_TLS, "force", False)
+    _QWEN3_ISOLATE_TLS.force = True
+    try:
+        if len(valid_specs) >= 2:
+            batched_chunks = [(sp_s, sp_e, pcm) for (_, _, sp_s, sp_e, pcm) in valid_specs]
+            all_batched, _ = _transcribe_with_qwen3_asr(
+                audio_16k, device_mode, db_profile, step_sec, first_onset=first_onset,
+                title_hint=title_hint, pre_chunks=batched_chunks,
+            )
+            for idx_s, (_, _, sp_s, sp_e, _) in enumerate(valid_specs):
+                bucket = [
+                    cl for cl in all_batched
+                    if float(cl["start"]) >= sp_s - 0.5 and float(cl["start"]) <= sp_e + 0.5
+                ]
+                span_cand_map[idx_s] = (bucket, True)
+        else:
+            _, _, sp_s0, sp_e0, pcm0 = valid_specs[0]
+            slice_db0 = db_profile[int(sp_s0 / step_sec) : max(int(sp_s0 / step_sec) + 1, int(sp_e0 / step_sec))]
+            c0, _ = _transcribe_with_qwen3_asr(
+                pcm0, device_mode, slice_db0, step_sec, first_onset=0.0, title_hint=title_hint
+            )
+            span_cand_map[0] = (c0, False)
+    finally:
+        _QWEN3_ISOLATE_TLS.force = prev_iso
 
     patched_spans = 0
     replacements: list[tuple[int, int, list[dict]]] = []
@@ -9615,24 +9930,10 @@ def _align_asr_chunks_with_qwen3_aligner(
     """Align per-chunk ASR transcripts to word-level timestamps using Qwen3-ForcedAligner-0.6B
     and split cleanly into singable KTV lines (reused by FireRedASR2-AED & Qwen3-ASR).
     """
-    from qwen_asr import Qwen3ForcedAligner
-
     aligner = None
     all_lines: list[dict] = []
     try:
-        try:
-            aligner = Qwen3ForcedAligner.from_pretrained(
-                "Qwen/Qwen3-ForcedAligner-0.6B",
-                dtype=dtype,
-                device_map="cuda:0",
-                local_files_only=True,
-            )
-        except Exception:
-            aligner = Qwen3ForcedAligner.from_pretrained(
-                "Qwen/Qwen3-ForcedAligner-0.6B",
-                dtype=dtype,
-                device_map="cuda:0",
-            )
+        aligner = _load_qwen3_forced_aligner_model(dtype)
 
         for (s_sec, e_sec, seg_pcm), raw_txt, raw_lang in zip(chunks, chunk_texts, chunk_langs):
             txt = (raw_txt or "").strip()
@@ -9699,16 +10000,38 @@ def _transcribe_with_fireredasr2_aed(
     """
     if device_mode == "cpu" or audio_16k is None or len(audio_16k) < 16000 * 3:
         return [], ""
-    ok_zh, eff_zh_lang = _is_verified_chinese_or_cantonese_song(
-        audio_16k, db_profile, step_sec, first_onset, device_mode,
-        detected_lang=detected_lang, title_hint=title_hint,
-        desc_hint=desc_hint, sub_lang=sub_lang, meta_lang=meta_lang,
-    )
-    if not ok_zh:
-        return [], ""
+    if _IN_QWEN3_SUBPROC and (detected_lang or "").strip().lower() in ("zh", "yue", "chinese", "cantonese"):
+        eff_zh_lang = "yue" if (detected_lang or "").strip().lower() in ("yue", "cantonese") else "zh"
+    else:
+        ok_zh, eff_zh_lang = _is_verified_chinese_or_cantonese_song(
+            audio_16k, db_profile, step_sec, first_onset, device_mode,
+            detected_lang=detected_lang, title_hint=title_hint,
+            desc_hint=desc_hint, sub_lang=sub_lang, meta_lang=meta_lang,
+        )
+        if not ok_zh:
+            return [], ""
     detected_lang = eff_zh_lang
     free_mb = query_free_vram_mb()
     if free_mb < FIRERED2_AED_MIN_VRAM_MB:
+        return [], ""
+    if _should_isolate_qwen3():
+        iso_res = _run_qwen3_isolated_job(
+            "firered2",
+            {
+                "device_mode": device_mode,
+                "step_sec": float(step_sec),
+                "first_onset": float(first_onset),
+                "detected_lang": detected_lang,
+                "title_hint": title_hint,
+                "desc_hint": desc_hint,
+                "sub_lang": sub_lang,
+                "meta_lang": meta_lang,
+            },
+            {"audio_16k": audio_16k, "db_profile": db_profile},
+            timeout_sec=360.0,
+        )
+        if iso_res:
+            return iso_res.get("lines") or [], str(iso_res.get("eng") or "")
         return [], ""
 
     try:
@@ -9945,8 +10268,7 @@ def fallback_free_transcribe(
                 )
             return raw_s, inf
         finally:
-            del m
-            _release_torch_vram()
+            _unload_whisper_model(m)
 
     used_dev = "cuda" if use_cuda else "cpu"
     try:
@@ -10152,17 +10474,39 @@ def _run_dual_local_ensemble_refinement(
     free_mb = query_free_vram_mb()
     if free_mb < FIRERED2_AED_MIN_VRAM_MB:
         return [], ""
-    ok_zh, eff_zh_reason = _is_verified_chinese_or_cantonese_song(
-        audio_16k, db_profile, step_sec, first_onset, device_mode,
-        detected_lang=detected_lang, title_hint=title_hint,
-        desc_hint=desc_hint, sub_lang=sub_lang, meta_lang=meta_lang,
-    )
-    if not ok_zh:
-        print(
-            f"[LyricsRefine] Skipping Chinese/Cantonese dual ensemble (non-Chinese song: {eff_zh_reason}).",
-            file=sys.stderr,
-            flush=True,
+    if _IN_QWEN3_SUBPROC and (detected_lang or "").strip().lower() in ("zh", "yue", "chinese", "cantonese"):
+        eff_zh_reason = "yue" if (detected_lang or "").strip().lower() in ("yue", "cantonese") else "zh"
+    else:
+        ok_zh, eff_zh_reason = _is_verified_chinese_or_cantonese_song(
+            audio_16k, db_profile, step_sec, first_onset, device_mode,
+            detected_lang=detected_lang, title_hint=title_hint,
+            desc_hint=desc_hint, sub_lang=sub_lang, meta_lang=meta_lang,
         )
+        if not ok_zh:
+            print(
+                f"[LyricsRefine] Skipping Chinese/Cantonese dual ensemble (non-Chinese song: {eff_zh_reason}).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return [], ""
+    if _should_isolate_qwen3():
+        iso_res = _run_qwen3_isolated_job(
+            "ensemble",
+            {
+                "device_mode": device_mode,
+                "step_sec": float(step_sec),
+                "first_onset": float(first_onset),
+                "detected_lang": eff_zh_reason,
+                "title_hint": title_hint,
+                "sub_lang": sub_lang,
+                "meta_lang": meta_lang,
+                "desc_hint": desc_hint,
+            },
+            {"audio_16k": audio_16k, "db_profile": db_profile},
+            timeout_sec=480.0,
+        )
+        if iso_res:
+            return iso_res.get("lines") or [], str(iso_res.get("src") or "")
         return [], ""
 
     chunks = _split_audio_for_qwen3_asr(audio_16k, db_profile, step_sec, first_onset, max_sec=28.0)
@@ -10214,21 +10558,8 @@ def _run_dual_local_ensemble_refinement(
         use_17b = free_after_a >= QWEN3_ASR_17B_MIN_VRAM_MB
         hk_repo = QWEN3_ASR_CANTONESE_MODEL if use_17b else QWEN3_ASR_CANTONESE_MODEL_06B
         try:
-            from qwen_asr import Qwen3ASRModel
-
             bs = 8 if use_17b else 2
-            try:
-                hk_model = Qwen3ASRModel.from_pretrained(
-                    hk_repo, dtype=dtype, device_map="cuda:0",
-                    max_inference_batch_size=bs, max_new_tokens=512, local_files_only=True,
-                )
-            except Exception as exc:
-                if _is_cuda_runtime_error(exc):
-                    raise
-                hk_model = Qwen3ASRModel.from_pretrained(
-                    hk_repo, dtype=dtype, device_map="cuda:0",
-                    max_inference_batch_size=bs, max_new_tokens=512,
-                )
+            hk_model = _load_qwen3_asr_model(hk_repo, dtype, batch_size=bs, max_new_tokens=512)
             batch_audio = [(seg, 16000) for (_, _, seg) in chunks]
             res_hk = hk_model.transcribe(audio=batch_audio, language="Cantonese", return_time_stamps=False)
             for k, r in enumerate(res_hk):
@@ -10291,10 +10622,10 @@ def _run_dual_local_ensemble_refinement(
 def main() -> int:
     _apply_cpu_thread_limits()
     parser = argparse.ArgumentParser()
-    parser.add_argument("--video-id", required=True)
-    parser.add_argument("--vocals-path", required=True)
-    parser.add_argument("--out-file", required=True)
-    parser.add_argument("--status-file", required=True)
+    parser.add_argument("--video-id", default="")
+    parser.add_argument("--vocals-path", default="")
+    parser.add_argument("--out-file", default="")
+    parser.add_argument("--status-file", default="")
     parser.add_argument("--device-mode", choices=["auto", "gpu", "cpu"], default="auto")
     parser.add_argument("--force-ai", choices=["0", "1"], default="0")
     parser.add_argument("--refine-mode", choices=["0", "1"], default="0")
@@ -10303,7 +10634,13 @@ def main() -> int:
     parser.add_argument("--duration", type=float, default=0.0)
     parser.add_argument("--inst-path", default="")
     parser.add_argument("--meta-file", default="")
+    parser.add_argument("--qwen3-job", default="")
     args = parser.parse_args()
+
+    if args.qwen3_job:
+        return _handle_qwen3_isolated_job(Path(args.qwen3_job))
+    if not (args.video_id and args.vocals_path and args.out_file and args.status_file):
+        parser.error("--video-id, --vocals-path, --out-file, and --status-file are required")
 
     status_file = Path(args.status_file)
     out_file = Path(args.out_file)

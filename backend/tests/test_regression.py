@@ -5291,6 +5291,122 @@ def test_legal_boilerplate_desc_hooks_title_card_and_low_conf_ctc_invariants() -
     print("[PASS] Universal legal/AI boilerplate contract, description hooks/headers, MV title-card strip & low-conf CTC distortion guard")
 
 
+def test_qwen3_offline_loader_and_ctranslate2_process_isolation() -> None:
+    """First-principles regression lock for eliminating 0xC0000005 native crashes across CTranslate2 & Qwen3:
+    1. Zero `device_map="cuda:0"` hazard in lyrics_worker.py (all Qwen3 models load via `_load_hf_cuda_model_and_processor`
+       with local snapshot resolution + `low_cpu_mem_usage=True` + `.to('cuda:0')`).
+    2. Explicit CTranslate2 `.unload_model()` teardown across Whisper/stable-ts sites.
+    3. Subprocess isolation (`--qwen3-job`) when `ctranslate2` is loaded in-process or during Post-CTC Arbitration,
+       so a native crash (`rc=3221225477`) in optional Qwen3 stages NEVER kills primary aligned lyrics.
+    """
+    import json
+    import subprocess
+    import tempfile
+    import types
+    import numpy as np
+    import lyrics_worker as lw
+
+    lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert 'device_map="cuda:0"' not in lw_src, "Unsafe device_map='cuda:0' still present in lyrics_worker.py"
+    assert "_load_hf_cuda_model_and_processor" in lw_src
+    assert "_load_qwen3_asr_model" in lw_src
+    assert "_load_qwen3_forced_aligner_model" in lw_src
+    assert "_unload_whisper_model" in lw_src and "unload_model" in lw_src
+    assert "--qwen3-job" in lw_src and "_handle_qwen3_isolated_job" in lw_src
+
+    # Verify isolation trigger logic without mutating permanent module state
+    orig_in_sub = lw._IN_QWEN3_SUBPROC
+    orig_ct2 = sys.modules.get("ctranslate2")
+    orig_force = getattr(lw._QWEN3_ISOLATE_TLS, "force", False)
+    try:
+        lw._IN_QWEN3_SUBPROC = False
+        lw._QWEN3_ISOLATE_TLS.force = False
+        if "ctranslate2" in sys.modules:
+            del sys.modules["ctranslate2"]
+        assert lw._should_isolate_qwen3() is False
+
+        sys.modules["ctranslate2"] = types.ModuleType("ctranslate2")
+        assert lw._should_isolate_qwen3() is True
+
+        lw._IN_QWEN3_SUBPROC = True
+        assert lw._should_isolate_qwen3() is False
+
+        lw._IN_QWEN3_SUBPROC = False
+        del sys.modules["ctranslate2"]
+        lw._QWEN3_ISOLATE_TLS.force = True
+        assert lw._should_isolate_qwen3() is True
+    finally:
+        lw._IN_QWEN3_SUBPROC = orig_in_sub
+        lw._QWEN3_ISOLATE_TLS.force = orig_force
+        if orig_ct2 is not None:
+            sys.modules["ctranslate2"] = orig_ct2
+        else:
+            sys.modules.pop("ctranslate2", None)
+
+    # Real IPC round-trip for `--qwen3-job` subprocess mode (CPU-safe, zero ctranslate2)
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        npz_p = td_p / "inputs.npz"
+        req_p = td_p / "request.json"
+        out_p = td_p / "response.json"
+        np.savez(npz_p, clip_0=np.zeros(16000 * 3, dtype=np.float32))
+        req_p.write_text(
+            json.dumps({
+                "op": "probe",
+                "payload": {"n_clips": 1, "device_mode": "cpu", "title_hint": "", "want_lang_out": True},
+                "npz": str(npz_p),
+                "out": str(out_p),
+            }),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-u", str(BACKEND / "lyrics_worker.py"), f"--qwen3-job={req_p}"],
+            cwd=str(BACKEND),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, f"--qwen3-job failed rc={proc.returncode}: {proc.stderr}"
+        resp = json.loads(out_p.read_text(encoding="utf-8"))
+        assert resp.get("ok") is False and resp.get("out") is None
+
+    # Crash-containment guarantee: if isolated Qwen3 subprocess returns non-zero (e.g. rc=3221225477),
+    # `_arbitrate_low_confidence_spans_with_qwen3_asr` MUST preserve primary CTC-aligned lyrics cleanly!
+    orig_vram = lw.query_free_vram_mb
+    orig_iso_runner = lw._run_qwen3_isolated_job
+    try:
+        lw.query_free_vram_mb = lambda: 14000.0
+        saw_calls = []
+
+        def _fake_crashing_subproc(op, payload, arrays, timeout_sec=240.0):
+            saw_calls.append(op)
+            return None  # simulates rc=3221225477 / native crash containment
+
+        lw._run_qwen3_isolated_job = _fake_crashing_subproc
+        audio_fake = np.zeros(16000 * 40, dtype=np.float32)
+        db_fake = np.full(400, -15.0, dtype=np.float32)
+        collapsed_lines = [
+            {
+                "start": round(2.0 + i * 3.0, 2),
+                "end": round(4.5 + i * 3.0, 2),
+                "text": f"測試歌詞第{i}句",
+                "words": lw._even_words_for_line(f"測試歌詞第{i}句", 2.0 + i * 3.0, 4.5 + i * 3.0),
+                "_ctc_conf": 0.03,
+            }
+            for i in range(8)
+        ]
+        res_lines, rej, patched = lw._arbitrate_low_confidence_spans_with_qwen3_asr(
+            collapsed_lines, audio_fake, db_fake, 0.1, "auto", 1.0, title_hint="test"
+        )
+        assert saw_calls == ["probe"], f"Expected isolated 'probe' call, got {saw_calls}"
+        assert rej is False and patched == 0 and res_lines == collapsed_lines
+    finally:
+        lw.query_free_vram_mb = orig_vram
+        lw._run_qwen3_isolated_job = orig_iso_runner
+
+    print("[PASS] Qwen3 offline low-mem loader, CTranslate2 unload & native crash subprocess isolation")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -5327,6 +5443,7 @@ def main() -> int:
     test_three_pillar_eventual_consistency_lyrics_architecture()
     test_web_acceleration_and_k_room_completeness_v270()
     test_legal_boilerplate_desc_hooks_title_card_and_low_conf_ctc_invariants()
+    test_qwen3_offline_loader_and_ctranslate2_process_isolation()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")
