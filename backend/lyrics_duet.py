@@ -433,7 +433,12 @@ def _expand_and_align_duet_counterpoint(
                 cand_l, cand_c = m_sl.group(1).strip(), m_sl.group(2).strip()
                 sl_a = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", cand_l))
                 sl_b = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", cand_c))
-                if sl_a >= 4.0 and sl_b >= 4.0 and abs(sl_a - sl_b) <= max(4.0, 0.45 * max(sl_a, sl_b)):
+                if (
+                    sl_a >= 4.0
+                    and sl_b >= 4.0
+                    and abs(sl_a - sl_b) <= max(4.0, 0.45 * max(sl_a, sl_b))
+                    and _line_script_kind(cand_l) == _line_script_kind(cand_c)
+                ):
                     lead_a_txt, cnt_a_txt = cand_l, cand_c
                     infer_cnt_opp = not bool(DUET_LEAD_SPEAKER_RE.match(cnt_a_txt))
             elif has_duet_context:
@@ -937,6 +942,10 @@ def _normalize_duet_speakers_and_clean_text(
         return lines
 
     # Scan all speaker tags across lines (colon '男：', bracketed canonical '（男）', AND standalone speaker headers!)
+    # Song-level verified speaker key invariant: rejects one-off solo narrative colons ('他說：'/'Baby:')
+    # so solo songs are NEVER turned into fake duets or stripped of sung words!
+    from lyrics_text import _collect_song_speaker_keys
+    verified_song_keys = _collect_song_speaker_keys(lines)
     seen_keys: list[str] = []
     explicit_role_lines = 0
     has_inferred_duet = any(ln.get("_infer_opp_speaker") or ln.get("_infer_opp_of_next") for ln in lines)
@@ -947,7 +956,7 @@ def _normalize_duet_speakers_and_clean_text(
         iter_lbls = [sp_standalone] if sp_standalone else [lbl for _, _, lbl in _iter_duet_spk_matches(txt)]
         for raw_lbl in iter_lbls:
             k = _norm_speaker_key(raw_lbl)
-            if not k:
+            if not k or (verified_song_keys and k not in verified_song_keys):
                 continue
             if k not in seen_keys:
                 seen_keys.append(k)
@@ -956,7 +965,7 @@ def _normalize_duet_speakers_and_clean_text(
         if line_has_explicit:
             explicit_role_lines += 1
 
-    if len(seen_keys) < 2 and explicit_role_lines < 2 and not has_inferred_duet:
+    if (len(seen_keys) < 2 and explicit_role_lines < 2 and not has_inferred_duet) or (not verified_song_keys and not has_inferred_duet):
         return lines
 
     seen_set = set(seen_keys)

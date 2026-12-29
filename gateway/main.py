@@ -156,6 +156,7 @@ class GatewayState:
         self._lyrics_refreshing_max = 200
         self._lyrics_refresh_ttl = 1200.0
         self._lyrics_force_cooldown_sec = 300.0
+        self._seen_lyrics_updates: dict[str, float] = {}
         self._clients: dict[str, dict] = {}
         self._max_clients_per_ip = 10
         self._sep_limiter = BoundedRateLimiter(max_keys=4096)
@@ -540,6 +541,28 @@ class GatewayState:
                 self.gpu_queue_count = int(d.get("queue_count") or 0)
                 self.gpu_pause_new = bool(d.get("pause_new_jobs"))
                 self.last_gpu_check = time.time()
+                recent_ly = d.get("recent_lyrics_updates")
+                if isinstance(recent_ly, dict) and recent_ly:
+                    evicted_now: list[str] = []
+                    with self._lock:
+                        for lvid, lts in recent_ly.items():
+                            if not isinstance(lvid, str) or not VIDEO_ID_RE.match(lvid):
+                                continue
+                            try:
+                                lts_f = float(lts)
+                            except (TypeError, ValueError):
+                                continue
+                            if lts_f > self._seen_lyrics_updates.get(lvid, 0.0):
+                                self._seen_lyrics_updates[lvid] = lts_f
+                                if self._lyrics_ram.pop(lvid, None) is not None:
+                                    evicted_now.append(lvid)
+                                self._lyrics_missing.pop(lvid, None)
+                        if len(self._seen_lyrics_updates) > 256:
+                            oldest = sorted(self._seen_lyrics_updates.items(), key=lambda kv: kv[1])[:128]
+                            for ok_k, _ in oldest:
+                                self._seen_lyrics_updates.pop(ok_k, None)
+                    if evicted_now:
+                        print(f"[Gateway] Auto-evicted stale lyrics RAM cache via GPU health sync: {evicted_now}", flush=True)
                 if self.gpu_online:
                     try:
                         snap = self.client_activity_snapshot(globals().get("rooms"))
@@ -598,6 +621,7 @@ class GatewayState:
                                 "duration": entry.get("duration") or 0,
                                 "size_mb": entry.get("size_mb") or 0,
                                 "created_at": entry.get("created_at") or time.time(),
+                                "lyrics_updated_at": float(entry.get("lyrics_updated_at") or 0.0),
                                 "quality_tier": entry.get("quality_tier") or "gpu_hq",
                                 "model": entry.get("model") or "",
                                 "storage": "gdrive",
@@ -605,6 +629,7 @@ class GatewayState:
                             }
                         if cleaned or valid_empty:
                             evict_vids: list[str] = []
+                            evict_lyrics_only: list[str] = []
                             with self._lock:
                                 for k, new_ent in cleaned.items():
                                     old_ent = self._index.get(k)
@@ -612,12 +637,19 @@ class GatewayState:
                                         continue
                                     tier_upgraded = old_ent.get("quality_tier") == "cpu_fast" and new_ent.get("quality_tier") == "gpu_hq"
                                     model_changed = bool(new_ent.get("model")) and old_ent.get("model") != new_ent.get("model")
+                                    lyrics_bumped = float(new_ent.get("lyrics_updated_at") or 0.0) > float(old_ent.get("lyrics_updated_at") or 0.0)
                                     if tier_upgraded or model_changed:
                                         evict_vids.append(new_ent["video_id"])
+                                    elif lyrics_bumped:
+                                        evict_lyrics_only.append(new_ent["video_id"])
                                 self._index = cleaned
                                 self._lyrics_missing.clear()
+                                for lvid in evict_lyrics_only:
+                                    self._lyrics_ram.pop(lvid, None)
                                 self._save_index()
                                 self.last_index_sync = time.time()
+                            if evict_lyrics_only:
+                                print(f"[Gateway] Evicted stale lyrics RAM cache for {len(evict_lyrics_only)} updated song(s)", flush=True)
                             for evid in evict_vids:
                                 for stem in ("instrumental", "vocals"):
                                     try:
@@ -1232,6 +1264,24 @@ def internal_sync_auth(request: Request, x_worker_secret: Optional[str] = Header
     return {"status": "ok", "codes_count": codes_n, "auth_required": gw.is_auth_required()}
 
 
+@app.post("/api/internal/evict-lyrics/{video_id}")
+def internal_evict_lyrics(video_id: str, request: Request, x_worker_secret: Optional[str] = Header(default=None)):
+    """Instant LAN-authenticated RAM cache invalidation after Pillar-2 refinement or Pillar-3 verified override."""
+    _validate_vid(video_id)
+    peer = request.client.host if request.client else ""
+    if not is_private_or_loopback_ip(peer):
+        raise HTTPException(status_code=403, detail="Internal endpoint restricted to LAN")
+    if not gw.check_internal_rate_limit(peer):
+        raise HTTPException(status_code=429, detail="Too many requests")
+    if not WORKER_SECRET or not x_worker_secret or not secrets.compare_digest(x_worker_secret, WORKER_SECRET):
+        raise HTTPException(status_code=403, detail="Unauthorized")
+    with gw._lock:
+        evicted = gw._lyrics_ram.pop(video_id, None) is not None
+        gw._lyrics_missing.pop(video_id, None)
+        gw._lyrics_refreshing.pop(video_id, None)
+    return {"status": "ok", "video_id": video_id, "evicted": evicted}
+
+
 @app.get("/api/health")
 def health(request: Request, x_karaoke_client: Optional[str] = Header(default=None)):
     auth_req = gw.is_auth_required()
@@ -1541,7 +1591,9 @@ def generate_lyrics(req: LyricsRequest, request: Request):
         existing_verified = gw.get_cached_lyrics(req.video_id, req.mode)
         if existing_verified and existing_verified.get("quality") == "verified":
             return {"status": "ready", "progress": 100, "stage_text": existing_verified.get("source_label", "已驗證歌詞"), **existing_verified}
-        if not gw.has_song(req.video_id, req.mode):
+        # Do NOT reject freshly separated songs before Gateway's 3-minute _catalog.json sync completes!
+        # When GPU_NODE_URL is online, let the authoritative GPU node enforce song existence.
+        if not gw.has_song(req.video_id, req.mode) and not gw.gpu_online:
             raise HTTPException(status_code=404, detail="請先完成伴奏分軌再對齊歌詞")
         if not gw._can_force_ai_lyrics(req.video_id):
             raise HTTPException(status_code=429, detail="此曲啱啱先對齊完歌詞，請稍等幾分鐘再試。")

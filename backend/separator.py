@@ -225,6 +225,7 @@ class KaraokeSeparatorManager:
         self._lock = threading.RLock()
         self._worker_lock = threading.Lock()
         self._lyrics_lock = threading.Lock()
+        self._bg_refine_lock = threading.Lock()
         self._active_procs: Dict[str, subprocess.Popen] = {}
         self._queued_keys: set[str] = set()
         self._bg_uploading_keys: set[str] = set()
@@ -238,6 +239,8 @@ class KaraokeSeparatorManager:
         self._lyrics_upload_gen: "OrderedDict[str, int]" = OrderedDict()
         self._lyrics_upload_gen_max = 2000
         self._lyrics_upload_epoch: int = 0
+        self._lyrics_updated_map: "OrderedDict[str, float]" = OrderedDict()
+        self._lyrics_updated_max = 64
         self._hq_upgrade_backoff: Dict[str, float] = {}
         self._hq_upgrade_min_vram_mb = int(os.environ.get("KARAOKE_HQ_UPGRADE_VRAM_MB", "3500"))
         self._pending_lyrics_refinements: "OrderedDict[str, str]" = OrderedDict()
@@ -328,9 +331,10 @@ class KaraokeSeparatorManager:
             self._lyrics_gdrive_missing.pop(video_id, None)
             qual = str(data.get("quality") or "").strip().lower()
             src = str(data.get("source") or "").strip().lower()
-            is_legacy_free_asr = (not qual) and any(
+            is_free_asr_src = any(
                 src.startswith(p) for p in ("firered2_", "qwen3_cantonese_hk_", "qwen3_asr_", "whisper_")
             )
+            is_legacy_free_asr = (not qual) and is_free_asr_src
             if is_legacy_free_asr and not os.environ.get("GEMINI_API_KEY", "").strip():
                 # Only auto-enqueue legacy free-ASR tracks for Chinese/Cantonese dual ensemble if their text is Hanzi-dominant
                 # (never enqueue pure English/Japanese/Korean legacy tracks into the Chinese-only local refiner).
@@ -341,9 +345,10 @@ class KaraokeSeparatorManager:
                 tot_n = max(1, hanzi_n + non_zh_n + alpha_n)
                 if hanzi_n < 4 or non_zh_n >= 4 or (hanzi_n / float(tot_n)) < 0.35:
                     is_legacy_free_asr = False
-            if qual == "draft" or is_legacy_free_asr:
+            # Strict Provenance Invariant (P0-1): NEVER enqueue official/human sources into free-ASR Pillar-2 refiner!
+            if (qual == "draft" and (not src or is_free_asr_src)) or is_legacy_free_asr:
                 should_enqueue = True
-            elif qual in ("refined", "official", "verified"):
+            elif qual in ("refined", "official", "verified") or (src and not is_free_asr_src):
                 self._pending_lyrics_refinements.pop(video_id, None)
         if should_enqueue:
             self.enqueue_lyrics_refinement(video_id, "pure")
@@ -567,8 +572,10 @@ class KaraokeSeparatorManager:
                     "verified_ctc_align", "verified_align",
                 }
                 if cur_qual not in ("verified", "refined") and cur_src not in keep_sources:
+                    # Only pass force_ai=True when upgrading an existing legacy source; songs with NO lyrics yet
+                    # should still benefit from Tier-0 NetEase YRC & Layer-1 Human CC!
                     self.start_lyrics_generation(
-                        vid, mode, force_ai=True,
+                        vid, mode, force_ai=bool(cur_src),
                         local_vocals_hint=pre_voc_hint, local_inst_hint=pre_inst_hint,
                         meta_hint=upgraded_meta,
                     )
@@ -630,6 +637,29 @@ class KaraokeSeparatorManager:
                             finally:
                                 with self._lock:
                                     self._bg_uploading_keys.discard(jkey)
+                        # Orphaned local lyrics.json reaper (P0-9): if stems were already uploaded & deleted,
+                        # a failed _bg_upload_lyrics left `cache/{vid}/lyrics.json` stranded outside `_list_local_cache()`.
+                        # Retry uploading any orphaned lyrics.json whose song already exists on Google Drive!
+                        if self.cache_dir.exists():
+                            for vid_dir in list(self.cache_dir.iterdir()):
+                                if not vid_dir.is_dir():
+                                    continue
+                                vid_o = vid_dir.name
+                                ly_o = vid_dir / "lyrics.json"
+                                if not ly_o.exists():
+                                    continue
+                                with self._lock:
+                                    if vid_o in self._lyrics_in_progress or self._job_key(vid_o, "pure") in self._queued_keys:
+                                        continue
+                                if self.gdrive.has_song(vid_o, "pure"):
+                                    try:
+                                        if self.gdrive.upload_single_file(vid_o, "pure", ly_o, remote_name="lyrics.json"):
+                                            ly_o.unlink(missing_ok=True)
+                                            if vid_dir.exists() and not any(vid_dir.iterdir()):
+                                                vid_dir.rmdir()
+                                            self.log.info("GDrive", f"Auto-reaper uploaded orphaned lyrics.json for {vid_o}")
+                                    except Exception as exc:
+                                        self.log.warning("GDrive", f"Orphan lyrics reaper retry later ({vid_o}): {str(exc)[:140]}")
             except Exception:
                 pass
             time.sleep(90)
@@ -1502,7 +1532,17 @@ class KaraokeSeparatorManager:
         self._lyrics_upload_gen.move_to_end(video_id)
         while len(self._lyrics_upload_gen) > self._lyrics_upload_gen_max:
             self._lyrics_upload_gen.popitem(last=False)
+        self._lyrics_updated_map[video_id] = time.time()
+        self._lyrics_updated_map.move_to_end(video_id)
+        while len(self._lyrics_updated_map) > self._lyrics_updated_max:
+            self._lyrics_updated_map.popitem(last=False)
         return nxt
+
+    def recent_lyrics_updates(self, window_sec: float = 900.0) -> dict[str, float]:
+        """Return recently updated lyrics timestamps (for <=8s automatic NAS Gateway RAM cache eviction)."""
+        cutoff = time.time() - window_sec
+        with self._lock:
+            return {k: round(v, 3) for k, v in self._lyrics_updated_map.items() if v >= cutoff}
 
     def _lyrics_file(self, video_id: str) -> Path:
         return self.cache_dir / video_id / "lyrics.json"
@@ -1985,7 +2025,10 @@ class KaraokeSeparatorManager:
         if not candidate:
             return False
 
-        if not self._lyrics_lock.acquire(blocking=False):
+        if not self._bg_refine_lock.acquire(blocking=False):
+            return False
+        if self._lyrics_lock.locked():
+            self._bg_refine_lock.release()
             return False
 
         vid, mode = candidate
@@ -1999,7 +2042,11 @@ class KaraokeSeparatorManager:
 
             cur = self.get_lyrics(vid, mode)
             cur_qual = str(cur.get("quality") or "")
-            if cur.get("status") != "ready" or cur_qual in ("verified", "refined", "official"):
+            cur_src = str(cur.get("source") or "").strip().lower()
+            is_free_asr_cur = (not cur_src) or any(
+                cur_src.startswith(p) for p in ("firered2_", "qwen3_cantonese_hk_", "qwen3_asr_", "whisper_")
+            )
+            if cur.get("status") != "ready" or cur_qual in ("verified", "refined", "official") or not is_free_asr_cur:
                 with self._lock:
                     self._pending_lyrics_refinements.pop(vid, None)
                 return False
@@ -2080,18 +2127,58 @@ class KaraokeSeparatorManager:
             proc_key = f"refine__{vid}"
             with self._lock:
                 self._active_procs[proc_key] = proc
+            preempted = False
+            out_chunks: list[str] = []
+
+            def _drain_refine_stdout():
+                try:
+                    if proc.stdout:
+                        for line in proc.stdout:
+                            out_chunks.append(line)
+                except Exception:
+                    pass
+
+            drain_t = threading.Thread(target=_drain_refine_stdout, daemon=True)
+            drain_t.start()
+            t_start_r = time.time()
             try:
-                out_log, _ = proc.communicate(timeout=420)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-                with self._lock:
-                    self._lyrics_refine_backoff[vid] = time.time() + 21600
-                self.log.warning("LyricsRefine", f"Refinement timeout ({vid}); retry in 6h")
-                return False
+                # Non-blocking preemption loop (P1-6): NEVER hold _lyrics_lock or block live singers!
+                # Immediately yields with zero backoff penalty whenever a real user starts a separation or lyrics job!
+                while proc.poll() is None:
+                    with self._lock:
+                        user_arrived = bool(
+                            self.pause_new_jobs
+                            or self._queued_keys
+                            or self._lyrics_in_progress
+                            or self._migration_state.get("running")
+                        )
+                    if user_arrived or self._lyrics_lock.locked():
+                        preempted = True
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=3)
+                        break
+                    if (time.time() - t_start_r) > 420.0:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                        drain_t.join(timeout=2)
+                        with self._lock:
+                            self._lyrics_refine_backoff[vid] = time.time() + 21600
+                        self.log.warning("LyricsRefine", f"Refinement timeout ({vid}); retry in 6h")
+                        return False
+                    time.sleep(0.75)
+                drain_t.join(timeout=3)
+                out_log = "".join(out_chunks)
             finally:
                 with self._lock:
                     self._active_procs.pop(proc_key, None)
+
+            if preempted:
+                self.log.info("LyricsRefine", f"Preempted idle refinement ({vid}) immediately for live user job")
+                return False
 
             if proc.returncode != 0 or not refine_out.exists():
                 with self._lock:
@@ -2156,7 +2243,7 @@ class KaraokeSeparatorManager:
             self.log.warning("LyricsRefine", f"Refinement error ({vid}): {str(exc)[:240]}")
             return False
         finally:
-            self._lyrics_lock.release()
+            self._bg_refine_lock.release()
             if staging_dir and staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
 

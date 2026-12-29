@@ -141,8 +141,9 @@ def _parse_and_validate_gemini_lyrics(raw_text: str, active_vocal_sec: float) ->
     if non_space_chars < min_expected_chars:
         return []
 
-    # Normalize Chinese lyrics cleanly to Hong Kong Traditional (leaves JP/KR/EN intact)
-    return [to_hk_traditional(ln) for ln in cleaned]
+    # Whole-song script-safe HK Traditional normalization already ran inside clean_lyric_lines()
+    # (never re-apply per-line OpenCC, which would mangle pure-Kanji lines inside Japanese songs!).
+    return cleaned
 
 
 def transcribe_vocals_with_gemini_free_tier(

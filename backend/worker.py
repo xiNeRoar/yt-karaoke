@@ -417,7 +417,7 @@ def main() -> int:
             yt_track = (info.get("track") or "").strip()
             yt_artist = (info.get("artist") or info.get("creator") or "").strip()
             yt_channel = (info.get("channel") or info.get("uploader") or "").strip()
-            yt_desc = (info.get("description") or "")[:4000]
+            yt_desc = (info.get("description") or "")[:16000]
             yt_video_lang = (info.get("language") or "").strip()
             yt_sub_lang = ""
             yt_sub_url = ""

@@ -1086,7 +1086,8 @@ def test_tier0_yrc_and_stage2_ctc_invariants() -> None:
     assert lw._romanize_token_for_ctc("しゃ", valid_az) == "sha"
     assert lw._romanize_token_for_ctc("사랑", valid_az) in ("sarang", "salang")
     assert lw._romanize_token_for_ctc("I'll", valid_az) == "i'll"
-    assert lw._romanize_token_for_ctc("2025", valid_az) == "*"
+    assert lw._romanize_token_for_ctc("2025", valid_az) == "twozerotwofive"
+    assert lw._romanize_token_for_ctc("♪", valid_az) == "*"
 
     # 5) _local_vocal_tail_offset: preserves 4.0s held note AND never stretches across a 12s instrumental solo!
     db20 = np.full(1000, -65.0, dtype=np.float32)  # 20.0s @ 20ms/frame
@@ -4412,7 +4413,7 @@ def test_qwen3_semantic_probe_and_post_ctc_arbiter() -> None:
         out_h, rej_h, pat_h = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(healthy_lines, audio_fake, db_fake, 0.1, "auto", 2.0)
         assert rej_h is False and pat_h == 0 and calls["probe"] == 0 and calls["trans"] == 0 and out_h == healthy_lines
 
-        # 3b) Global collapse + low ASR similarity -> global_rejected=True
+        # 3b) Global collapse + low ASR similarity + strong ASR acoustic match -> global_rejected=True
         collapsed_lines = _mk_lines([0.04, 0.05, 0.03, 0.06, 0.04, 0.05, 0.07, 0.04], [
             "這世界看來很快樂", "看不出難過", "始終笑著沉默", "你不慌不忙",
             "自然坦蕩", "脫下了偽裝", "摘去了信仰", "你不願多說話",
@@ -4420,6 +4421,16 @@ def test_qwen3_semantic_probe_and_post_ctc_arbiter() -> None:
         lw_a._qwen3_probe_windows = lambda *a, **k: [{"text": "完全唔同嘅廣東話二創改詞內容唱緊第樣嘢", "win": 0}]
         _, rej_g, _ = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(collapsed_lines, audio_fake, db_fake, 0.1, "auto", 2.0)
         assert rej_g is True, "Global collapse with low ASR similarity MUST reject official lyrics!"
+
+        # 3b-P07) Symmetric Evidence Guard (Taiwanese Hokkien / screamo / heavy vocoder):
+        # When BOTH official lyrics AND Qwen3-ASR replacement have low CTC (asr_ctc=0.06 < 0.16), KEEP official lyrics!
+        orig_score_ctc = lw_a._score_text_with_mms_ctc
+        try:
+            lw_a._score_text_with_mms_ctc = lambda *a, **k: 0.06
+            _, rej_hokkien, _ = lw_a._arbitrate_low_confidence_spans_with_qwen3_asr(collapsed_lines, audio_fake, db_fake, 0.1, "auto", 2.0)
+            assert rej_hokkien is False, "Symmetric evidence guard must protect Hokkien/FX official lyrics when ASR CTC is also low!"
+        finally:
+            lw_a._score_text_with_mms_ctc = orig_score_ctc
 
         # 3c) Global collapse + high ASR similarity (soft/belting vocal) -> keep official lyrics!
         lw_a._qwen3_probe_windows = lambda *a, **k: [{"text": "這世界看來很快樂 看不出難過 始終笑著沉默 自然坦蕩 脫下了偽裝", "win": 0}]
@@ -4776,7 +4787,8 @@ def test_three_pillar_eventual_consistency_lyrics_architecture() -> None:
     assert lr.classify_initial_lyrics_quality("whisper_ctc_ai", m_good) == "draft"
     assert lr.classify_initial_lyrics_quality("netease_yrc_verified", {"ctc_median": 0.0}) == "official"
     assert lr.classify_initial_lyrics_quality("ctc_forced_align", {"ctc_median": 0.35}) == "official"
-    assert lr.classify_initial_lyrics_quality("ctc_forced_align", {"ctc_median": 0.11}) == "draft"
+    # P0-1 Strict Provenance Invariant: official/human lyrics MUST NEVER be downgraded to 'draft' for free ASR!
+    assert lr.classify_initial_lyrics_quality("ctc_forced_align", {"ctc_median": 0.11}) == "official"
 
     # 2) Pillar 2: Strict Pareto monotonicity gate (including minimum CTC floor against wrong-language gibberish!)
     old_m = {"score": 0.45, "ctc_median": 0.32, "vocal_coverage": 0.92, "line_count": 20}
@@ -5407,6 +5419,155 @@ def test_qwen3_offline_loader_and_ctranslate2_process_isolation() -> None:
     print("[PASS] Qwen3 offline low-mem loader, CTranslate2 unload & native crash subprocess isolation")
 
 
+def test_full_pipeline_p0_p1_structural_contracts() -> None:
+    """Lock in all 9 P0 + 6 P1 + P2 first-principles structural contracts across the entire lyrics pipeline."""
+    import numpy as np
+    import gemini_lyrics as gl
+    import lyrics_duet as ld
+    import lyrics_refiner as lr
+    import lyrics_text as lt
+    import lyrics_worker as lw
+
+    # 1) P0-1: Strict Provenance Invariant + True Pareto Monotonicity + Case-Preserving Cross-Chorus Voting
+    for off_src in ("ctc_forced_align", "live_ctc_align", "lrclib_ctc_align", "youtube_sub_ctc", "netease_yrc_verified", "instrumental_no_vocals"):
+        assert lr.classify_initial_lyrics_quality(off_src, {"ctc_median": 0.07}) == "official", off_src
+    for asr_src in ("firered2_ctc_ai", "qwen3_asr_ctc_ai", "whisper_ctc_ai"):
+        assert lr.classify_initial_lyrics_quality(asr_src, {"ctc_median": 0.45}) == "draft", asr_src
+    old_p = {"score": 0.45, "ctc_median": 0.30, "vocal_coverage": 0.92, "line_count": 20}
+    ok_reg, _ = lr.should_accept_refinement(old_p, {"score": 0.44, "ctc_median": 0.30, "vocal_coverage": 0.92, "line_count": 20}, "ensemble")
+    assert not ok_reg, "Pareto gate must strictly reject -0.01 score regression!"
+    ok_cov3, _ = lr.should_accept_refinement(old_p, {"score": 0.52, "ctc_median": 0.40, "vocal_coverage": 0.88, "line_count": 20}, "ensemble")
+    assert not ok_cov3, "Pareto gate must reject >2% vocal coverage drop!"
+    # Cross-chorus voting must preserve uppercase English tokens like 'Y2K'
+    cc_lines = [
+        {"start": 1.0, "end": 4.0, "text": "歡迎來到 Y2K 時代", "_ctc_conf": 0.50, "words": []},
+        {"start": 5.0, "end": 8.0, "text": "其他主歌第一句", "_ctc_conf": 0.40, "words": []},
+        {"start": 9.0, "end": 12.0, "text": "其他主歌第二句", "_ctc_conf": 0.40, "words": []},
+        {"start": 13.0, "end": 16.0, "text": "歡迎來到 Y2K 世代", "_ctc_conf": 0.08, "words": []},
+        {"start": 17.0, "end": 20.0, "text": "其他主歌第三句", "_ctc_conf": 0.40, "words": []},
+        {"start": 21.0, "end": 24.0, "text": "歡迎來到 Y2K 時代", "_ctc_conf": 0.52, "words": []},
+    ]
+    voted_cc, n_cc = lr.apply_cross_chorus_self_voting(cc_lines, lambda s: "huanyinglaidaoy2kshidai" if "Y2K" in s else s)
+    assert n_cc == 1 and voted_cc[3]["text"] == "歡迎來到 Y2K 時代", voted_cc[3]
+
+    # 2) P0-2: Pure-Instrumental / No-Vocal Acoustic Gate (TSoyXHCvoVU failure class)
+    silent_guitar = np.full(3000, -62.5, dtype=np.float32)  # 300s @ 0.1s
+    silent_guitar[1060:1110] = -48.0  # 5s quiet bleed
+    is_inst, _ = lw._is_pure_instrumental_audio(silent_guitar, 0.1)
+    assert is_inst is True, "Pure guitar backing track must trigger pure-instrumental gate!"
+    real_ballad = np.full(2000, -65.0, dtype=np.float32)
+    real_ballad[100:1500] = -18.0
+    is_inst_real, _ = lw._is_pure_instrumental_audio(real_ballad, 0.1)
+    assert is_inst_real is False, "Normal singing track must NOT trigger pure-instrumental gate!"
+
+    # 3) P0-3: Non-English Latin CC selection + lat_fam removal + Unicode CTC tokenization/romanization
+    assert lw._pick_youtube_subtitle_lang(
+        {"es": [], "en": []}, title="Luis Fonsi - Despacito ft. Daddy Yankee", video_lang="es"
+    ) == "es", "Spanish MV with video_lang='es' must pick Spanish CC over English translation!"
+    assert lw._pick_youtube_subtitle_lang(
+        {"fr": [], "en": []}, title="Stromae - Papaoutai", video_lang="fr"
+    ) == "fr", "French MV with video_lang='fr' must pick French CC over English translation!"
+    assert lw._lang_codes_compatible("en", "es") is False
+    assert lw._lang_codes_compatible("en", "fr") is False
+    assert lw._lang_codes_compatible("en", "vi") is False
+    assert lw._lang_codes_compatible("zh", "yue") is True
+    assert lw._lang_codes_compatible("id", "ms") is True
+    vc = set("abcdefghijklmnopqrstuvwxyz'")
+    assert lt._tokenize_line_for_ctc("corazón déjà vu người") == ["corazón", "déjà", "vu", "người"]
+    assert lw._romanize_token_for_ctc("corazón", vc) == "corazon"
+    assert lw._romanize_token_for_ctc("déjà", vc) == "deja"
+    assert lw._romanize_token_for_ctc("người", vc).startswith("ng")
+    assert lt._tokenize_line_for_ctc("𡃁仔 ㄍㄧㄥ 住") == ["𡃁", "仔", "ㄍㄧㄥ", "住"]
+    assert lw._romanize_token_for_ctc("ㄍㄧㄥ", vc) == "ging"
+    assert lw._romanize_token_for_ctc("привет", vc) == "privyet"
+    # P1-1: Numbers, acronyms, Cantonese colloquial morphemes & Japanese sokuon
+    assert lw._romanize_token_for_ctc("1874", vc, lang_hint="yue") == "yatbaatcatsei"
+    assert lw._romanize_token_for_ctc("MTV", vc) == "emtivi"
+    assert lw._romanize_token_for_ctc("Y2K", vc, lang_hint="en") == "waitwokei"
+    assert lw._romanize_token_for_ctc("係", vc, lang_hint="yue") == "hai"
+    assert lw._romanize_token_for_ctc("唔", vc, lang_hint="yue") == "m"
+    assert lw._romanize_token_for_ctc("佢", vc, lang_hint="yue") == "keoi"
+    assert lt._tokenize_line_for_ctc("きっと大丈夫") == ["きっ", "と", "大", "丈", "夫"]
+
+    # 4) P0-4: Solo narrative colons NEVER stripped or turned into fake duets; canonical [男]/[女] preserved!
+    assert lt._tokenize_line_for_ctc("他說：你別走") == ["他", "說", "你", "別", "走"]
+    assert lt._tokenize_line_for_ctc("Baby: come back") == ["Baby", "come", "back"]
+    solo_narr = [
+        {"start": 1.0, "end": 4.0, "text": "他說：你別走", "words": lt._even_words_for_line("他說：你別走", 1.0, 4.0)},
+        {"start": 5.0, "end": 8.0, "text": "我說：再見了", "words": lt._even_words_for_line("我說：再見了", 5.0, 8.0)},
+        {"start": 9.0, "end": 12.0, "text": "Baby: come back tonight", "words": lt._even_words_for_line("Baby: come back tonight", 9.0, 12.0)},
+    ]
+    solo_out = ld._normalize_duet_speakers_and_clean_text(solo_narr)
+    assert [x["text"] for x in solo_out] == ["他說：你別走", "我說：再見了", "Baby: come back tonight"], solo_out
+    assert all("speaker" not in x for x in solo_out), solo_out
+    # Canonical [男]/[女]/[合] square-bracket tags MUST survive clean_lyric_lines()
+    sq_clean = lt.clean_lyric_lines(["[男] 第一句主歌", "[女] 第二句主歌", "[合] 一起合唱"])
+    assert any("男" in x for x in sq_clean) and any("女" in x for x in sq_clean) and any("合" in x for x in sq_clean), sq_clean
+
+    # 5) P0-5: Description chapter rejection + bilingual translation split + long rap lines + worker 16KB cap
+    chapters_desc = "\n".join([f"0{i}:00 Song Track {i}" for i in range(10)]) + "\n" + "x" * 60
+    assert lt.extract_lyrics_from_description(chapters_desc) == [], "Chapter tracklist must NOT be extracted as lyrics!"
+    biling_desc = (
+        "Lyrics:\n"
+        + "\n".join([f"昨日見た夢の続き {i}" for i in range(10)])
+        + "\n\n中文翻譯：\n"
+        + "\n".join([f"昨天夢見的延續翻譯 {i}" for i in range(10)])
+    )
+    biling_ext = lt.extract_lyrics_from_description(biling_desc)
+    assert len(biling_ext) == 10 and all("翻譯" not in ln for ln in biling_ext), biling_ext
+    worker_src = (ROOT / "backend" / "worker.py").read_text(encoding="utf-8")
+    assert "[:16000]" in worker_src
+
+    # 6) P0-6 & P1-2: Censorship score, FFT LRC shift, same-artist substring & tour guard, mashup/parody regex
+    assert lt.censor_mask_score(["You're a f***ing legend", "Say *** right now"]) == 2
+    assert lt.censor_mask_score(["正常的歌詞一行"]) == 0
+    assert lw._track_matches_title("晴天", "周杰倫", "周杰倫 - 雨夜晴天 Official MV") == 0.0
+    assert lw._track_matches_title("聖所", "林俊傑", "林俊傑《新歌》聖所世界巡迴演唱會") == 0.0
+    assert lw._track_matches_title("Bad", "Michael Jackson", "Michael Jackson - New Song (Bad World Tour)") == 0.0
+    assert lw._track_matches_title("晴天", "周杰倫", "周杰倫 - 晴天 Official MV") > 1.5
+    assert not lt.PARODY_OR_ALT_LANG_RE.search("陳奕迅 - 富士山下 (林夕填詞)")
+    assert not lt.MASHUP_KEYWORDS_RE.search("張敬軒 - 櫻花樹下 (勁歌金曲頒獎典禮)")
+    assert lt.LONG_ONLY_MASHUP_KEYWORDS_RE.search("2025 勁歌金曲大合集")
+    # FFT shift recovers exact +4.0s intro offset even with an early 1s spoken blip at 0.5s!
+    db20_syn = np.full(2000, -70.0, dtype=np.float32)  # 40s @ 20ms
+    db20_syn[25:75] = -15.0  # 0.5s..1.5s spoken intro blip
+    lrc_syn = [{"start": round(5.0 + i * 3.0, 2), "end": round(7.5 + i * 3.0, 2), "text": f"line {i}"} for i in range(8)]
+    for ln in lrc_syn:
+        f0 = int((ln["start"] + 4.0) / 0.02)
+        f1 = int((ln["end"] + 4.0) / 0.02)
+        db20_syn[f0:f1] = -14.0
+    est_s = lw._estimate_fft_vocal_shift(lrc_syn, 40.0, db20_syn, db20_syn > -40.0, max_shift_sec=12.0, use_words=False)
+    assert est_s is not None and abs(est_s - 4.0) <= 0.20, f"FFT shift failed: {est_s}"
+
+    # 7) P0-8 & P1-5: Foreign-script ASR hallucination (ztMwuX9RJa8), repetition loop, meta-lang dominance, Gemini JP Kanji
+    assert lt.is_foreign_script_asr_hallucination("اشتركوا في القناة", "en") is True
+    assert lt.is_foreign_script_asr_hallucination("Привет мир", "ru") is False
+    assert lt.is_foreign_script_asr_hallucination("Привет мир", "en") is True
+    assert lt.is_asr_repetition_loop("我愛你" * 15) is True
+    assert lt.is_asr_repetition_loop("La la la I love you tonight") is False
+    assert lw._infer_non_chinese_meta_lang(
+        title_hint="陳奕迅 - 孤勇者 官方MV",
+        desc_hint="作詞：唐恬\n作曲：錢雷\n編曲：タカハシ\n製作人：陳奕迅\n混音：張三",
+    ) == "", "4 stray Kana in a Chinese MV description must NOT lock Japanese!"
+    # Gemini JP Kanji preservation (no per-line to_hk_traditional mangling!)
+    jp_gem = gl._parse_and_validate_gemini_lyrics(
+        "紅蓮の弓矢\n桜の花びら\n運命の恋\n静かな夜に\n夢を見ていた\n明日へ走れ",
+        active_vocal_sec=20.0,
+    )
+    assert any("桜" in x for x in jp_gem) and any("恋" in x for x in jp_gem), f"Gemini mangled JP Kanji: {jp_gem}"
+
+    # 8) P0-9 & P1-6: Source-level invariants for preemptible refiner, orphan lyrics reaper & Gateway cache sync
+    sep_src = (ROOT / "backend" / "separator.py").read_text(encoding="utf-8")
+    gw_src = (ROOT / "gateway" / "main.py").read_text(encoding="utf-8")
+    st_src = (ROOT / "backend" / "storage.py").read_text(encoding="utf-8")
+    assert "_bg_refine_lock" in sep_src and "Preempted idle refinement" in sep_src
+    assert "Auto-reaper uploaded orphaned lyrics.json" in sep_src
+    assert "recent_lyrics_updates" in sep_src and "recent_lyrics_updates" in gw_src
+    assert "/api/internal/evict-lyrics/{video_id}" in gw_src and "lyrics_updated_at" in st_src and "lyrics_updated_at" in gw_src
+
+    print("[PASS] Full Pipeline P0 + P1 + P2 First-Principles Structural Contracts")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -5444,6 +5605,7 @@ def main() -> int:
     test_web_acceleration_and_k_room_completeness_v270()
     test_legal_boilerplate_desc_hooks_title_card_and_low_conf_ctc_invariants()
     test_qwen3_offline_loader_and_ctranslate2_process_isolation()
+    test_full_pipeline_p0_p1_structural_contracts()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

@@ -20,19 +20,35 @@ LIVE_KEYWORDS_RE = re.compile(
 
 
 PARODY_OR_ALT_LANG_RE = re.compile(
-    r"(改詞|改词|填詞|填词|惡搞|恶搞|\bparody\b|\btranslyrics?\b|二創|二创|廣東話版|粵語版|粤语版|國語版|国语版|中文版|日文版|日語版|日语版|英文版|英語歌|中国語|中國語|広東語|韓国語|\bsped\s*up\b|\bslowed\b|\bnightcore\b)",
+    r"(改詞|改词|重填|新填詞|新填词|惡搞|恶搞|搞笑版|\bparody\b|\btranslyrics?\b|二創|二创|"
+    r"廣東話版|广东话版|廣東話翻唱|广东话翻唱|粵語版|粤语版|粵語翻唱|粤语翻唱|"
+    r"國語版|国语版|中文版|日文版|日語版|日语版|英文版|英語歌|中国語|中國語|広東語|韓国語)",
     re.IGNORECASE,
 )
 
 
+SPEED_ALTERED_RE = re.compile(r"(\bsped\s*up\b|\bslowed\b|\bnightcore\b)", re.IGNORECASE)
+
+
 MASHUP_KEYWORDS_RE = re.compile(
-    r"(\bmashup\b|\bmedley\b|串燒|串烧|組曲|组曲|合集|合輯|精選|精选|聯唱|联唱|\btop\s*\d+\b|歌單|歌单|連播|连播|特輯|特辑|勁歌金曲|劲歌金曲)",
+    r"(\bmashup\b|\bmedley\b|串燒|串烧|組曲|组曲|聯唱|联唱|\btop\s*\d+\b|歌單|歌单|連播|连播)",
+    re.IGNORECASE,
+)
+
+
+# Compilation/show words that ONLY imply a multi-song medley on long videos (>= 5.5 min),
+# NEVER on 3-minute single-song live performances (e.g. 'XXX (勁歌金曲頒獎典禮)').
+LONG_ONLY_MASHUP_KEYWORDS_RE = re.compile(
+    r"(合集|合輯|精選|精选|特輯|特辑|勁歌金曲|劲歌金曲)",
     re.IGNORECASE,
 )
 
 
 HALLUCINATION_RE = re.compile(
-    r"(訂閱|订阅|按讚|点赞|感謝觀看|感谢观看|字幕組|字幕组|字幕視聽|字幕提供|Amara\.org|謝謝收看|谢谢收看|Subscribe|Thanks for watching|獨播劇場|YoYoTelevision)",
+    r"(訂閱|订阅|按讚|点赞|感謝觀看|感谢观看|字幕組|字幕组|字幕視聽|字幕提供|Amara\.org|謝謝收看|谢谢收看|"
+    r"Subscribe|Thanks for watching|獨播劇場|YoYoTelevision|"
+    r"اشتركوا\s+في\s+القناة|Підписуйтесь|Подписывайтесь|구독과\s*좋아요|"
+    r"\b(?:Subtitles|Captions|Translated)\s+by\b)",
     re.IGNORECASE,
 )
 
@@ -45,7 +61,68 @@ ASR_STANDALONE_HALLUCINATION_RE = re.compile(
 )
 
 
-GARBAGE_CHARS_RE = re.compile(r"[\ufffd\u0400-\u04FF]")  # Replacement char or Cyrillic hallucinations
+GARBAGE_CHARS_RE = re.compile(r"[\ufffd\u0400-\u04FF]")  # Legacy replacement char or Cyrillic hallucinations
+
+
+_SCRIPT_HALLUCINATION_RANGES: tuple[tuple[str, re.Pattern, set[str]], ...] = (
+    ("cyrillic", re.compile(r"[\u0400-\u04FF]"), {"ru", "uk", "bg", "sr", "be", "mk", "kk", "mn"}),
+    ("arabic", re.compile(r"[\u0600-\u06FF]"), {"ar", "fa", "ur", "ps"}),
+    ("hebrew", re.compile(r"[\u0590-\u05FF]"), {"he", "iw", "yi"}),
+    ("devanagari", re.compile(r"[\u0900-\u097F]"), {"hi", "mr", "ne", "sa"}),
+    ("thai", re.compile(r"[\u0E00-\u0E7F]"), {"th"}),
+)
+
+
+def is_foreign_script_asr_hallucination(text: str, song_lang: str = "") -> bool:
+    """Song-level script-consistency guard for free-ASR segments (Whisper / Qwen3 / FireRed2):
+    Always rejects Unicode replacement '\ufffd'. Rejects segments containing Cyrillic/Arabic/Hebrew/
+    Devanagari/Thai scripts when the song's detected language does NOT belong to that script family,
+    while 100% preserving legitimate Russian/Ukrainian/Thai/Arabic/Hindi songs!
+    """
+    s = text or ""
+    if "\ufffd" in s:
+        return True
+    sl = (song_lang or "").strip().lower().split("-")[0].split("_")[0]
+    for _name, pat, allowed_langs in _SCRIPT_HALLUCINATION_RANGES:
+        if pat.search(s):
+            if sl and sl in allowed_langs:
+                continue
+            return True
+    return False
+
+
+def is_asr_repetition_loop(text: str) -> bool:
+    """Language-agnostic N-gram repetition / runaway-decode loop detector for free-ASR chunk outputs
+    (catches Qwen3-ASR / FireRed2 infinite repetition loops on instrumental solos or heavy reverb without
+    rejecting natural 2-3x chorus hooks like 'la la la' or 'yeah yeah yeah').
+    """
+    compact = re.sub(r"[\s，。！？、；：,.!?;:~～\-—]+", "", (text or "").lower())
+    n = len(compact)
+    if n < 24:
+        return False
+    # Check repeated substring periods of length 1..12 covering >= 70% of the chunk (and >= 6 repeats)
+    for period in range(1, min(13, n // 5 + 1)):
+        counts: dict[str, int] = {}
+        step = period
+        for i in range(0, n - period + 1, step):
+            gram = compact[i : i + period]
+            counts[gram] = counts.get(gram, 0) + 1
+        if not counts:
+            continue
+        top_cnt = max(counts.values())
+        if top_cnt >= 6 and (top_cnt * period) / float(n) >= 0.70:
+            return True
+    return False
+
+
+_CENSOR_MASK_TOKEN_RE = re.compile(r"(?:\*{2,}|[A-Za-z]\*+|[○口□×]{2,})")
+
+
+def censor_mask_score(lines: list[str]) -> int:
+    """Count explicit censorship mask tokens ('***', 'f***', '○○') across a candidate lyric sheet."""
+    if not lines:
+        return 0
+    return sum(len(_CENSOR_MASK_TOKEN_RE.findall(ln or "")) for ln in lines)
 
 
 _ZH_CREDIT_ROLE_PAT = (
@@ -53,11 +130,12 @@ _ZH_CREDIT_ROLE_PAT = (
     r"出品|[發发]行|原唱|翻唱|演唱|主唱|[詞词]曲|吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|合成器|弦[樂乐]|打[擊击][樂乐]|"
     r"[大小中]?提琴|[薩萨]克斯|小[號号]|[長长][號号笛]|口琴|古[箏筝]|二胡|琵琶|音[效頻频]|"
     r"企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|[視视][覺觉]|封面|美[編编]|文案|宣[傳传]|推[廣广]|[鳴鸣][謝谢]|[監监]棚|"
+    r"翻[譯译]|[譯译]者|字幕|校[對对]|[時时][間间][軸轴]|歌[詞词][製制]作|歌名|歌手|[專专][輯辑]|"
     r"(?:助理|副|主|資深|资深|[總总]|[現现][場场]|[後后]期|聲[音學学]|声音|音[訊讯頻频])?工程[師师]|"
     r"[詞词]|曲|[編编]|[監监]|OP|SP|ISRC"
     r"|[\u4e00-\u9fff]{0,4}(?:吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|[鋼钢]琴|提琴|弦[樂乐]|管[樂乐]|打[擊击][樂乐]|合成器|和[音聲声]|合音|人[聲声]|"
     r"[錄录]音|混音|[縮缩]混|母[帶带]|[製制]作|配唱|[編编]曲|[編编]程|[監监][製制]|音[樂乐]|藝[術术]|[視视][覺觉]|企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|版[權权](?:[聲声]明)?|法[律务][聲声]明|免[責责][聲声]明|授[權权][聲声]明|"
-    r"[發发]行|出品|宣[傳传]|[鳴鸣][謝谢])(?:[室棚師师組组團团手長长人理監监員员]|工程[師师]|指導|指导|[總总][監监]|[編编][寫写]|助理|[團团][隊队]|[設设][計计]|[處处]理)?)"
+    r"[發发]行|出品|宣[傳传]|[鳴鸣][謝谢]|翻[譯译]|字幕)(?:[室棚師师組组團团手長长人理監监員员]|工程[師师]|指導|指导|[總总][監监]|[編编][寫写]|助理|[團团][隊队]|[設设][計计]|[處处]理)?)"
 )
 
 
@@ -66,7 +144,8 @@ _EN_CREDIT_ROLE_PAT = (
     r"(?:Lyricist|Lyrics|Words|Composer|Composed|Music|Written|Arranger|Arranged|Arrangement|Producer|Produced|Production|"
     r"Director|Directed|Mixed|Mixing|Mastered|Mastering|Recorded|Recording|Engineered|Engineers?|Engineering|Programmed|Programming|Programme|Program|"
     r"Synthesizers?|Synths?|Guitars?|Bass|Drums?|Percussion|Piano|Keyboards?|Keys|Strings?|Violin|Viola|Cello|Flute|Saxophone|Trumpet|Trombone|Horns?|Harp|Band|Orchestra|"
-    r"Vocalist|Backing\s+Vocals?|Background\s+Vocals?|Harmony|Vocals?|Chorus|Studio|Label|Publisher|Published|Copyright|Artwork|Design|Promotion|A&R)"
+    r"Vocalist|Backing\s+Vocals?|Background\s+Vocals?|Harmony|Vocals?|Chorus|Studio|Label|Publisher|Published|Copyright|Artwork|Design|Promotion|A&R|"
+    r"Translated|Translation|Subtitles?|Subtitled|Captions?|Captioned)"
     r"(?:\s*(?:&|and|/|,)\s*(?:[A-Za-z][A-Za-z\s-]{1,24}))*"
     r"(?:\s+by)?)"
 )
@@ -74,7 +153,7 @@ _EN_CREDIT_ROLE_PAT = (
 
 _EN_CREDIT_BY_PAT = (
     r"(?:(?:Co-|Executive|Assistant|Chief|Sound|Audio|Vocal|Mixing|Mastering|Recording|Music|All\s+Instruments?)\s+)*"
-    r"(?:Mastered|Mixed|Recorded|Produced|Arranged|Composed|Written|Engineered|Directed|Programmed|Edited|Performed|Lyrics|Music|Vocals?)\s+by\s+\S"
+    r"(?:Mastered|Mixed|Recorded|Produced|Arranged|Composed|Written|Engineered|Directed|Programmed|Edited|Performed|Lyrics|Music|Vocals?|Translated|Subtitled|Subtitles|Captions?)\s+by\s+\S"
 )
 
 
@@ -213,42 +292,84 @@ def to_simplified(text: str) -> str:
 
 def extract_lyrics_from_description(yt_desc: str) -> list[str]:
     """Extract pasted lyrics from YouTube video descriptions (crucial for 改詞版 / parodies / indie covers!).
-    Preserves multi-stanza lyrics separated by blank lines or [Verse]/[Chorus] headers while cleanly isolating
-    them from promo paragraphs, URLs, and credit blocks.
+    First-principles structural safeguards:
+    - Rejects YouTube chapter tracklists (`00:00 ...`, `[01:23] ...`).
+    - Splits bilingual/translated description blocks cleanly on translation/romanization headers AND abrupt
+      cross-script stanza switches so original lyrics + translation NEVER concatenate into a 2x monster block!
+    - Preserves multi-stanza lyrics, long rap bars, alphanumeric hooks ('Y2K', '5G'), and canonical duet tags
+      while stripping promo paragraphs, social handles/hashtags, URLs, and credit blocks.
     """
     if not yt_desc or len(yt_desc) < 80:
         return []
-    url_re = re.compile(r"(https?://|www\.|@|#|\bfb\.com\b|\big\b|instagram|facebook|spotify|apple\s*music|kkbox|joox|moov|訂閱|頻道|商業合作|email)", re.IGNORECASE)
-    lyrics_hdr_re = re.compile(r"^\s*[\[\(（【]?\s*(?:歌[詞词]|lyrics?|가사)\s*[\]\)）】]?\s*[:：\-—]*\s*$", re.IGNORECASE)
-    best_block: list[str] = []
+    url_re = re.compile(
+        r"(https?://|www\.|(?:^|\s)[@#][A-Za-z0-9_\u4e00-\u9fff]{2,}|\bfb\.com\b|\big\s*[:：]|instagram|facebook|spotify|apple\s*music|kkbox|joox|moov|訂閱|頻道|商業合作|email)",
+        re.IGNORECASE,
+    )
+    lyrics_hdr_re = re.compile(
+        r"^\s*[\[\(（【]?\s*(?:歌[詞词]|lyrics?|가사|(?:中|日|韓|韩|英)文歌[詞词])\s*[\]\)）】]?\s*[:：\-—]*\s*$",
+        re.IGNORECASE,
+    )
+    trans_hdr_re = re.compile(
+        r"^\s*[\[\(（【]?\s*(?:(?:中文|英文|日文|韓文|韩文|國語|粵語)?翻[譯译]|(?:english|chinese|korean|japanese)?\s*translation|romaji|romanization|羅馬拼音|罗马拼音|拼音|空耳|中文[對对]照)\s*[\]\)）】]?\s*[:：\-—]*\s*$",
+        re.IGNORECASE,
+    )
+    chapter_ts_re = re.compile(r"^\s*[\[\(（]?\d{1,2}:\d{2}(?::\d{2})?[\]\)）]?\s*(?:[-—–|｜]|\s)\s*\S")
+
+    blocks: list[tuple[list[str], bool]] = []  # (lines, is_translation_block)
     cur_block: list[str] = []
+    cur_is_trans = False
     blank_run = 0
     at_stanza_start = True
+
+    def _flush_block() -> None:
+        nonlocal cur_block, cur_is_trans
+        if cur_block:
+            # Reject YouTube chapter/tracklist blocks (>=25% lines starting with timestamps)
+            ts_cnt = sum(1 for x in cur_block if chapter_ts_re.match(x))
+            if ts_cnt < max(2, int(len(cur_block) * 0.25)):
+                blocks.append((cur_block, cur_is_trans))
+        cur_block = []
+
+    def _block_dom_script(ls: list[str]) -> str:
+        counts: dict[str, int] = {}
+        for x in ls:
+            k = _line_script_kind(x)
+            if k != "other":
+                counts[k] = counts.get(k, 0) + 1
+        if not counts:
+            return "other"
+        top_k = max(counts, key=counts.get)
+        return top_k if counts[top_k] >= max(4, int(len(ls) * 0.65)) else "mixed"
+
     for raw in yt_desc.splitlines():
         s = raw.strip()
         if not s:
             blank_run += 1
             at_stanza_start = True
             if blank_run >= 3:
-                if len(cur_block) > len(best_block):
-                    best_block = cur_block
-                cur_block = []
+                _flush_block()
+                cur_is_trans = False
             continue
+        had_blank = blank_run >= 1
         blank_run = 0
         if lyrics_hdr_re.match(s):
-            # Explicit "歌詞:" / "Lyrics:" / "가사" header starts a fresh lyrics block cleanly
-            if len(cur_block) > len(best_block):
-                best_block = cur_block
-            cur_block = []
+            _flush_block()
+            cur_is_trans = False
+            at_stanza_start = True
+            continue
+        if trans_hdr_re.match(s):
+            _flush_block()
+            cur_is_trans = True
+            at_stanza_start = True
+            continue
+        if chapter_ts_re.match(s):
+            _flush_block()
+            cur_is_trans = False
             at_stanza_start = True
             continue
         if SECTION_HEADER_RE.match(s):
-            # In-song section markers like [Chorus] / [Verse 2] separate stanzas without ending the song
             at_stanza_start = True
             continue
-        # Stanza-opening performer/rapper headers like '(E.SO)', '(Kenzy)', '(MUTA)', '[瘦子]', '(Verse 1 - E.SO)'
-        # separate verses without truncating the lyrics block AND without leaking unsung names into KTV lyrics,
-        # while strictly preserving canonical duet speaker tags like '（男）'/'（女）'/'（合）' and sung exclamations!
         if at_stanza_start and not _extract_standalone_speaker_prefix(s):
             m_ph = _STANZA_PERFORMER_HEADER_RE.match(s)
             if m_ph:
@@ -259,38 +380,51 @@ def extract_lyrics_from_description(yt_desc: str) -> list[str]:
                 is_single_handle = (
                     (" " not in inner_ph)
                     and not _SUNG_EXCL_RE.match(inner_ph)
-                    and bool(re.search(r"[A-Za-z\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", inner_ph))
+                    and bool(re.search(r"[A-Za-zÀ-ÖØ-öø-ÿ\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", inner_ph))
                 )
                 if is_section_kw or is_single_handle:
                     continue
         has_cjk_line = bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", s))
         min_line_len = 1 if has_cjk_line else 2
-        max_line_len = 88 if not has_cjk_line else 46
+        max_line_len = 135 if not has_cjk_line else 72
         if (
             url_re.search(s)
             or CREDIT_LINE_RE.match(s)
             or LEGAL_BOILERPLATE_RE.search(s)
+            or HALLUCINATION_RE.search(s)
             or len(s) > max_line_len
             or len(s) < min_line_len
         ):
-            if len(cur_block) > len(best_block):
-                best_block = cur_block
-            cur_block = []
+            _flush_block()
+            cur_is_trans = False
             at_stanza_start = True
             continue
-        # Must contain real text across Hanzi, Kana, Hangul, Latin words (>=2), or alphanumeric hooks ('Y2K', '5G', 'A1')
-        if re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]|[A-Za-z]{2,}|(?:[A-Za-z][0-9]|[0-9][A-Za-z])", s):
+        # Must contain real text across CJK/Kana/Hangul/Latin/Extended/Cyrillic/Thai/Arabic/Devanagari or hooks ('Y2K', '5G')
+        if re.search(
+            r"[\u4e00-\u9fff\U00020000-\U0002FA1F\u3105-\u312F\u3040-\u30ff\uac00-\ud7af\u0400-\u04FF\u0E00-\u0E7F\u0600-\u06FF\u0900-\u097F]"
+            r"|[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]{2,}|(?:[A-Za-z][0-9]|[0-9][A-Za-z])",
+            s,
+        ):
+            # Split bilingual stacked full-song blocks (e.g. 20 lines of JA followed by blank line + 20 lines of ZH translation)
+            if had_blank and len(cur_block) >= 8:
+                dom_prev = _block_dom_script(cur_block)
+                cur_k = _line_script_kind(s)
+                if dom_prev in ("ja", "ko") and cur_k == "zh":
+                    _flush_block()
+                    cur_is_trans = True
             cur_block.append(s)
             at_stanza_start = False
         else:
-            if len(cur_block) > len(best_block):
-                best_block = cur_block
-            cur_block = []
+            _flush_block()
+            cur_is_trans = False
             at_stanza_start = True
-    if len(cur_block) > len(best_block):
-        best_block = cur_block
-    if len(best_block) < 8:
+    _flush_block()
+
+    # Prefer non-translation blocks; among valid blocks (>=8 lines), pick the longest original-lyrics block
+    orig_blocks = [b for b, is_tr in blocks if (not is_tr) and len(b) >= 8]
+    if not orig_blocks:
         return []
+    best_block = max(orig_blocks, key=len)
     return clean_lyric_lines(best_block)
 
 
@@ -469,6 +603,7 @@ def _sanitize_subtitle_lines(sub_lines: Optional[list[dict]]) -> Optional[list[d
             non_lyric_cue_re.match(clean_t)
             or CREDIT_LINE_RE.match(clean_t)
             or LEGAL_BOILERPLATE_RE.search(clean_t)
+            or HALLUCINATION_RE.search(clean_t)
             or SECTION_HEADER_RE.match(clean_t)
             or _is_instrumental_placeholder(clean_t)
         ):
@@ -676,10 +811,13 @@ def _are_parallel_duet_lines(line_a: str, line_b: str) -> bool:
 def clean_lyric_lines(raw_lines: list[str]) -> list[str]:
     # Whole-song non-Chinese check so Japanese Kanji-only lines in Japanese songs are NEVER converted by OpenCC!
     is_non_zh = _is_non_chinese_cjk("\n".join(raw_lines or []))
+    # Strip non-speaker [brackets] (e.g. [00:12.34], [Chorus], [Verse 1]) while strictly PRESERVING canonical
+    # bracketed duet speaker tags such as '[男]', '[女]', '[合]', '[Male]', '[Female]'!
+    non_spk_sq_re = re.compile(rf"\[(?!\s*{_CANON_SPK_WORD_PAT}\s*\])[^\]]*\]", re.IGNORECASE)
     pre_norm: list[str] = []
     for raw in raw_lines:
         s0 = _clean_inline_lyric_markup(raw, strip_unmatched=False)
-        s = re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", "", s0).replace("\u3000", " ")).strip()
+        s = re.sub(r"\s+", " ", non_spk_sq_re.sub("", s0).replace("\u3000", " ")).strip()
         s = _strip_unmatched_brackets_on_line(s)
         if s:
             pre_norm.append(s)
@@ -730,13 +868,22 @@ def clean_lyric_lines(raw_lines: list[str]) -> list[str]:
 
 
 def _line_script_kind(text: str) -> str:
-    if re.search(r"[\u3040-\u30ff]", text or ""):
+    s = text or ""
+    if re.search(r"[\u3040-\u30ff]", s):
         return "ja"
-    if re.search(r"[\uac00-\ud7af]", text or ""):
+    if re.search(r"[\uac00-\ud7af]", s):
         return "ko"
-    if re.search(r"[\u4e00-\u9fff]", text or ""):
+    if re.search(r"[\u4e00-\u9fff\U00020000-\U0002FA1F]", s):
         return "zh"
-    if re.search(r"[A-Za-z]", text or ""):
+    if re.search(r"[\u0400-\u04FF]", s):
+        return "ru"
+    if re.search(r"[\u0E00-\u0E7F]", s):
+        return "th"
+    if re.search(r"[\u0600-\u06FF]", s):
+        return "ar"
+    if re.search(r"[\u0900-\u097F]", s):
+        return "hi"
+    if re.search(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]", s):
         return "en"
     return "other"
 
@@ -1127,14 +1274,99 @@ def _is_collab_duet_title(title_hint: str, yt_artist: str = "", yt_channel: str 
     return any(_clause_has_multi_artists(cl, allow_sc) for cl, allow_sc in artist_clauses)
 
 
+# Narrative / discourse colon prefixes that are REAL SUNG LYRICS on solo songs, NEVER duet speaker tags!
+_NARRATIVE_CJK_VERB_SUFFIX_RE = re.compile(
+    r"(?:說|说|講|讲|問|问|答|道|唱|想|看|聽|听|笑|哭|喊|叫|寫|写|記|记|記得|记得|知道|明白|以為|以为|發覺|发觉|發現|发现|原來|原来|好像|其實|其实|可是|但是|因為|因为|所以|如果|若是)$"
+)
+_NARRATIVE_EN_DISCOURSE_WORDS = {
+    "baby", "babe", "wait", "hey", "oh", "well", "listen", "look", "remember", "note", "warning",
+    "yes", "no", "yeah", "now", "then", "because", "why", "what", "when", "where", "who", "how",
+    "said", "says", "told", "asked", "like", "love", "stop", "come", "go", "please", "sorry",
+    "thank", "thanks", "hello", "goodbye", "dear", "my", "your", "his", "her", "our", "their",
+    "she", "he", "they", "we", "you", "i", "it", "this", "that", "here", "there", "one", "two",
+    "three", "intro", "outro", "verse", "bridge", "hook", "rule", "step", "part", "chapter",
+}
+
+
+def _is_plausible_non_canon_speaker_key(key: str) -> bool:
+    """True when a normalized non-canonical prefix key (`<label>:`) has singer-name/initial grammar rather than
+    a solo narrative/discourse lyric clause (blocks '他說：', '你說：', '我記得：', 'Baby:', 'Wait:'!).
+    """
+    k = (key or "").strip().lower()
+    if not k:
+        return False
+    if k in _DUET_MALE_KEYS or k in _DUET_FEMALE_KEYS or k in _DUET_ALL_KEYS:
+        return True
+    if re.search(r"[+&＆/／×,、]", k):
+        parts = [p.strip() for p in re.split(r"[+&＆/／×,、]+", k) if p.strip()]
+        return len(parts) >= 2 and all(p not in _NARRATIVE_EN_DISCOURSE_WORDS and not _NARRATIVE_CJK_VERB_SUFFIX_RE.search(p) for p in parts)
+    if k in _NARRATIVE_EN_DISCOURSE_WORDS:
+        return False
+    if _NARRATIVE_CJK_VERB_SUFFIX_RE.search(k):
+        return False
+    return True
+
+
+def _collect_song_speaker_keys(lines_or_texts: list) -> set[str]:
+    """Song-level duet-tag structural invariant: returns the verified set of speaker keys present in a song.
+    - Canonical keys ('男', '女', '合', 'Male', 'Female', 'Chorus', or 'm'/'f' pair) and compound keys ('J+T')
+      are always accepted.
+    - Non-canonical keys ('容', '克', '陳蕾', 'Jay') MUST pass `_is_plausible_non_canon_speaker_key()` AND either
+      recur >=2 times across the song OR appear alongside another recurring/canonical speaker key.
+    Guarantees a solo song with one-off narrative colons NEVER gets words deleted or fake duet colors!
+    """
+    key_counts: dict[str, int] = {}
+    for item in (lines_or_texts or []):
+        txt = (item.get("text") if isinstance(item, dict) else str(item or "")).strip()
+        if not txt:
+            continue
+        sp_st = _extract_standalone_speaker_prefix(txt)
+        lbls = [sp_st] if sp_st else [lbl for _, _, lbl in _iter_duet_spk_matches(txt)]
+        for raw_lbl in lbls:
+            k = _norm_speaker_key(raw_lbl)
+            if k:
+                key_counts[k] = key_counts.get(k, 0) + 1
+    if not key_counts:
+        return set()
+    canon_set = _DUET_MALE_KEYS | _DUET_FEMALE_KEYS | _DUET_ALL_KEYS
+    has_mf = ("m" in key_counts) and ("f" in key_counts)
+    verified: set[str] = set()
+    for k, cnt in key_counts.items():
+        if k in canon_set or (has_mf and k in ("m", "f", "d", "t", "a", "c")):
+            verified.add(k)
+        elif re.search(r"[+&＆/／×,、]", k) and _is_plausible_non_canon_speaker_key(k):
+            verified.add(k)
+            for p in re.split(r"[+&＆/／×,、]+", k):
+                ps = p.strip()
+                if ps and _is_plausible_non_canon_speaker_key(ps):
+                    verified.add(ps)
+        elif cnt >= 2 and _is_plausible_non_canon_speaker_key(k):
+            verified.add(k)
+    # Also accept >=2 distinct plausible speaker keys when they are single-char singer initials ('C:', 'M:', 'D:', '容：', '克：')
+    # OR cover a meaningful structural share (>=25%) of the song's lines!
+    plausible_keys = [k for k in key_counts if _is_plausible_non_canon_speaker_key(k)]
+    if not verified and len(plausible_keys) >= 2:
+        n_total_lines = max(1, len(lines_or_texts or []))
+        tagged_total = sum(key_counts[k] for k in plausible_keys)
+        all_short_initials = all(len(k) == 1 for k in plausible_keys)
+        if all_short_initials or (tagged_total >= max(2, int(n_total_lines * 0.25))):
+            verified.update(plausible_keys)
+    # Also accept a plausible 1-occurrence named singer ONLY if the song already has another verified speaker key!
+    if verified:
+        for k in key_counts:
+            if k not in verified and _is_plausible_non_canon_speaker_key(k):
+                verified.add(k)
+    return verified
+
+
 def _iter_duet_spk_matches(text: str) -> list[tuple[int, int, str]]:
     """Return list of (start, end, raw_tag_label) for both colon tags ('男：') and bracketed canonical tags ('（男）').
 
     Structural prose-colon guard:
     - Every speaker tag MUST precede actual lyric text (rejects trailing prose colons like 'MY FATHER SAID:').
     - Non-canonical tags (e.g. 'C:', 'M:', '容：', '克：') MUST appear at line start or immediately inside an opening
-      paren/bracket — NEVER mid-sentence (prevents English prose colons like 'THAT'S WHEN I DECIDED: WHEN I DIE'
-      from being mistaken for singer names and stripped!).
+      paren/bracket AND pass `_is_plausible_non_canon_speaker_key()` — NEVER matching solo narrative colons
+      like '他說：你別走', '我記得：那年', or 'Baby: come back'!
     """
     s = text or ""
     out: list[tuple[int, int, str]] = []
@@ -1149,6 +1381,8 @@ def _iter_duet_spk_matches(text: str) -> list[tuple[int, int, str]]:
             continue
         is_canon = (k in _DUET_MALE_KEYS) or (k in _DUET_FEMALE_KEYS) or (k in _DUET_ALL_KEYS)
         if not is_canon:
+            if not _is_plausible_non_canon_speaker_key(k):
+                continue
             before = s[: m.start()].strip()
             # Allow line-start ('C: ...') or immediately inside an opening counterpoint paren ('...（C: ...）')
             is_line_or_paren_start = (before == "") or before.endswith(("(", "（", "[", "【"))
@@ -1223,10 +1457,10 @@ def parse_yrc(yrc_text: str) -> list[dict]:
         n_t = len(toks)
         spk_span_end: dict[int, tuple[int, str]] = {}
         spk_consumed: set[int] = set()
-        _spk_name_re = re.compile(r"^(?:[\u4e00-\u9fff]{1,4}|[A-Za-z]{1,12})$")
-        _spk_full_re = re.compile(r"^([\(（\[【]?)\s*((?:[\u4e00-\u9fff]{1,4}|[A-Za-z]{1,12})\s*[:：])$")
+        _spk_name_re = re.compile(rf"^{_SPK_LABEL_PAT}$", re.IGNORECASE)
+        _spk_full_re = re.compile(rf"^([\(（\[【]?)\s*({_SPK_LABEL_PAT}\s*[:：]|{_CANON_BRACKET_SPK_PAT})$", re.IGNORECASE)
         _open_bound_re = re.compile(r"[\s\(（\[【]$")
-        _sung_char_re = re.compile(r"[\w\u4e00-\u9fff\u3040-\u30ff\u3400-\u4dbf\uac00-\ud7af]")
+        _sung_char_re = re.compile(r"[\w\u4e00-\u9fff\U00020000-\U0002FA1F\u3105-\u312F\u3040-\u30ff\u3400-\u4dbf\uac00-\ud7af\u00C0-\u024F\u1E00-\u1EFF\u0400-\u04FF\u0E00-\u0E7F\u0600-\u06FF\u0900-\u097F]")
 
         def _starts_at_boundary(idx_s: int) -> bool:
             if idx_s == 0:
@@ -1240,16 +1474,16 @@ def parse_yrc(yrc_text: str) -> list[dict]:
             st_cur = raw_cur.strip()
             if _starts_at_boundary(i_sp):
                 m_full = _spk_full_re.match(st_cur)
-                if m_full:
-                    # Single token like '男：' or '（男：'
+                if m_full and _is_plausible_non_canon_speaker_key(_norm_speaker_key(m_full.group(2))):
+                    # Single token like '男：', '（男）', 'J+T:', or '（男：'
                     spk_span_end[i_sp] = (i_sp + 1, m_full.group(2))
                     spk_consumed.add(i_sp)
                     i_sp += 1
                     continue
-                # Multi-token speaker name immediately followed by ':' or '：' (e.g. '男' + '：', '張'+'敬'+'軒'+'：')
+                # Multi-token speaker name immediately followed by ':' or '：' (e.g. '男' + '：', '男'+'+'+'女'+'：')
                 cand_name = ""
                 matched_j = -1
-                for j_sp in range(i_sp, min(n_t - 1, i_sp + 4)):
+                for j_sp in range(i_sp, min(n_t - 1, i_sp + 5)):
                     piece = toks[j_sp][2].strip()
                     if j_sp == i_sp and piece and piece[0] in ("(", "（", "[", "【"):
                         piece = piece[1:].strip()
@@ -1257,9 +1491,12 @@ def parse_yrc(yrc_text: str) -> list[dict]:
                         break
                     cand_name += piece
                     if not _spk_name_re.match(cand_name):
-                        break
+                        # Allow intermediate connector like 'J+' before 'T'
+                        if not re.match(rf"^{_SPK_ATOM_PAT}\s*[+&＆/／×]$", cand_name):
+                            break
+                        continue
                     nxt_raw = toks[j_sp + 1][2].strip()
-                    if nxt_raw in (":", "："):
+                    if nxt_raw in (":", "：") and _is_plausible_non_canon_speaker_key(_norm_speaker_key(cand_name)):
                         matched_j = j_sp + 1
                         break
                 if matched_j >= 0:
@@ -1319,6 +1556,33 @@ def parse_yrc(yrc_text: str) -> list[dict]:
         lines.append({"start": ls, "end": le, "text": clean_text, "words": words_out})
 
     lines.sort(key=lambda x: x["start"])
+    # Deduplicate same-timestamp / staggered (<0.15s) cross-script bilingual YRC tracks (matches parse_lrc!)
+    if len(lines) >= 2:
+        yrc_dedup: list[dict] = []
+        song_has_ja_y = bool(re.search(r"[\u3040-\u30ff]", "".join(raw_body_texts))) and is_non_zh
+        song_has_ko_y = bool(re.search(r"[\uac00-\ud7af]", "".join(raw_body_texts))) and is_non_zh
+        i_yd = 0
+        while i_yd < len(lines):
+            j_yd = i_yd + 1
+            while (
+                j_yd < len(lines)
+                and abs(lines[j_yd]["start"] - lines[i_yd]["start"]) < 0.15
+                and _line_script_kind(lines[j_yd]["text"]) != _line_script_kind(lines[i_yd]["text"])
+            ):
+                j_yd += 1
+            grp_y = lines[i_yd:j_yd]
+            if len(grp_y) == 1:
+                yrc_dedup.append(grp_y[0])
+            else:
+                pick_y = _select_primary_bilingual_idx(
+                    [g["text"] for g in grp_y],
+                    is_ja=song_has_ja_y,
+                    is_ko=song_has_ko_y,
+                    is_zh=(not is_non_zh),
+                )
+                yrc_dedup.append(grp_y[pick_y])
+            i_yd = j_yd
+        lines = yrc_dedup
     # Drop opening [00:00.00] "Title - Artist" / "Artist《Title》" header line common in NetEase YRC/LRC files
     if lines and lines[0]["start"] <= 0.5 and (
         _OPENING_TITLE_ARTIST_RE.match(lines[0]["text"]) or re.search(r"\s[-—–]\s", lines[0]["text"])
@@ -1352,27 +1616,42 @@ CANTONESE_MARKERS_RE = re.compile(r"[嘅唔係喺咗啲冇佢咁哋睇諗嗰乜�
 
 
 def detect_lyrics_language(lines: list[str], sub_lang: str = "") -> str:
-    """Detect lyrics language over non-whitespace/non-punctuation script ratios (correctly handles mixed K-pop/J-pop/EN
-    and distinguishes Cantonese 'yue' from Mandarin 'zh' when markers or subtitle metadata exist).
+    """Detect lyrics language over non-whitespace/non-punctuation script ratios (correctly handles CJK, Japanese,
+    Korean, Cyrillic, Thai, Arabic, Devanagari, Cantonese 'yue', and explicit Latin sub_lang ISO codes!).
     """
     joined = re.sub(r"[\s\W_]+", "", "".join(lines or ""))
+    sl = (sub_lang or "").strip().lower().split("-")[0].split("_")[0]
     if not joined:
-        return "zh"
-    cjk = len(re.findall(r"[\u4e00-\u9fff]", joined))
+        return sl if sl in ("zh", "yue", "ja", "ko", "en", "es", "fr", "de", "it", "pt", "vi", "id", "ru", "uk", "th", "ar", "hi") else "zh"
+    cjk = len(re.findall(r"[\u4e00-\u9fff\U00020000-\U0002FA1F]", joined))
     jp = len(re.findall(r"[\u3040-\u30ff]", joined))
     ko = len(re.findall(r"[\uac00-\ud7af]", joined))
+    cyr = len(re.findall(r"[\u0400-\u04FF]", joined))
+    thai = len(re.findall(r"[\u0E00-\u0E7F]", joined))
+    arab = len(re.findall(r"[\u0600-\u06FF]", joined))
+    deva = len(re.findall(r"[\u0900-\u097F]", joined))
     total = max(1, len(joined))
     if jp / total >= 0.03:
         return "ja"
     if ko / total >= 0.05:
         return "ko"
+    if cyr / total >= 0.15:
+        return sl if sl in ("ru", "uk", "bg", "sr") else "ru"
+    if thai / total >= 0.15:
+        return "th"
+    if arab / total >= 0.15:
+        return sl if sl in ("ar", "fa", "ur") else "ar"
+    if deva / total >= 0.15:
+        return "hi"
     if cjk / total >= 0.22:
-        sl = (sub_lang or "").lower()
-        if sl.startswith("yue") or "hk" in sl:
+        sl_full = (sub_lang or "").lower()
+        if sl_full.startswith("yue") or "hk" in sl_full:
             return "yue"
         if len(CANTONESE_MARKERS_RE.findall(joined)) >= 2:
             return "yue"
         return "zh"
+    if sl and sl not in ("zh", "yue", "ja", "ko", "cmn"):
+        return sl
     return "en"
 
 
@@ -1384,11 +1663,14 @@ def _lyric_similarity(a: str, b: str) -> float:
     na, nb = _norm_lyrics_cmp(a), _norm_lyrics_cmp(b)
     if not na or not nb:
         return 0.0
-    # Use word-level comparison for space-delimited Latin/Korean text so 26-letter alphabet overlap never inflates English scores!
-    is_cjk = bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff]", a or "")) or bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff]", b or ""))
+    # Use Unicode word-level comparison for space-delimited Latin/Accented/Korean/Cyrillic/Arabic text so
+    # small-alphabet overlap never inflates English/European scores while preserving accented & non-ASCII words!
+    is_cjk = bool(re.search(r"[\u4e00-\u9fff\U00020000-\U0002FA1F\u3040-\u30ff\u0E00-\u0E7F]", a or "")) or bool(
+        re.search(r"[\u4e00-\u9fff\U00020000-\U0002FA1F\u3040-\u30ff\u0E00-\u0E7F]", b or "")
+    )
     if not is_cjk:
-        wa = re.findall(r"[a-z0-9'\uac00-\ud7af]+", (a or "").lower())
-        wb = re.findall(r"[a-z0-9'\uac00-\ud7af]+", (b or "").lower())
+        wa = re.findall(r"[a-z0-9'\u00c0-\u024f\u1e00-\u1eff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0900-\u097f]+", (a or "").lower())
+        wb = re.findall(r"[a-z0-9'\u00c0-\u024f\u1e00-\u1eff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0900-\u097f]+", (b or "").lower())
         if wa and wb:
             sm_w = SequenceMatcher(None, wa, wb).ratio()
             sa_w, sb_w = set(wa), set(wb)
@@ -1403,12 +1685,12 @@ def _lyric_similarity(a: str, b: str) -> float:
 
 
 def _even_words_for_line(text: str, start_s: float, end_s: float) -> list[dict]:
-    """Generate clean token timestamps across Chinese (Mandarin & Cantonese 'yue'), Japanese, Korean, English,
-    and mixed-script lines (splits CJK/Kana per character while preserving Latin/Hangul words intact!).
+    """Generate clean token timestamps across Chinese (Mandarin & Cantonese 'yue', incl. Ext-B & Bopomofo),
+    Japanese, Korean, Accented Latin, Cyrillic, Thai, Arabic, Devanagari, and mixed-script lines.
     """
     lang = detect_lyrics_language([text])
     if lang in ("zh", "yue", "ja"):
-        tokens = re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\u3400-\u4dbf]|[A-Za-z0-9']+|[\uac00-\ud7af]+", text or "")
+        tokens = _CTC_TOKEN_RE.findall(text or "")
     else:
         tokens = (text or "").split()
     if not tokens:
@@ -1427,19 +1709,51 @@ def _even_words_for_line(text: str, start_s: float, end_s: float) -> list[dict]:
 
 
 _CTC_TOKEN_RE = re.compile(
-    r"[\u3040-\u30ff][\u3041\u3043\u3045\u3047\u3049\u3083\u3085\u3087\u30a1\u30a3\u30a5\u30a7\u30a9\u30e3\u30e5\u30e7\u30fc]*"
-    r"|[\u4e00-\u9fff\u3400-\u4dbf]"
-    r"|[A-Za-z0-9']+"
+    r"[\u3040-\u30ff][\u3041\u3043\u3045\u3047\u3049\u3083\u3085\u3087\u3063\u30a1\u30a3\u30a5\u30a7\u30a9\u30e3\u30e5\u30e7\u30c3\u30fc]*"
+    r"|[\u4e00-\u9fff\u3400-\u4dbf\U00020000-\U0002FA1F]"
+    r"|[\u3105-\u312F]+"
+    r"|[A-Za-z0-9'\u00C0-\u024F\u1E00-\u1EFF]+"
     r"|[\uac00-\ud7af]+"
+    r"|[\u0400-\u04FF]+"
+    r"|[\u0E00-\u0E7F]+"
+    r"|[\u0600-\u06FF]+"
+    r"|[\u0900-\u097F]+"
+    r"|[\u0370-\u03FF]+"
+    r"|[\u0590-\u05FF]+"
 )
 
 
-def _tokenize_line_for_ctc(text: str) -> list[str]:
-    """Tokenize a lyric line into alignable KTV units (per Hanzi/Kana-mora, per Latin/Hangul word).
-    Automatically skips unsung leading & inline duet speaker labels (e.g. '男：', '女：', '合：', '（男：', 'Chorus:')
+def _strip_verified_speaker_tags(text: str, valid_speaker_keys: Optional[set[str]] = None) -> str:
+    """Strip ONLY verified speaker tags (never solo narrative colons like '他說：你別走' or 'Baby: come back'!)."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    sp_st = _extract_standalone_speaker_prefix(s)
+    if sp_st:
+        k_st = _norm_speaker_key(sp_st)
+        if _is_plausible_non_canon_speaker_key(k_st) and (valid_speaker_keys is None or k_st in valid_speaker_keys):
+            return ""
+    matches = _iter_duet_spk_matches(s)
+    if not matches:
+        return s
+    parts: list[str] = []
+    cur = 0
+    for ms, me, lbl in matches:
+        k = _norm_speaker_key(lbl)
+        if valid_speaker_keys is not None and k not in valid_speaker_keys:
+            continue
+        parts.append(s[cur:ms])
+        cur = me
+    parts.append(s[cur:])
+    return "".join(parts)
+
+
+def _tokenize_line_for_ctc(text: str, valid_speaker_keys: Optional[set[str]] = None) -> list[str]:
+    """Tokenize a lyric line into alignable KTV units (per Hanzi/Kana-mora, per Unicode Latin/Hangul/Cyrillic word).
+    Skips ONLY verified unsung duet speaker labels (preserving solo narrative colons like '他說：' / 'Baby:')
     and unsung language/vocal annotations (e.g. '（國）', '（粵）', '(國/粵)', '(Cantonese)').
     """
-    body = INLINE_SPEAKER_TAG_RE.sub("", text or "")
+    body = _strip_verified_speaker_tags(text or "", valid_speaker_keys=valid_speaker_keys)
     if any(b in body for b in "[【(（"):
         body = _LANG_OR_VOCAL_TAG_RE.sub(" ", body)
     return _CTC_TOKEN_RE.findall(body)

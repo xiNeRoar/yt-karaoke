@@ -570,6 +570,8 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
     }
     if is_admin:
         out["cache_dir"] = str(manager.cache_dir)
+    if WORKER_SECRET and secrets.compare_digest(request.headers.get("x-worker-secret") or "", WORKER_SECRET):
+        out["recent_lyrics_updates"] = manager.recent_lyrics_updates()
     return out
 
 

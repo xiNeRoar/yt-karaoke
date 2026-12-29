@@ -260,7 +260,8 @@ class GoogleDriveStorage:
         exe = self.refresh_binary()
         if not exe or not local_file.exists():
             return False
-        remote_file = f"{self._remote_base(video_id, mode)}/{remote_name or local_file.name}"
+        eff_name = remote_name or local_file.name
+        remote_file = f"{self._remote_base(video_id, mode)}/{eff_name}"
         res = subprocess.run(
             [
                 exe, "copyto", str(local_file), remote_file,
@@ -274,7 +275,20 @@ class GoogleDriveStorage:
             timeout=150,
             creationflags=CREATE_NO_WINDOW,
         )
-        return res.returncode == 0
+        ok = (res.returncode == 0)
+        if ok and eff_name == "lyrics.json":
+            # Stamp lyrics_updated_at in catalog so NAS Gateway automatically evicts stale _lyrics_ram!
+            key = f"{video_id}__{mode}"
+            stamped = False
+            with self._lock:
+                ent = self._index.get(key)
+                if isinstance(ent, dict):
+                    ent["lyrics_updated_at"] = time.time()
+                    self._save_index()
+                    stamped = True
+            if stamped:
+                self.push_catalog_async()
+        return ok
 
     def read_json(self, video_id: str, mode: str, filename: str) -> Optional[dict]:
         exe = self.refresh_binary()

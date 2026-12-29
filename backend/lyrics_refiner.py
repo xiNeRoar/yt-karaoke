@@ -104,11 +104,12 @@ def compute_lyrics_quality_score(
 def classify_initial_lyrics_quality(source: str, metrics: dict) -> str:
     """Assign initial state machine label ('verified' | 'official' | 'refined' | 'draft').
 
+    Strict Provenance Invariant (P0-1):
     - 'verified': human/admin ground-truth text locked via override (immutable).
     - 'refined': produced by full-song Gemini Free-Tier or Pillar-2 multi-model refiner.
-    - 'official': human-authored official lyrics with healthy acoustic CTC verification.
-    - 'draft': single-pass free ASR (FireRed2 / Qwen3 / Whisper) OR low-confidence alignment
-      eligible for idle background Pillar-2 refinement.
+    - 'official': ALL human-authored / official lyrics (NetEase YRC, LRC, Human CC, CTC Forced Align,
+      Live Align, Phrase Rescue, Instrumental) — NEVER classified as 'draft' and NEVER overwritten by free ASR!
+    - 'draft': strictly single-pass free ASR ('firered2_*', 'qwen3_*', 'whisper_*') eligible for Pillar-2 refinement.
     """
     src = (source or "").strip().lower()
     if src.startswith("verified"):
@@ -121,13 +122,6 @@ def classify_initial_lyrics_quality(source: str, metrics: dict) -> str:
     )
     if is_free_asr:
         return "draft"
-    # Official / YRC / LRC / Human CC / Phrase Rescue
-    if src == "netease_yrc_verified":
-        return "official"
-    # If CTC confidence is present and very low (<0.18), mark draft so idle refiner can double-check
-    ctc_med = float(metrics.get("ctc_median") or 0.0)
-    if ctc_med > 0.0 and ctc_med < 0.18:
-        return "draft"
     return "official"
 
 
@@ -136,7 +130,7 @@ def should_accept_refinement(
     new_metrics: dict,
     refinement_kind: str = "ensemble",
 ) -> tuple[bool, str]:
-    """Strict Pareto monotonicity gate: NEVER accept a refinement that degrades acoustic alignment!"""
+    """True Pareto Monotonicity Gate: NEVER accept a refinement that regresses score, CTC, or vocal coverage!"""
     if int(new_metrics.get("line_count") or 0) < 4:
         return False, "too_few_lines"
 
@@ -147,23 +141,22 @@ def should_accept_refinement(
     old_ctc = float(old_metrics.get("ctc_median") or 0.0)
     new_ctc = float(new_metrics.get("ctc_median") or 0.0)
 
-    # Never accept a refinement that drops active vocal coverage by >6%
-    if old_cov > 0.20 and new_cov < old_cov - 0.06:
+    # Never accept a refinement that drops active vocal coverage by >2% (was 6%)
+    if old_cov > 0.20 and new_cov < old_cov - 0.02:
         return False, f"coverage_drop({old_cov:.3f}->{new_cov:.3f})"
 
     if refinement_kind == "gemini":
-        # Full-song multimodal Gemini transcript: require solid acoustic verification (no hallucinations/refusals)
-        if new_ctc >= max(0.16, old_ctc - 0.04) and new_sc >= old_sc - 0.03:
+        # Full-song multimodal Gemini transcript: require solid acoustic verification & non-regressing score
+        if new_ctc >= max(0.16, old_ctc) and new_sc >= old_sc + 0.01:
             return True, f"gemini_verified(score {old_sc:.3f}->{new_sc:.3f}, ctc {old_ctc:.3f}->{new_ctc:.3f})"
         return False, f"gemini_acoustic_reject(ctc {old_ctc:.3f}->{new_ctc:.3f}, score {old_sc:.3f}->{new_sc:.3f})"
 
-    # Local dual-model ensemble + cross-chorus self-voting: require non-regressing acoustic score
-    # AND strict minimum CTC floor so wrong-language gibberish (e.g. Chinese ASR on JP audio, ctc~0.08)
-    # can NEVER overwrite an existing draft whose legacy file lacked a stored ctc_median!
-    min_ctc = 0.14 if old_ctc <= 0.0 else max(0.11, old_ctc - 0.02)
+    # Local dual-model ensemble + cross-chorus self-voting: require strict positive acoustic gain
+    # AND strict minimum CTC floor so wrong-language gibberish or regressions NEVER overwrite existing lyrics!
+    min_ctc = 0.14 if old_ctc <= 0.0 else max(0.14, old_ctc)
     if new_ctc < min_ctc:
         return False, f"ensemble_low_ctc(ctc {old_ctc:.3f}->{new_ctc:.3f} < {min_ctc:.2f})"
-    if new_sc >= old_sc - 0.015:
+    if new_sc > old_sc + 0.015:
         return True, f"ensemble_improved(score {old_sc:.3f}->{new_sc:.3f}, ctc {old_ctc:.3f}->{new_ctc:.3f})"
     return False, f"ensemble_no_gain(score {old_sc:.3f}->{new_sc:.3f}, ctc {old_ctc:.3f}->{new_ctc:.3f})"
 
@@ -412,12 +405,13 @@ def apply_cross_chorus_self_voting(
                     new_norm_list[pos] = consensus_chars[pos]
                     diffs += 1
             if 0 < diffs <= max(2, int(n_ch * 0.25)):
-                # Rebuild text preserving any original spaces in `raw`
+                # Rebuild text preserving original spaces AND original ASCII casing on unchanged positions!
                 rebuilt = []
                 ci = 0
                 for ch in to_hk_traditional(raw):
                     if re.match(r"[\u4e00-\u9fffA-Za-z0-9]", ch) and ci < len(new_norm_list):
-                        rebuilt.append(new_norm_list[ci])
+                        rep_ch = new_norm_list[ci]
+                        rebuilt.append(ch if rep_ch == ch.lower() else rep_ch)
                         ci += 1
                     else:
                         rebuilt.append(ch)

@@ -1051,21 +1051,264 @@ def _trim_and_split_interlude_spanning_lines(
     return out
 
 
+def _is_pure_instrumental_audio(
+    db_profile: np.ndarray,
+    step_sec: float,
+) -> tuple[bool, dict]:
+    """Acoustic pure-instrumental / no-singing-vocal detector (eliminates 90-line 0.15s forced-alignment
+    collapse on guitar-backing / karaoke / off-vocal tracks like TSoyXHCvoVU!).
+    """
+    if db_profile is None or len(db_profile) < int(15.0 / max(0.01, step_sec)):
+        return False, {"reason": "short_audio"}
+    p90 = float(np.percentile(db_profile, 90))
+    p95 = float(np.percentile(db_profile, 95))
+    p99 = float(np.percentile(db_profile, 99))
+    thr = max(_adaptive_vocal_threshold_db(db_profile, margin_db=1.0), -46.0)
+    active_sec = float(np.sum(db_profile > thr)) * step_sec
+    dur_sec = len(db_profile) * step_sec
+    is_inst = (p95 < -46.0) or (active_sec < 6.0 and p99 < -38.0)
+    return is_inst, {
+        "dur": round(dur_sec, 1),
+        "p90": round(p90, 1),
+        "p95": round(p95, 1),
+        "p99": round(p99, 1),
+        "active_sec": round(active_sec, 2),
+    }
+
+
+def _estimate_fft_vocal_shift(
+    synced_lines: list[dict],
+    audio_dur: float,
+    db20: np.ndarray,
+    active20: np.ndarray,
+    max_shift_sec: float = 25.0,
+    use_words: bool = True,
+) -> Optional[float]:
+    """Vectorized 20ms FFT vocal-mask cross-correlation shift estimator shared by Tier-0 YRC & Layer-2 LRC.
+    Immune to spoken intros, count-ins, and breath blips that break single-point `first_onset - lrc[0].start`!
+    """
+    n_db20 = len(db20)
+    if not synced_lines or n_db20 < 250 or int(np.sum(active20)) < int(8.0 / 0.02):
+        return None
+    max_end = max(float(ln["end"]) for ln in synced_lines)
+    n_mask = max(1, int(np.ceil(max_end / 0.02)) + 2)
+    lyr_mask = np.zeros(n_mask, dtype=np.float32)
+    for ln in synced_lines:
+        ws = (ln.get("words") or []) if use_words else []
+        if ws:
+            for w in ws:
+                f0 = max(0, int(float(w["start"]) / 0.02))
+                f1 = min(n_mask, max(f0 + 1, int(np.ceil(float(w["end"]) / 0.02))))
+                lyr_mask[f0:f1] = 1.0
+        else:
+            f0 = max(0, int(float(ln["start"]) / 0.02))
+            f1 = min(n_mask, max(f0 + 1, int(np.ceil(float(ln["end"]) / 0.02))))
+            lyr_mask[f0:f1] = 1.0
+    if float(np.sum(lyr_mask)) < int(6.0 / 0.02):
+        return None
+    max_shift_frames = int(round(max_shift_sec / 0.02))
+    n_fft = 1 << int(np.ceil(np.log2(n_db20 + n_mask + 1)))
+    fa = np.fft.rfft(active20.astype(np.float32), n=n_fft)
+    fy = np.fft.rfft(lyr_mask, n=n_fft)
+    corr = np.fft.irfft(fa * np.conj(fy), n=n_fft)
+    first_s = float(synced_lines[0]["start"])
+    last_e = float(synced_lines[-1]["end"])
+    k_lo = max(-max_shift_frames, int(np.floor((-first_s - 0.5) / 0.02)))
+    k_hi = min(max_shift_frames, int(np.ceil((audio_dur - last_e + 1.5) / 0.02)))
+    if k_lo > k_hi:
+        return None
+    ks = np.arange(k_lo, k_hi + 1, dtype=np.int64)
+    hits = corr[ks % n_fft]
+    best_idx = int(np.argmax(hits))
+    best_k = int(ks[best_idx])
+    best_hit = float(hits[best_idx])
+    if k_lo <= 0 <= k_hi and abs(best_k) <= 3:
+        hit_zero = float(corr[0])
+        if hit_zero >= best_hit * 0.985:
+            best_k = 0
+    return round(best_k * 0.02, 3)
+
+
+def _load_mms_fa_model(device_mode: str = "auto"):
+    """Load torchaudio MMS_FA acoustic model safely (GPU with CPU fallback). Caller MUST delete model & call _release_torch_vram()."""
+    _apply_cpu_thread_limits()
+    import torch
+    import torchaudio
+
+    bundle = torchaudio.pipelines.MMS_FA
+    dictionary = bundle.get_dict()
+    labels = bundle.get_labels()
+    free_mb = query_free_vram_mb()
+    use_cuda = (device_mode != "cpu") and torch.cuda.is_available() and (device_mode == "gpu" or free_mb >= 1200)
+    dev = "cuda" if use_cuda else "cpu"
+    try:
+        model = bundle.get_model(with_star=True).to(dev).eval()
+    except Exception:
+        if dev == "cuda":
+            dev = "cpu"
+            _release_torch_vram()
+            model = bundle.get_model(with_star=True).to("cpu").eval()
+        else:
+            raise
+    return model, dictionary, labels, dev
+
+
+def _score_text_with_mms_ctc(
+    audio_16k: np.ndarray,
+    spans_spec: list[tuple[float, float, str]],
+    device_mode: str = "auto",
+    lang_hint: str = "",
+) -> Optional[float]:
+    """Fast (~0.15-0.30s) MMS_FA phonetic mean score over 1..3 audio slices for symmetric Arbiter & YRC verification."""
+    if audio_16k is None or len(audio_16k) < 16000 or not spans_spec:
+        return None
+    model = None
+    try:
+        import torch
+        import torchaudio.functional as F_ta
+        model, dictionary, _labels, dev = _load_mms_fa_model(device_mode)
+        valid_chars = set(dictionary.keys()) - {"-", "|", "*"}
+        star_id = dictionary.get("*", 0)
+        audio_dur = len(audio_16k) / 16000.0
+        scores_out: list[float] = []
+        for s_t, e_t, text_s in spans_spec:
+            s_c = max(0.0, float(s_t))
+            e_c = min(audio_dur, float(e_t))
+            if e_c - s_c < 1.2 or e_c - s_c > 32.0 or not (text_s or "").strip():
+                continue
+            pcm = np.ascontiguousarray(audio_16k[int(s_c * 16000) : int(e_c * 16000)], dtype=np.float32)
+            if len(pcm) < 16000 or float(np.max(np.abs(pcm))) < 1e-4:
+                continue
+            is_ja_s = (lang_hint == "ja") or bool(re.search(r"[\u3040-\u30ff]", text_s))
+            pairs = _tokenize_and_romanize_line_for_ctc(text_s, valid_chars, is_ja=is_ja_s, lang_hint=lang_hint)
+            tok_ids: list[int] = []
+            for _d, rom in pairs:
+                ids = [dictionary.get(ch, star_id) for ch in rom if ch in dictionary] or [star_id]
+                tok_ids.extend(ids)
+            if len(tok_ids) < 6:
+                continue
+            wf = torch.from_numpy(pcm).unsqueeze(0).to(dev)
+            with torch.inference_mode():
+                em, _ = model(wf)
+                logp = torch.log_softmax(em, dim=-1)
+            if logp.shape[1] <= len(tok_ids) + 4:
+                continue
+            targets = torch.tensor([tok_ids], dtype=torch.int32, device=dev)
+            aln_path, aln_scores = F_ta.forced_align(logp, targets, blank=0)
+            spans = F_ta.merge_tokens(aln_path[0].cpu(), aln_scores[0].exp().cpu())
+            if len(spans) == len(tok_ids):
+                scores_out.append(float(np.mean([float(sp.score) for sp in spans])))
+        return float(np.mean(scores_out)) if scores_out else None
+    except Exception:
+        return None
+    finally:
+        if model is not None:
+            del model
+        _release_torch_vram()
+
+
+def _verify_yrc_phonetic_and_drift(
+    yrc_lines: list[dict],
+    best_shift: float,
+    audio_16k: np.ndarray,
+    device_mode: str = "auto",
+) -> tuple[bool, dict]:
+    """Lightweight 2-slice (~0.25s) MMS_FA phoneme & tempo-drift sanity check for Tier-0 NetEase YRC.
+    Catches wrong-language siblings, unmarked parodies, censored mismatches, and 2-3% sped-up copyright-evasion
+    uploads that fool purely RMS-envelope gates! Gracefully skips (fails open) only if MMS_FA is unavailable.
+    """
+    if len(yrc_lines) < 10 or len(audio_16k) < 16000 * 20:
+        return True, {"reason": "short_skip"}
+    model = None
+    try:
+        import torch
+        import torchaudio.functional as F_ta
+        model, dictionary, _labels, dev = _load_mms_fa_model(device_mode)
+    except Exception:
+        return True, {"reason": "mms_unavailable"}
+
+    try:
+        audio_dur = len(audio_16k) / 16000.0
+        valid_chars = set(dictionary.keys()) - {"-", "|", "*"}
+        star_id = dictionary.get("*", 0)
+        lang_h_y = detect_lyrics_language([ln.get("text", "") for ln in yrc_lines])
+        is_ja_y = (lang_h_y == "ja")
+        song_spk_keys = _collect_song_speaker_keys(yrc_lines)
+
+        n_y = len(yrc_lines)
+        slices = [
+            yrc_lines[max(1, int(n_y * 0.15)) : min(n_y, max(4, int(n_y * 0.15) + 4))],
+            yrc_lines[max(1, int(n_y * 0.62)) : min(n_y, max(4, int(n_y * 0.62) + 4))],
+        ]
+        slice_scores: list[float] = []
+        slice_drifts: list[float] = []
+        for sl_lns in slices:
+            if len(sl_lns) < 2:
+                continue
+            s_t = max(0.0, float(sl_lns[0]["start"]) + best_shift - 1.5)
+            e_t = min(audio_dur, float(sl_lns[-1]["end"]) + best_shift + 1.5)
+            if e_t - s_t < 2.0 or e_t - s_t > 28.0:
+                continue
+            pcm = np.ascontiguousarray(audio_16k[int(s_t * 16000) : int(e_t * 16000)], dtype=np.float32)
+            if len(pcm) < 16000:
+                continue
+            tok_ids: list[int] = []
+            for ln in sl_lns:
+                pairs = _tokenize_and_romanize_line_for_ctc(
+                    ln.get("text", ""), valid_chars, is_ja=is_ja_y, lang_hint=lang_h_y, valid_speaker_keys=song_spk_keys
+                )
+                for _disp, rom in pairs:
+                    ids = [dictionary.get(ch, star_id) for ch in rom if ch in dictionary] or [star_id]
+                    tok_ids.extend(ids)
+            if len(tok_ids) < 8:
+                continue
+            try:
+                wf = torch.from_numpy(pcm).unsqueeze(0).to(dev)
+                with torch.inference_mode():
+                    em, _ = model(wf)
+                    logp = torch.log_softmax(em, dim=-1)
+                if logp.shape[1] < len(tok_ids) + 4:
+                    continue
+                targets = torch.tensor([tok_ids], dtype=torch.int32, device=dev)
+                aln_path, aln_scores = F_ta.forced_align(logp, targets, blank=0)
+                spans = F_ta.merge_tokens(aln_path[0].cpu(), aln_scores[0].exp().cpu())
+                if len(spans) != len(tok_ids):
+                    continue
+                sc_m = float(np.mean([float(sp.score) for sp in spans]))
+                slice_scores.append(sc_m)
+                frame_dur = (len(pcm) / 16000.0) / float(logp.shape[1])
+                ctc_first_s = s_t + float(spans[0].start) * frame_dur
+                yrc_first_s = float(sl_lns[0]["start"]) + best_shift
+                slice_drifts.append(ctc_first_s - yrc_first_s)
+            except Exception:
+                continue
+
+        if not slice_scores:
+            return True, {"reason": "no_slice_eval"}
+        mean_sc = float(np.mean(slice_scores))
+        drift_delta = abs(slice_drifts[1] - slice_drifts[0]) if len(slice_drifts) >= 2 else 0.0
+        if mean_sc < 0.06:
+            return False, {"reason": "yrc_phonetic_mismatch", "mean_ctc": round(mean_sc, 4), "drift_delta": round(drift_delta, 3)}
+        if len(slice_drifts) >= 2 and drift_delta > 1.35:
+            return False, {"reason": "yrc_tempo_drift", "mean_ctc": round(mean_sc, 4), "drift_delta": round(drift_delta, 3)}
+        return True, {"reason": "ok", "mean_ctc": round(mean_sc, 4), "drift_delta": round(drift_delta, 3)}
+    finally:
+        if model is not None:
+            del model
+        _release_torch_vram()
+
+
 def _verify_and_shift_yrc_against_vocals(
     yrc_lines: list[dict],
     audio_16k: np.ndarray,
     db_profile: np.ndarray,
     step_sec: float,
     first_onset: float,
+    device_mode: str = "auto",
 ) -> Optional[list[dict]]:
     """Tier 0 Acoustic Gate for Commercial Word-Level NetEase YRC:
     1. Estimates optimal global MV intro shift across [-25s, +25s] at 20ms resolution via FFT vocal-mask correlation.
-    2. Enforces 4 strict acoustic version gates:
-       - Gate 1: abs(shift) <= 25.0s
-       - Gate 2: uncovered vocal tail < 10.0s (rejects multi-song medleys / encores)
-       - Gate 3: abs(audio_vocal_span - yrc_span) <= 5.0s (rejects Story MVs / abridged edits)
-       - Gate 4: active_vocal_hit_ratio >= 0.85 AND yrc_word_in_vocal_ratio >= 0.85
-                 (plus both halves >= 0.78 to reject mid-song MV dialogue breaks!)
+    2. Enforces 5 strict acoustic version gates + lightweight 2-slice MMS_FA phoneme & tempo-drift sanity check!
     Returns shifted word-timed lines ONLY if all gates pass; otherwise returns None to fall back cleanly to CTC.
     """
     if not yrc_lines or len(yrc_lines) < 6 or len(audio_16k) < 16000 * 5:
@@ -1079,53 +1322,14 @@ def _verify_and_shift_yrc_against_vocals(
     if n_db20 < 250:
         return None
 
-    # Build 20ms active-vocal mask & YRC word-active mask for exact global FFT cross-correlation
+    # Build 20ms active-vocal mask & estimate exact global FFT shift
     thr20 = _adaptive_vocal_threshold_db(db20, margin_db=0.0)
     active20 = db20 > thr20
-    if int(np.sum(active20)) < int(10.0 / 0.02):
+    best_shift = _estimate_fft_vocal_shift(yrc_lines, audio_dur, db20, active20, max_shift_sec=25.0, use_words=True)
+    if best_shift is None:
         return None
-
-    yrc_max_end = max(float(ln["end"]) for ln in yrc_lines)
-    n_yrc = max(1, int(np.ceil(yrc_max_end / 0.02)) + 2)
-    yrc_mask = np.zeros(n_yrc, dtype=np.float32)
-    for ln in yrc_lines:
-        for w in (ln.get("words") or []):
-            f0 = max(0, int(float(w["start"]) / 0.02))
-            f1 = min(n_yrc, max(f0 + 1, int(np.ceil(float(w["end"]) / 0.02))))
-            yrc_mask[f0:f1] = 1.0
-    total_yrc_frames = float(np.sum(yrc_mask))
-    if total_yrc_frames < int(8.0 / 0.02):
-        return None
-
-    # Vectorized FFT cross-correlation: corr[k] = sum_t active20[t] * yrc_mask[t - k]
-    max_shift_frames = int(round(25.0 / 0.02))
-    n_fft = 1 << int(np.ceil(np.log2(n_db20 + n_yrc + 1)))
-    fa = np.fft.rfft(active20.astype(np.float32), n=n_fft)
-    fy = np.fft.rfft(yrc_mask, n=n_fft)
-    corr = np.fft.irfft(fa * np.conj(fy), n=n_fft)
-
     yrc_first_s = float(yrc_lines[0]["start"])
     yrc_last_e = float(yrc_lines[-1]["end"])
-    best_k = 0
-    best_hit = -1.0
-    k_lo = max(-max_shift_frames, int(np.floor((-yrc_first_s - 0.5) / 0.02)))
-    k_hi = min(max_shift_frames, int(np.ceil((audio_dur - yrc_last_e + 1.5) / 0.02)))
-    if k_lo > k_hi:
-        return None
-
-    ks = np.arange(k_lo, k_hi + 1, dtype=np.int64)
-    hits = corr[ks % n_fft]
-    best_idx = int(np.argmax(hits))
-    best_k = int(ks[best_idx])
-    best_hit = float(hits[best_idx])
-
-    # Avoid tiny jitter when studio audio is already 0ms-aligned
-    if k_lo <= 0 <= k_hi and abs(best_k) <= 3:
-        hit_zero = float(corr[0])
-        if hit_zero >= best_hit * 0.985:
-            best_k = 0
-
-    best_shift = round(best_k * 0.02, 3)
     # Gate 1: Shift bound
     if abs(best_shift) > 25.0:
         return None
@@ -1144,8 +1348,22 @@ def _verify_and_shift_yrc_against_vocals(
             if uncov_tail >= 10.0:
                 return None
 
-        first_active_sec = float(active_idxs[0]) * step_sec
-        last_active_sec = float(active_idxs[-1]) * step_sec
+        # Symmetric >=4/6 sustained-frame filter on head & tail (matches Layer-2 LRC so a 0.1s drum/breath blip
+        # at the outro NEVER falsely rejects a genuine studio YRC!)
+        first_active_idx = int(active_idxs[0])
+        for cand_i in range(int(active_idxs[0]), len(active_mask)):
+            w1 = min(len(active_mask), cand_i + 6)
+            if active_mask[cand_i] and int(np.sum(active_mask[cand_i:w1])) >= 4:
+                first_active_idx = cand_i
+                break
+        last_active_idx = int(active_idxs[-1])
+        for cand_i in range(int(active_idxs[-1]), -1, -1):
+            w0 = max(0, cand_i - 5)
+            if active_mask[cand_i] and int(np.sum(active_mask[w0 : cand_i + 1])) >= 4:
+                last_active_idx = cand_i
+                break
+        first_active_sec = float(first_active_idx) * step_sec
+        last_active_sec = float(last_active_idx) * step_sec
         audio_vocal_span = max(0.0, last_active_sec - first_active_sec)
         yrc_span = max(0.0, yrc_last_e - yrc_first_s)
         if abs(audio_vocal_span - yrc_span) > 5.0:
@@ -1213,7 +1431,18 @@ def _verify_and_shift_yrc_against_vocals(
         )
         return None
 
-    # All 5 strict gates PASSED -> emit shifted studio word-level YRC (clean HK KTV speaker roles)!
+    # Gate 6: Lightweight 2-slice MMS_FA phoneme & tempo-drift sanity check (blocks wrong-language siblings,
+    # unmarked parodies, and 2-3% sped-up copyright-evasion uploads that fool pure RMS-envelope gates!)
+    ph_ok, ph_st = _verify_yrc_phonetic_and_drift(yrc_lines, best_shift, audio_16k, device_mode=device_mode)
+    if not ph_ok:
+        print(
+            f"[Lyrics] NetEase YRC rejected by Gate 6 phonetic/tempo check (shift={best_shift:+.2f}s, stats={ph_st})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+    # All 6 strict gates PASSED -> emit shifted studio word-level YRC (clean HK KTV speaker roles)!
     out_lines: list[dict] = []
     for ln in yrc_lines:
         ns = round(max(0.0, float(ln["start"]) + best_shift), 2)
@@ -1495,22 +1724,32 @@ def _track_matches_title(
                 ):
                     return 1.18
             return 0.0
+        def _only_inside_tour_paren(word_pat: str) -> bool:
+            no_tour_paren = re.sub(
+                r"[\(\[（【][^()\[\]（）【】]*(?:tour|concert|live|album|edition|ost|ver\.?|version|演唱會|巡迴|巡回|專輯|专辑)[^()\[\]（）【】]*[\)\]）】]",
+                " ",
+                yt_title_clean or "",
+                flags=re.IGNORECASE,
+            ).lower()
+            return not bool(re.search(rf"(?<![a-z0-9]){re.escape(word_pat)}(?![a-z0-9])", no_tour_paren))
+
         if is_pure_latin_num and len(v_norm) <= 6:
-            # Short Latin/numeric titles (505, 1874, 2002, Hello, One) MUST match on word boundaries;
-            # when artist does NOT match, a single English word MUST match a complete title segment
-            # (blocks random 'Chill' matching 'CHILL CLUB' or 'Inhale' matching '抽 Inhale', while keeping covers like 'Singer - Hello'!).
+            # Short Latin/numeric titles (505, 1874, 2002, Hello, One, Bad) MUST match on word boundaries;
+            # when artist does NOT match, a single English word MUST match a complete title segment;
+            # even when artist matches, NEVER match a single word buried ONLY inside a tour/concert parenthetical!
             if v_words and re.search(rf"(?<![a-z0-9]){re.escape(v_words)}(?![a-z0-9])", y_words_lower):
                 word_cnt = len(v_words.split())
-                if word_cnt == 1 and not artist_matched and v_words not in y_seg_norms:
-                    return 0.0
+                if word_cnt == 1 and v_words not in y_seg_norms:
+                    if not artist_matched or _only_inside_tour_paren(v_words):
+                        return 0.0
                 return 1.15 + min(0.35, (word_cnt - 1) * 0.15 + (0.12 if len(v_norm) >= 4 else 0.0))
             return 0.0
         if len(v_norm) >= 2 and v_norm in y_norm:
             if has_cjk_v:
                 cjk_len = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", v_norm))
-                # Symmetric 2-char CJK boundary guard when artist does NOT match (prevents 2-char words buried inside
-                # long prose titles like '節目訪談揭露最深秘密' from hijacking random songs named '秘密' / '訪談'!).
-                if cjk_len == 2 and len(v_norm) == 2 and not artist_matched:
+                # Universal 2-char CJK boundary guard (applied EVEN when artist_matched=True so a same-artist song
+                # like '晴天' inside '周杰倫 - 雨夜晴天' or '聖所' inside '林俊傑《新歌》聖所世界巡迴演唱會' NEVER hijacks!)
+                if cjk_len == 2 and len(v_norm) == 2:
                     is_delimited_2cjk = bool(
                         re.search(
                             rf"(?:^|[\s《》「」『』【】\[\]()（）［］\-—–/|｜'\"‘’・:：,，、]){re.escape(v_norm)}(?:$|[\s《》「」『』【】\[\]()（）［］\-—–/|｜'\"‘’・:：,，、])",
@@ -1518,17 +1757,16 @@ def _track_matches_title(
                         )
                     )
                     if not is_delimited_2cjk:
-                        # Reject if buried inside a >=5-char CJK run rather than an isolated short title clause
                         for cjk_run in re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", y_simp):
-                            if v_norm in cjk_run and len(cjk_run) >= 5:
+                            if v_norm in cjk_run and len(cjk_run) >= (4 if artist_matched else 5):
                                 return 0.0
                 return 1.20 + min(0.55, cjk_len * 0.11)
             word_cnt = max(1, len(v_words.split()))
-            # Word-boundary & complete-segment guard for single English words without artist match
+            # Word-boundary & complete-segment guard for single English words (also blocks tour-parenthetical hijack!)
             if word_cnt == 1 and v_words:
                 if not re.search(rf"(?<![a-z0-9]){re.escape(v_words)}(?![a-z0-9])", y_words_lower):
                     return 0.0
-                if not artist_matched and v_words not in y_seg_norms:
+                if v_words not in y_seg_norms and (not artist_matched or _only_inside_tour_paren(v_words)):
                     return 0.0
             return 1.15 + min(0.55, word_cnt * 0.14)
 
@@ -1983,17 +2221,17 @@ def fetch_official_lyrics(
             ne_candidates.sort(key=lambda x: (round(x[0], 4), -int(x[1].get("id") or 0)), reverse=True)
             best_synced_is_yrc = False
 
-            top_ne_cands = ne_candidates[:5]
+            top_ne_cands = ne_candidates[:6]
             for ne_idx, (sc, s) in enumerate(top_ne_cands):
-                has_tied_next = (ne_idx + 1 < len(top_ne_cands)) and (top_ne_cands[ne_idx + 1][0] >= max(1.0, best_score - 0.15))
+                has_tied_next = (ne_idx + 1 < len(top_ne_cands)) and (top_ne_cands[ne_idx + 1][0] >= max(1.0, best_score - 0.30))
                 can_upgrade_lrc = (not is_live_or_alt) and (best_synced is None) and (sc >= best_score - 0.05)
                 # Allow upgrading line-only LRCLIB LRC -> NetEase word-level YRC even when LRCLIB scored slightly
                 # higher due to bilingual titles (e.g. '抽 Inhale' vs '抽'), verified by lyric-content similarity!
                 can_upgrade_yrc = (not is_live_or_alt) and (not best_synced_is_yrc) and (sc >= max(1.0, best_score * 0.65))
                 # Allow upgrading untagged LRCLIB lyrics -> duet speaker-tagged NetEase lyrics of the exact same song!
                 can_upgrade_duet = (sc >= best_score - 0.15) and bool(best_lines) and (_pool_duet_tag_count(best_lines) < 2)
-                # Also scan tied/near-tied sibling releases (e.g. Cantonese vs Mandarin same-artist/same-title!)
-                can_check_sibling = (sc >= max(1.0, best_score - 0.15))
+                # Also scan wider sibling releases within 0.30 (e.g. Cantonese vs Mandarin same-artist/same-title!)
+                can_check_sibling = (sc >= max(1.0, best_score - 0.30))
                 if sc <= best_score and not can_upgrade_lrc and not can_upgrade_yrc and not can_upgrade_duet and not can_check_sibling:
                     break
                 try:
@@ -2010,39 +2248,54 @@ def fetch_official_lyrics(
                     ne_ar_str = " / ".join((a.get("name") or "") for a in (s.get("ar") or s.get("artists") or []) if a.get("name"))
                     ne_ar_lvl = _cand_artist_level(ne_ar_str)
 
-                    # Parse LRC upfront so an untagged YRC on the SAME song (or sibling release) NEVER overrides
-                    # a speaker-tagged duet LRC ('男：'/'女：'/'合：')!
+                    # Parse LRC upfront (also support un-timestamped plain NetEase lyrics when lrc has no [mm:ss]!)
                     parsed_lrc = parse_lrc(lrc) if lrc else []
-                    ne_clean_lines = clean_lyric_lines([x["text"] for x in parsed_lrc]) if len(parsed_lrc) >= 6 else []
+                    ne_plain_lines: list[str] = []
+                    if len(parsed_lrc) >= 6:
+                        ne_clean_lines = clean_lyric_lines([x["text"] for x in parsed_lrc])
+                    elif lrc and not re.search(r"\[\d+:\d+", lrc):
+                        cand_plain = clean_lyric_lines(lrc.splitlines())
+                        if len(cand_plain) >= 6 and not any("暂无歌词" in ln or "暫無歌詞" in ln for ln in cand_plain[:3]):
+                            ne_plain_lines = cand_plain
+                            ne_clean_lines = cand_plain
+                        else:
+                            ne_clean_lines = []
+                    else:
+                        ne_clean_lines = []
                     lrc_has_duet_tags = _pool_duet_tag_count(ne_clean_lines) >= 2
+                    lrc_censor_cnt = censor_mask_score(ne_clean_lines)
+                    best_censor_cnt = censor_mask_score(best_lines)
 
                     # Tier 0: Prefer NetEase commercial word-level YRC when studio track duration matches,
-                    # UNLESS either existing best_lines or this song's own LRC carries duet tags that YRC lacks!
+                    # UNLESS YRC is censored ('***') while an uncensored source exists, OR YRC loses duet tags!
                     parsed_yrc = parse_yrc(yrc_raw) if (yrc_raw and not is_live_or_alt) else []
                     if len(parsed_yrc) >= 6 and dur_ok:
                         yrc_clean = clean_lyric_lines([x["text"] for x in parsed_yrc])
-                        if sc >= max(1.0, best_score - 0.15):
-                            _record_candidate_pool(sc, yrc_clean, parsed_yrc, f"NetEase YRC ({s.get('name') or ''})", ne_ar_lvl)
+                        yrc_censor_cnt = censor_mask_score(yrc_clean)
+                        yrc_eff_sc = sc - (0.35 if yrc_censor_cnt >= 2 else 0.0)
+                        if sc >= max(1.0, best_score - 0.30):
+                            _record_candidate_pool(yrc_eff_sc, yrc_clean, parsed_yrc, f"NetEase YRC ({s.get('name') or ''})", ne_ar_lvl)
                         yrc_has_duet_tags = _pool_duet_tag_count(yrc_clean) >= 2
                         existing_has_duet_tags = _pool_duet_tag_count(best_lines) >= 2
                         yrc_would_lose_duet_tags = (not yrc_has_duet_tags) and (lrc_has_duet_tags or existing_has_duet_tags)
+                        yrc_would_censor = (yrc_censor_cnt >= 2) and bool(best_lines) and (best_censor_cnt == 0)
                         yrc_would_truncate = (
                             (bool(best_lines) and _cand_truncates_same_song(best_lines, yrc_clean))
                             or (bool(ne_clean_lines) and _cand_truncates_same_song(ne_clean_lines, yrc_clean))
                         )
-                        if not yrc_would_lose_duet_tags and not yrc_would_truncate:
-                            if sc > best_score:
-                                best_score = sc
+                        if not yrc_would_lose_duet_tags and not yrc_would_truncate and not yrc_would_censor:
+                            if yrc_eff_sc > best_score:
+                                best_score = yrc_eff_sc
                                 best_lines = yrc_clean
                                 best_source = f"NetEase YRC ({s.get('name') or ''})"
                                 best_artist_lvl = ne_ar_lvl
                                 best_artist_matched = (ne_ar_lvl >= 0.99)
                                 best_synced = parsed_yrc
-                                best_synced_score = sc
+                                best_synced_score = yrc_eff_sc
                                 best_synced_is_yrc = True
                                 if not has_tied_next and (yrc_has_duet_tags or not _is_collab_duet_title(match_context, yt_artist, yt_channel)):
                                     break
-                            elif can_upgrade_yrc:
+                            elif can_upgrade_yrc and yrc_censor_cnt == 0:
                                 # Content guard when NetEase title scored below LRCLIB (prevents wrong-song YRC hijack!)
                                 content_ok = (
                                     (sc >= best_score - 0.05)
@@ -2058,24 +2311,26 @@ def fetch_official_lyrics(
                                     if not has_tied_next and (yrc_has_duet_tags or not _is_collab_duet_title(match_context, yt_artist, yt_channel)):
                                         break
 
-                    if len(parsed_lrc) < 6:
+                    if len(parsed_lrc) < 6 and len(ne_plain_lines) < 6:
                         continue
-                    parsed = parsed_lrc
-                    if sc >= max(1.0, best_score - 0.15):
+                    parsed = parsed_lrc if len(parsed_lrc) >= 6 else None
+                    lrc_eff_sc = sc - (0.35 if lrc_censor_cnt >= 2 else 0.0)
+                    if sc >= max(1.0, best_score - 0.30):
                         _record_candidate_pool(
-                            sc, ne_clean_lines,
-                            (parsed if (not is_live_or_alt and dur_ok) else None),
+                            lrc_eff_sc, ne_clean_lines,
+                            (parsed if (parsed is not None and not is_live_or_alt and dur_ok) else None),
                             f"NetEase ({s.get('name') or ''})",
                             ne_ar_lvl,
                         )
                     # Re-evaluate duet upgrade right here in case YRC above populated untagged best_lines!
                     can_upgrade_duet_now = (sc >= best_score - 0.15) and bool(best_lines) and (_pool_duet_tag_count(best_lines) < 2)
-                    # Clean-text tie-break: when NetEase LRC ties LRCLIB plain text, prefer balanced lyrics
-                    # with zero unbalanced cross-line parentheses (e.g. LRCLIB "(看\n全沒罪案發生)" vs clean NetEase LRC)!
                     prefer_cleaner_tie = (
-                        (sc >= best_score - 0.02)
+                        (lrc_eff_sc >= best_score - 0.02)
                         and bool(best_lines)
-                        and _unbalanced_paren_count(best_lines) > _unbalanced_paren_count(ne_clean_lines)
+                        and (
+                            _unbalanced_paren_count(best_lines) > _unbalanced_paren_count(ne_clean_lines)
+                            or (best_censor_cnt >= 2 and lrc_censor_cnt == 0)
+                        )
                     )
                     prefer_duet_upgrade = (
                         can_upgrade_duet_now
@@ -2085,28 +2340,27 @@ def fetch_official_lyrics(
                             or _lyric_similarity(" ".join(best_lines[:14]), " ".join(ne_clean_lines[:14])) >= 0.45
                         )
                     )
-                    # Never let an untagged LRC overwrite an already-duet-tagged same-song best_lines,
-                    # and never let an abridged same-song LRC overwrite a complete one (or vice versa: allow completeness upgrade)!
                     lrc_would_lose_duet_tags = (not lrc_has_duet_tags) and (_pool_duet_tag_count(best_lines) >= 2)
+                    lrc_would_censor = (lrc_censor_cnt >= 2) and bool(best_lines) and (best_censor_cnt == 0)
                     lrc_would_truncate = bool(best_lines) and _cand_truncates_same_song(best_lines, ne_clean_lines)
                     prefer_complete_upgrade = (
                         (sc >= best_score - 0.15)
                         and bool(best_lines)
                         and _cand_truncates_same_song(ne_clean_lines, best_lines)
                     )
-                    if not lrc_would_lose_duet_tags and not lrc_would_truncate and (
-                        sc > best_score or prefer_cleaner_tie or prefer_duet_upgrade or prefer_complete_upgrade
+                    if not lrc_would_lose_duet_tags and not lrc_would_truncate and not lrc_would_censor and (
+                        lrc_eff_sc > best_score or prefer_cleaner_tie or prefer_duet_upgrade or prefer_complete_upgrade
                     ):
-                        best_score = max(best_score, sc)
+                        best_score = max(best_score, lrc_eff_sc)
                         best_lines = ne_clean_lines
                         best_source = f"NetEase ({s.get('name') or ''})"
                         best_artist_lvl = ne_ar_lvl
                         best_artist_matched = (ne_ar_lvl >= 0.99)
-                        if not is_live_or_alt and dur_ok and (
-                            not best_synced_is_yrc or prefer_duet_upgrade
+                        if parsed is not None and not is_live_or_alt and dur_ok and (
+                            not best_synced_is_yrc or prefer_duet_upgrade or (best_censor_cnt >= 2 and lrc_censor_cnt == 0)
                         ):
                             best_synced = parsed
-                            best_synced_score = sc
+                            best_synced_score = lrc_eff_sc
                             best_synced_is_yrc = False
                         elif best_synced_score < best_score - 0.05 or (
                             prefer_duet_upgrade
@@ -2116,12 +2370,11 @@ def fetch_official_lyrics(
                             best_synced = None
                             best_synced_score = 0.0
                             best_synced_is_yrc = False
-                        # Continue scanning sibling NetEase releases (single vs album / Cantonese vs Mandarin!) if tied!
                         if (not has_tied_next) and (is_live_or_alt or best_synced_is_yrc):
                             break
-                    elif not lrc_would_lose_duet_tags and can_upgrade_lrc and dur_ok:
+                    elif parsed is not None and not lrc_would_lose_duet_tags and not lrc_would_censor and can_upgrade_lrc and dur_ok:
                         best_synced = parsed
-                        best_synced_score = sc
+                        best_synced_score = lrc_eff_sc
                         if not best_lines:
                             best_lines = ne_clean_lines
                         if (not has_tied_next) and (is_live_or_alt or best_synced_is_yrc):
@@ -2233,7 +2486,7 @@ def fetch_official_lyrics(
         or _pool_duet_tag_count(best_lines) < 2
         or not best_artist_matched
         or best_synced is None
-        or (best_source.startswith("NetEase") and not best_synced_is_yrc)
+        or (best_source.startswith("NetEase") and (not best_synced_is_yrc or censor_mask_score(best_lines) >= 2))
     ):
         desc_lines = extract_lyrics_from_description(yt_desc)
         if desc_lines:
@@ -2263,16 +2516,18 @@ def fetch_official_lyrics(
             )
             desc_chars = sum(len(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))) for x in desc_lines)
             best_chars = sum(len(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))) for x in best_lines) if best_lines else 0
+            best_is_censored = censor_mask_score(best_lines) >= 2 and censor_mask_score(desc_lines) == 0
             desc_uncensored_upgrade = (
                 desc_same_song
                 and len(desc_lines) >= 12
                 and best_source.startswith("NetEase")
-                and not best_synced_is_yrc
+                and (not best_synced_is_yrc or best_is_censored)
                 and not _cand_truncates_same_song(best_lines, desc_lines)
                 and ((_pool_duet_tag_count(best_lines) < 2) or (_pool_duet_tag_count(desc_lines) >= 2))
                 and desc_chars >= int(best_chars * 0.94)
                 and (
-                    _cand_truncates_same_song(desc_lines, best_lines)
+                    best_is_censored
+                    or _cand_truncates_same_song(desc_lines, best_lines)
                     or _lyric_similarity(" ".join(best_lines), " ".join(desc_lines)) < 0.96
                 )
             )
@@ -2282,17 +2537,20 @@ def fetch_official_lyrics(
                 if cross_script_hijack:
                     best_synced = None
                     best_synced_score = 0.0
+                    best_synced_is_yrc = False
             elif desc_richer_duet:
                 best_lines = desc_lines
                 best_source = "YouTube Description (Official Duet)"
                 if best_synced is not None and _pool_duet_tag_count([x.get("text", "") for x in best_synced]) < 2:
                     best_synced = None
                     best_synced_score = 0.0
+                    best_synced_is_yrc = False
             elif desc_uncensored_upgrade:
                 best_lines = desc_lines
                 best_source = "YouTube Description (Official)"
                 best_synced = None
                 best_synced_score = 0.0
+                best_synced_is_yrc = False
 
     # 4) Same-Song Completeness Monotonicity Invariant:
     #    When an artist/band alias difference (e.g. '吳雨霏' vs 'Ping Pung' on 《二十世紀少年》) caused an abridged
@@ -2316,17 +2574,20 @@ def fetch_official_lyrics(
                 break
 
     if isinstance(meta_out, dict):
+        # Only bypass Semantic Identity Gate for YouTube Description when it was ALREADY corroborated by a DB match
+        # ('YouTube Description (Official...)') — raw solo-fallback YouTube Descriptions still run Semantic Identity check
+        # so non-lyric tracklists / bios / show descriptions can NEVER masquerade as lyrics!
         meta_out["artist_matched"] = bool(
-            best_artist_matched or best_source.startswith("YouTube Description")
+            best_artist_matched or best_source.startswith("YouTube Description (Official")
         )
         meta_out["artist_lvl"] = float(best_artist_lvl)
         meta_out["source"] = best_source
-        # Collect up to 3 divergent high-scoring sibling pools (e.g. Cantonese vs Mandarin same-artist/same-title!)
+        # Collect up to 3 divergent high-scoring sibling pools within 0.30 (e.g. Cantonese vs Mandarin same-artist!)
         alt_pools: list[dict] = []
         if best_lines and candidate_pools:
             seen_pools: list[list[str]] = [best_lines]
             for cp in sorted(candidate_pools, key=lambda x: x["score"], reverse=True):
-                if cp["score"] < max(1.0, best_score - 0.15):
+                if cp["score"] < max(1.0, best_score - 0.30):
                     continue
                 c_lns = cp["lines"]
                 if any(
@@ -2850,10 +3111,13 @@ def _pick_youtube_subtitle_lang(subs: dict, title: str = "", video_lang: str = "
         prefs = ["ko", "ko-KR"]
     elif desc_lang_hint == "zh":
         prefs = ["yue-HK", "yue", "zh-HK", "zh-Hant", "zh-TW", "zh"]
+    elif v_low and len(v_low) >= 2 and not v_low.startswith("en"):
+        # Explicit non-English video_lang (e.g. 'es', 'fr', 'de', 'vi', 'id', 'pt', 'it', 'th', 'ru') MUST take
+        # precedence over Latin title heuristics so Spanish/French/Vietnamese MVs are NEVER hijacked by 'en' CC!
+        v_base = v_low.split("-")[0].split("_")[0]
+        prefs = [v_low, v_base]
     elif v_low.startswith("en") or (not has_cjk and re.search(r"[A-Za-z]{3,}", t)):
         prefs = ["en", "en-US", "en-GB"]
-    elif v_low and len(v_low) >= 2:
-        prefs = [v_low.split("-")[0]]
     elif has_cjk:
         prefs = ["yue-HK", "yue", "zh-HK", "zh-Hant", "zh-TW", "zh"]
     else:
@@ -2879,41 +3143,134 @@ def _download_json3_subtitles(json3_url: str, chosen_lang: str) -> Optional[list
         if r.status_code != 200:
             return None
         data = r.json()
-        lines = []
         cl = (chosen_lang or "").lower()
         is_zh = cl.startswith(("zh", "yue"))
         is_ja = cl.startswith("ja")
         is_ko = cl.startswith("ko")
         pref_script = "ja" if is_ja else ("ko" if is_ko else ("zh" if is_zh else "en"))
         non_lyric_cue_re = re.compile(r"^[\[\(（【][^\]\)）】]{1,32}[\]\)）】]$")
+
+        # Stage 1: Merge JSON3 rolling `aAppend: 1` events into their active `wWinId` utterance so rolling captions
+        # never explode into hundreds of 1-word lines!
+        merged_events: list[dict] = []
+        last_by_win: dict[int, dict] = {}
         for ev in data.get("events") or []:
             segs = ev.get("segs")
             if not segs:
                 continue
-            raw_joined = "".join(s.get("utf8", "") for s in segs).strip()
+            raw_piece = "".join(s.get("utf8", "") for s in segs)
+            if not raw_piece or not raw_piece.strip():
+                continue
+            wid = int(ev.get("wWinId") or 0)
+            t_ms = int(ev.get("tStartMs") or 0)
+            d_ms = int(ev.get("dDurationMs") or 4000)
+            if ev.get("aAppend") and wid in last_by_win and (t_ms - last_by_win[wid]["tStartMs"]) <= 6000:
+                prev_ev = last_by_win[wid]
+                prev_ev["raw_text"] += raw_piece
+                prev_ev["endMs"] = max(prev_ev["endMs"], t_ms + max(500, d_ms))
+            else:
+                rec = {
+                    "wWinId": wid,
+                    "tStartMs": t_ms,
+                    "endMs": t_ms + max(500, d_ms),
+                    "raw_text": raw_piece,
+                }
+                merged_events.append(rec)
+                last_by_win[wid] = rec
+
+        # Stage 2: Detect song-wide stacked bilingual tracks (>=30% multi-line cross-script cues) vs monolingual
+        # tracks with occasional code-switched lines (e.g. "我的世代叫做千禧年\nFresh white tee" — keep BOTH lines!).
+        n_nonempty = 0
+        n_cross_stacked = 0
+        for ev in merged_events:
+            sub_ls = [ln.strip() for ln in ev["raw_text"].strip().splitlines() if ln.strip()]
+            if not sub_ls:
+                continue
+            n_nonempty += 1
+            if len(sub_ls) >= 2 and len({_line_script_kind(sl) for sl in sub_ls}) >= 2:
+                n_cross_stacked += 1
+        is_bilingual_stacked_track = (n_nonempty >= 6) and (n_cross_stacked >= max(4, int(n_nonempty * 0.30)))
+
+        # Also detect multi-window (`wWinId`) dual-script translation tracks (e.g. wWinId=1 original + wWinId=2 translation
+        # staggered by >=150ms!) and keep ONLY the single window matching `pref_script`.
+        win_scripts: dict[int, list[str]] = {}
+        for ev in merged_events:
+            sk = _line_script_kind(ev["raw_text"])
+            if sk != "other":
+                win_scripts.setdefault(ev["wWinId"], []).append(sk)
+        drop_wins: set[int] = set()
+        if len(win_scripts) >= 2:
+            dom_by_win: dict[int, str] = {}
+            for wid, sks in win_scripts.items():
+                if len(sks) >= 4:
+                    top_s = max(set(sks), key=sks.count)
+                    if sks.count(top_s) / len(sks) >= 0.70:
+                        dom_by_win[wid] = top_s
+            if len(set(dom_by_win.values())) >= 2:
+                keep_wids = [wid for wid, ds in dom_by_win.items() if ds == pref_script]
+                if keep_wids:
+                    drop_wins = {wid for wid in dom_by_win if wid not in keep_wids}
+
+        lines: list[dict] = []
+        for ev in merged_events:
+            if ev["wWinId"] in drop_wins:
+                continue
+            raw_joined = ev["raw_text"].strip()
             if not raw_joined:
                 continue
-            # General N-line (N>=2) bilingual CC cleanup: when stacked lines mix scripts (e.g. 3-line Hangul+Romaji+EN,
-            # JA+ZH translation, ZH+EN), keep ONLY the single primary script line instead of concatenating translations!
             sub_lines = [ln.strip() for ln in raw_joined.splitlines() if ln.strip()]
+            start_s = round(ev["tStartMs"] / 1000.0, 2)
+            end_s = round(max(start_s + 0.5, ev["endMs"] / 1000.0), 2)
             if len(sub_lines) >= 2:
                 sub_kinds = [_line_script_kind(sl) for sl in sub_lines]
                 if len(set(sub_kinds)) >= 2:
-                    pick_i = _select_primary_bilingual_idx(
-                        sub_lines,
-                        preferred_script=pref_script,
-                        is_ja=is_ja,
-                        is_ko=is_ko,
-                        is_zh=is_zh,
-                    )
-                    raw_joined = sub_lines[pick_i]
+                    if is_bilingual_stacked_track:
+                        pick_i = _select_primary_bilingual_idx(
+                            sub_lines,
+                            preferred_script=pref_script,
+                            is_ja=is_ja,
+                            is_ko=is_ko,
+                            is_zh=is_zh,
+                        )
+                        sub_lines = [sub_lines[pick_i]]
+                    else:
+                        # Code-switched monolingual track (e.g. CJK + EN hook in one cue): preserve BOTH lines cleanly!
+                        n_sp = len(sub_lines)
+                        span_s = max(0.5, end_s - start_s)
+                        for si, sl_part in enumerate(sub_lines):
+                            t_p = _clean_inline_lyric_markup(re.sub(r"\s+", " ", sl_part).strip(), strip_unmatched=True)
+                            if (
+                                not t_p
+                                or non_lyric_cue_re.match(t_p)
+                                or CREDIT_LINE_RE.match(t_p)
+                                or LEGAL_BOILERPLATE_RE.search(t_p)
+                                or HALLUCINATION_RE.search(t_p)
+                                or SECTION_HEADER_RE.match(t_p)
+                                or _is_instrumental_placeholder(t_p)
+                            ):
+                                continue
+                            ps = round(start_s + span_s * (si / n_sp), 2)
+                            pe = round(max(ps + 0.35, start_s + span_s * ((si + 1) / n_sp)), 2)
+                            lines.append({
+                                "start": ps,
+                                "end": pe,
+                                "text": to_hk_traditional(t_p) if is_zh else t_p,
+                                "words": [],
+                            })
+                        continue
+            raw_joined = " ".join(sub_lines)
             text = re.sub(r"\s+", " ", raw_joined.replace("\n", " ")).strip()
             text = _clean_inline_lyric_markup(text, strip_unmatched=True)
-            if not text or non_lyric_cue_re.match(text) or CREDIT_LINE_RE.match(text) or SECTION_HEADER_RE.match(text) or _is_instrumental_placeholder(text):
+            if (
+                not text
+                or non_lyric_cue_re.match(text)
+                or CREDIT_LINE_RE.match(text)
+                or LEGAL_BOILERPLATE_RE.search(text)
+                or HALLUCINATION_RE.search(text)
+                or SECTION_HEADER_RE.match(text)
+                or _is_instrumental_placeholder(text)
+            ):
                 continue
-            start_s = round((ev.get("tStartMs") or 0) / 1000.0, 2)
-            dur_s = (ev.get("dDurationMs") or 4000) / 1000.0
-            end_s = round(start_s + max(0.5, dur_s), 2)
             lines.append({
                 "start": start_s,
                 "end": end_s,
@@ -3016,7 +3373,14 @@ def build_silence_collapsed_audio(
         dur = n_total / sr
         return y, [(0.0, dur, 0.0, dur)]
 
-    eff_thr_db = thr_db if thr_db is not None else _adaptive_vocal_threshold_db(db_prof, margin_db=-1.0)
+    if thr_db is not None:
+        eff_thr_db = thr_db
+    else:
+        # Dynamic-range-aware silence floor: protects whisper-soft verses (-42 dBFS) on high-dynamic-range
+        # ballads (p90 = -8 dBFS) from being deleted into comp_audio while keeping pure-silence floor at -54 dB!
+        base_thr = _adaptive_vocal_threshold_db(db_prof, margin_db=-1.0)
+        p90_c = float(np.percentile(np.maximum(db_prof, -75.0), 90))
+        eff_thr_db = max(-54.0, min(base_thr, p90_c - 34.0))
     active = db_prof > eff_thr_db
     pad_frames = max(1, int(round(keep_pad_sec / step_s)))
     padded = np.zeros_like(active, dtype=bool)
@@ -3980,7 +4344,7 @@ def _select_monotonic_run_anchors(run_items: list[dict], pool_lines: list[str]) 
     # with an existing run's anchors (which would cause overlapping duplicate sections!). If it fits cleanly inside
     # an unanchored temporal gap of an existing run, split that run around the gap so sub_runs stays strictly ordered.
     unused = [i for i in all_idxs if i not in used_items]
-    if len(unused) >= 3:
+    if len(unused) >= 2:
         gap_groups: list[list[int]] = []
         for ui in unused:
             if not gap_groups or (ui - gap_groups[-1][-1]) > 2:
@@ -3988,14 +4352,17 @@ def _select_monotonic_run_anchors(run_items: list[dict], pool_lines: list[str]) 
             else:
                 gap_groups[-1].append(ui)
         for grp in gap_groups:
-            if len(grp) < 3:
+            if len(grp) < 2:
                 continue
             repeat_chain = _dp_longest_monotonic(grp)
-            if len(repeat_chain) < 3:
+            if len(repeat_chain) < 2:
                 continue
             cand_run = [{**run_items[ii], "_idx": pos} for ii, pos in repeat_chain]
             r_s = float(cand_run[0]["start"])
             r_e = float(cand_run[-1]["end"])
+            # For 2-anchor repeated hooks/outros, require a substantial >=3.0s singing span to avoid stray 1s blips!
+            if len(repeat_chain) == 2 and (r_e - r_s) < 3.0:
+                continue
             # Verify strict temporal disjointness against every existing sub_run (allowing clean gap-splitting)
             new_sub_runs: list[list[dict]] = []
             can_insert = True
@@ -4167,6 +4534,18 @@ def _alignment_needs_live_rematch(
     prob_checked = 0
     prev_start = -1.0
     prev_was_zero = False
+    # Song-adaptive pace baseline so legitimate fast rap (10-15 syl/s) with healthy Whisper prob is NEVER
+    # mistaken for a crushed/cut line, while zero-duration / low-prob collapses are still caught!
+    norm_paces = [
+        (re_ - rs) / max(1.0, ns)
+        for rs, re_, _, ns in seg_real_spans
+        if ns >= 4.0 and 0.06 <= ((re_ - rs) / max(1.0, ns)) <= 1.20
+    ]
+    song_med_pace = float(np.median(norm_paces)) if len(norm_paces) >= 6 else 0.25
+    crush_syl_thr = min(0.08, max(0.045, 0.45 * song_med_pace))
+    tight_syl_thr = min(0.085, max(0.050, 0.48 * song_med_pace))
+
+    exploded_lines = 0
     for idx_sg, seg in enumerate(segs):
         txt = (seg.text or "").strip()
         rs, re_, _, n_syl = seg_real_spans[idx_sg]
@@ -4176,20 +4555,26 @@ def _alignment_needs_live_rematch(
         )
         dur = re_ - rs
         is_zero = dur <= 0.02
+        probs = [w.probability for w in (seg.words or []) if w.probability is not None]
+        avg_p = (sum(probs) / len(probs)) if probs else 0.0
         if not is_backing:
-            if dur < max(0.38, 0.08 * n_syl) or (prev_start >= 0 and not prev_was_zero and (rs - prev_start) < 0.22):
-                crushed += 1
-            if (n_syl >= 4.0 and dur < 0.48) or (n_syl >= 2.0 and dur < 0.085 * n_syl):
-                tight_run += 1
-                max_tight_run = max(max_tight_run, tight_run)
+            is_fast_confident_rap = (not is_zero) and (dur >= 0.30) and (avg_p >= 0.45) and (song_med_pace <= 0.16)
+            if not is_fast_confident_rap:
+                if dur < max(0.32, crush_syl_thr * n_syl) or (prev_start >= 0 and not prev_was_zero and (rs - prev_start) < 0.22):
+                    crushed += 1
+                if (n_syl >= 4.0 and dur < 0.42) or (n_syl >= 2.0 and dur < tight_syl_thr * n_syl):
+                    tight_run += 1
+                    max_tight_run = max(max_tight_run, tight_run)
+                else:
+                    tight_run = 0
             else:
                 tight_run = 0
+            if dur >= 11.5 and n_syl <= 14.0:
+                exploded_lines += 1
         prev_start = rs
         prev_was_zero = is_zero
         if not is_foreign_latin and not is_backing:
             prob_checked += 1
-            probs = [w.probability for w in (seg.words or []) if w.probability is not None]
-            avg_p = (sum(probs) / len(probs)) if probs else 0.0
             if avg_p < prob_floor:
                 low_prob += 1
 
@@ -4199,6 +4584,22 @@ def _alignment_needs_live_rematch(
         return True, f"crushed={crushed},tight_run={max_tight_run}"
     if prob_checked >= 6 and low_ratio >= low_ratio_limit:
         return True, f"low_prob={low_ratio:.2f}"
+
+    # Teaser-Intro / Preview-Clip Structural Anomaly Detector (e.g. uTXRKE5bjTk: 0-30s chorus teaser -> 15s silence
+    # -> real Verse 1 starting at 45s!): catches Pass-1 forcing Verse 1 onto a pre-song chorus teaser!
+    if len(seg_real_spans) >= 8:
+        for k_t in range(min(6, len(seg_real_spans) - 2)):
+            gap_k = seg_real_spans[k_t + 1][0] - seg_real_spans[k_t][1]
+            if gap_k >= 10.0:
+                head_crushed = any(
+                    (seg_real_spans[j][1] - seg_real_spans[j][0]) < 0.60 and seg_real_spans[j][3] >= 4.0
+                    for j in range(k_t + 1)
+                )
+                body_exploded = exploded_lines >= 1
+                if head_crushed or body_exploded:
+                    return True, f"teaser_intro_gap={gap_k:.1f}s@L{k_t},head_crushed={head_crushed},exploded={exploded_lines}"
+    if exploded_lines >= 2:
+        return True, f"exploded_lines={exploded_lines}"
 
     # Check uncovered head, uncovered internal singing holes (>=12s gap), AND uncovered tail against REAL vocal energy!
     if len(db_profile) > 0 and audio_dur > 0:
@@ -4409,13 +4810,13 @@ def _recover_missing_lines_between_anchors(
     mid_syl = sum(mid_weights)
 
     # Case 1: Clean distinct gap between cur.end and nxt.start -> preserve anchor timestamps & fill inside gap
-    # Enforce syllable-rate physics so Case 1 never crams 2+ multi-syllable lines into 0.25s slivers (falls through to Case 2!)
-    if (gap_e - gap_s) >= max(0.75, 0.55 * missing_n, 0.095 * mid_syl):
+    # Support fast rap (~13.9 syl/s = 0.072s/syl) while still rejecting genuine cut-verse collapses!
+    if (gap_e - gap_s) >= max(0.60, 0.45 * missing_n, 0.072 * mid_syl):
         act_sec, v_first, v_last = gap_act_fn(gap_s, gap_e)
-        if act_sec >= max(0.45, 0.08 * mid_syl):
+        if act_sec >= max(0.40, 0.065 * mid_syl):
             span_s = max(gap_s, v_first)
-            span_e = min(gap_e, max(span_s + 0.4, v_last))
-            if (span_e - span_s) >= max(0.60, 0.095 * mid_syl):
+            span_e = min(gap_e, max(span_s + 0.35, v_last))
+            if (span_e - span_s) >= max(0.50, 0.072 * mid_syl):
                 out: list[dict] = []
                 acc = 0.0
                 for txt, wt in zip(mid_lines, mid_weights):
@@ -4720,7 +5121,9 @@ def _live_section_anchored_align(
         pl_lang = detect_lyrics_language(pl)
         if pl_lang == "zh" and lang == "yue":
             pl_lang = "yue"
-        return _whisper_align_lang(pl_lang)
+        # Whisper TRANSCRIPTION supports native 'yue' directly (ONLY stable-ts model.align() needs yue -> zh)!
+        # Keeping 'yue' here fixes Cantonese live/cover/medley anchor recall instead of Mandarin phonetic garble!
+        return "yue" if pl_lang == "yue" else _whisper_align_lang(pl_lang)
 
     pool_wlangs = (
         {_resolve_pool_wlang(p) for p in initial_song_pools if p}
@@ -4728,7 +5131,7 @@ def _live_section_anchored_align(
         else set()
     )
     is_mixed_lang_medley = len(pool_wlangs) >= 2
-    whisper_lang = _whisper_align_lang(lang)
+    whisper_lang = "yue" if lang == "yue" else _whisper_align_lang(lang)
     transcribe_lang = None if is_mixed_lang_medley else (next(iter(pool_wlangs)) if len(pool_wlangs) == 1 else whisper_lang)
     if len(audio_16k) > 0 and len(db_profile) > 0:
         comp_audio, comp_time_map = build_silence_collapsed_audio(audio_16k, db_profile, step_sec, sr=16000)
@@ -5966,9 +6369,12 @@ def _lang_codes_compatible(lang_a: str, lang_b: str) -> bool:
     zh_fam = {"zh", "yue", "cmn"}
     if a in zh_fam and b in zh_fam:
         return True
-    lat_fam = {"en", "es", "fr", "de", "it", "pt", "nl", "sv", "no", "da", "fi", "pl", "id", "ms", "vi", "tl", "ro", "tr"}
-    if a in lat_fam and b in lat_fam:
-        return True
+    # Only group genuinely mutually-intelligible language code pairs — NEVER conflate English with
+    # Spanish/French/Vietnamese/Indonesian/German (which allowed English translation CC to hijack ES/FR/VI MVs!)
+    close_fams = ({"id", "ms"}, {"no", "nb", "nn"}, {"hr", "sr", "bs"})
+    for fam in close_fams:
+        if a in fam and b in fam:
+            return True
     return False
 
 
@@ -6102,9 +6508,11 @@ def _detect_cantonese_vs_mandarin_audio(
     sub_lang: str = "",
     meta_lang: str = "",
     preloaded_model=None,
+    db_profile: Optional[np.ndarray] = None,
+    step_sec: float = 0.1,
 ) -> str:
     """Resolve Chinese lyrics ('zh' vs 'yue') so Mandarin songs use Qwen3 'Chinese' and Cantonese songs use 'Cantonese'!
-    Samples actual mid-song CJK singing (skipping intro banter/English intros) and reuses any already-loaded Whisper model.
+    Samples actual mid-song CJK singing (skipping intro banter/English intros & instrumental solos!) and reuses any already-loaded Whisper model.
     """
     lang_hint = sub_lang or meta_lang
     base = detect_lyrics_language([ln.get("text", "") for ln in lines], sub_lang=lang_hint)
@@ -6119,22 +6527,30 @@ def _detect_cantonese_vs_mandarin_audio(
     if len(audio_16k) >= 16000 * 10:
         m_owned = None
         try:
-            # Sample from actual CJK singing (25% into CJK lines, or 25% into audio when placeholder timestamps are equal!)
-            cjk_starts = [
-                float(ln["start"])
-                for ln in lines
-                if isinstance(ln, dict) and ln.get("start") is not None and re.search(r"[\u4e00-\u9fff]", ln.get("text", ""))
-            ]
-            audio_dur_s = len(audio_16k) / 16000.0
-            if len(set(round(x, 1) for x in cjk_starts)) >= 4:
-                sample_start = cjk_starts[len(cjk_starts) // 4]
+            # Prefer silence-collapsed active vocals so sampling at 25% NEVER lands in an instrumental solo!
+            src_audio = audio_16k
+            if db_profile is not None and len(db_profile) > 0 and step_sec > 0:
+                ca, _ = build_silence_collapsed_audio(audio_16k, db_profile, step_sec, sr=16000)
+                if len(ca) >= 16000 * 8:
+                    src_audio = ca
+            audio_dur_s = len(src_audio) / 16000.0
+            if src_audio is audio_16k:
+                cjk_starts = [
+                    float(ln["start"])
+                    for ln in lines
+                    if isinstance(ln, dict) and ln.get("start") is not None and re.search(r"[\u4e00-\u9fff]", ln.get("text", ""))
+                ]
+                if len(set(round(x, 1) for x in cjk_starts)) >= 4:
+                    sample_start = cjk_starts[len(cjk_starts) // 4]
+                else:
+                    sample_start = max(first_onset, min(audio_dur_s - 24.0, first_onset + max(0.0, (audio_dur_s - first_onset) * 0.25)))
             else:
-                sample_start = max(first_onset, min(audio_dur_s - 24.0, first_onset + max(0.0, (audio_dur_s - first_onset) * 0.25)))
+                sample_start = max(0.0, min(audio_dur_s - 24.0, audio_dur_s * 0.22))
             s0 = int(max(0.0, sample_start) * 16000)
-            if len(audio_16k) - s0 < 16000 * 8:
-                s0 = int(max(0.0, first_onset) * 16000)
-            s1 = min(len(audio_16k), s0 + 16000 * 24)
-            clip = audio_16k[s0:s1]
+            if len(src_audio) - s0 < 16000 * 8:
+                s0 = 0 if src_audio is not audio_16k else int(max(0.0, first_onset) * 16000)
+            s1 = min(len(src_audio), s0 + 16000 * 24)
+            clip = src_audio[s0:s1]
             if len(clip) >= 16000 * 5:
                 det = ""
                 if preloaded_model is not None:
@@ -6167,17 +6583,77 @@ def _detect_cantonese_vs_mandarin_audio(
 
 _CTC_ROMANIZERS: dict = {}
 
+# Top uniquely-Cantonese colloquial morphemes whose Mandarin pypinyin phonemes are acoustically alien
+# (e.g. 係/喺: /hai/ vs 'xi', 唔: /m/ vs 'wu', 佢: /keoi/ vs 'qu', 諗: /nam/ vs 'shen', 睇: /tai/ vs 'di')
+_YUE_COLLOQUIAL_CTC_MAP: dict[str, str] = {
+    "係": "hai", "喺": "hai", "唔": "m", "佢": "keoi", "諗": "nam", "睇": "tai",
+    "嚟": "lai", "冇": "mou", "畀": "bei", "俾": "bei", "撳": "gam", "咗": "zo",
+    "嘅": "ge", "啲": "di", "乜": "mat", "咁": "gam", "嗰": "go", "嘢": "je",
+    "㗎": "ga", "咩": "me", "哋": "dei", "晒": "sai", "曬": "sai", "噃": "bo",
+    "𡃁": "leng", "𠱁": "tam", "𨳒": "diu", "𨳍": "cat", "𨶙": "lan",
+}
+_EN_LETTER_SPOKEN: dict[str, str] = {
+    "a": "ei", "b": "bi", "c": "si", "d": "di", "e": "i", "f": "ef", "g": "ji",
+    "h": "eich", "i": "ai", "j": "jei", "k": "kei", "l": "el", "m": "em", "n": "en",
+    "o": "ou", "p": "pi", "q": "kyu", "r": "ar", "s": "es", "t": "ti", "u": "yu",
+    "v": "vi", "w": "dabyu", "x": "eks", "y": "wai", "z": "zi",
+}
+_DIGIT_SPOKEN_BY_LANG: dict[str, dict[str, str]] = {
+    "yue": {"0": "ling", "1": "yat", "2": "yi", "3": "saam", "4": "sei", "5": "ng", "6": "luk", "7": "cat", "8": "baat", "9": "gau"},
+    "zh": {"0": "ling", "1": "yi", "2": "er", "3": "san", "4": "si", "5": "wu", "6": "liu", "7": "qi", "8": "ba", "9": "jiu"},
+    "ja": {"0": "zero", "1": "ichi", "2": "ni", "3": "san", "4": "yon", "5": "go", "6": "roku", "7": "nana", "8": "hachi", "9": "kyu"},
+    "en": {"0": "zero", "1": "one", "2": "two", "3": "three", "4": "four", "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine"},
+}
+_CYRILLIC_TO_LATIN: dict[str, str] = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "ye", "ё": "yo", "ж": "zh",
+    "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
+    "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "kh", "ц": "ts",
+    "ч": "ch", "ш": "sh", "щ": "shch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    "і": "i", "ї": "yi", "є": "ye", "ґ": "g",
+}
+_BOPOMOFO_TO_LATIN: dict[str, str] = {
+    "ㄅ": "b", "ㄆ": "p", "ㄇ": "m", "ㄈ": "f", "ㄉ": "d", "ㄊ": "t", "ㄋ": "n", "ㄌ": "l",
+    "ㄍ": "g", "ㄎ": "k", "ㄏ": "h", "ㄐ": "j", "ㄑ": "q", "ㄒ": "x", "ㄓ": "zh", "ㄔ": "ch",
+    "ㄕ": "sh", "ㄖ": "r", "ㄗ": "z", "ㄘ": "c", "ㄙ": "s", "ㄧ": "i", "ㄨ": "u", "ㄩ": "u",
+    "ㄚ": "a", "ㄛ": "o", "ㄜ": "e", "ㄝ": "e", "ㄞ": "ai", "ㄟ": "ei", "ㄠ": "ao", "ㄡ": "ou",
+    "ㄢ": "an", "ㄣ": "en", "ㄤ": "ang", "ㄥ": "eng", "ㄦ": "er",
+}
 
-def _romanize_token_for_ctc(tok: str, valid_chars: set[str]) -> str:
+
+def _romanize_token_for_ctc(tok: str, valid_chars: set[str], lang_hint: str = "") -> str:
     """Convert multilingual KTV token into MMS_FA Latin phoneme symbols (`a-z'` or `*` wildcard).
 
-    Empirically validated against NetEase Commercial YRC: Mandarin Pinyin (`pypinyin`) matches Meta's
-    `uroman` CJK training table and outperforms Jyutping even on Cantonese (71ms vs 86ms MAE, 87% <=100ms).
-    Japanese Kana uses `pykakasi` Hepburn; Korean Hangul uses `hangul-romanize` academic transliteration.
+    Handles:
+    - Accented European Latin via Unicode NFKD diacritic folding (`corazón`->`corazon`, `người`->`nguoi`).
+    - Numbers (`1874`, `520`, `58`) & vowel-less uppercase acronyms (`MTV`, `CD`, `Y2K`, `5G`) via spoken expansion.
+    - Colloquial Cantonese morphemes (`係/喺/唔/佢/諗/睇/嚟`) when `lang_hint == "yue"`.
+    - Taiwanese Bopomofo (`ㄍㄧㄥ`->`ging`), Cyrillic (`привет`->`privyet`), Japanese Kana (`pykakasi`),
+      Korean Hangul (`hangul-romanize`), and CJK Hanzi (`pypinyin` matching Meta `uroman`).
     """
+    import unicodedata
+
     if not tok:
         return "*"
-    # 1) Japanese Kana (Hiragana / Katakana)
+    lh = (lang_hint or "").strip().lower().split("-")[0].split("_")[0]
+    # 0) Colloquial Cantonese single-char acoustic override (fixes >50% syllable target mismatch on HK Cantopop/Rap!)
+    if len(tok) == 1 and tok in _YUE_COLLOQUIAL_CTC_MAP and (lh == "yue" or tok in ("𡃁", "𠱁", "𨳒", "𨳍", "𨶙", "冇", "嘅", "咗", "啲", "唔", "佢", "喺", "嚟", "諗", "睇")):
+        clean_y = "".join(c for c in _YUE_COLLOQUIAL_CTC_MAP[tok] if c in valid_chars)
+        if clean_y:
+            return clean_y
+    # 0B) Taiwanese Bopomofo (e.g. 'ㄍㄧㄥ' -> 'ging', 'ㄆㄚ' -> 'pa')
+    if re.search(r"[\u3105-\u312F]", tok):
+        bp = "".join(_BOPOMOFO_TO_LATIN.get(ch, "") for ch in tok)
+        bp = bp.replace("ieng", "ing").replace("ueng", "ong").replace("ien", "in")
+        clean_bp = "".join(c for c in bp if c in valid_chars)
+        if clean_bp:
+            return clean_bp
+    # 0C) Cyrillic (Russian / Ukrainian / Slavic)
+    if re.search(r"[\u0400-\u04FF]", tok):
+        cy = "".join(_CYRILLIC_TO_LATIN.get(ch, ch) for ch in tok.lower())
+        clean_cy = "".join(c for c in cy if c in valid_chars)
+        if clean_cy:
+            return clean_cy
+    # 1) Japanese Kana (Hiragana / Katakana, including sokuon っ/ッ)
     if re.search(r"[\u3040-\u30ff]", tok):
         try:
             kks = _CTC_ROMANIZERS.get("kakasi")
@@ -6220,8 +6696,27 @@ def _romanize_token_for_ctc(tok: str, valid_chars: set[str]) -> str:
                 return clean
         except Exception:
             pass
-    # 4) English / Latin / fallback
-    clean = "".join(c for c in tok.lower() if c in valid_chars)
+    # 4) Numbers & alphanumeric hooks / vowel-less uppercase acronyms ('1874', '520', 'Y2K', '5G', 'MTV', 'CD', 'KTV')
+    if any(ch.isdigit() for ch in tok) or (2 <= len(tok) <= 5 and tok.isupper() and not re.search(r"[AEIOU]", tok)):
+        d_map = _DIGIT_SPOKEN_BY_LANG.get(lh if lh in _DIGIT_SPOKEN_BY_LANG else "en", _DIGIT_SPOKEN_BY_LANG["en"])
+        is_alnum_acronym = (
+            all(ch.isdigit() for ch in tok)
+            or (len(tok) <= 5 and any(ch.isdigit() for ch in tok) and any(ch.isalpha() for ch in tok))
+            or (2 <= len(tok) <= 5 and tok.isupper() and not re.search(r"[AEIOU]", tok))
+        )
+        if is_alnum_acronym:
+            pieces: list[str] = []
+            for ch in tok:
+                if ch.isdigit():
+                    pieces.append(d_map.get(ch, ""))
+                elif ch.isalpha():
+                    pieces.append(_EN_LETTER_SPOKEN.get(ch.lower(), ch.lower()))
+            clean_ac = "".join(c for c in "".join(pieces) if c in valid_chars)
+            if clean_ac:
+                return clean_ac
+    # 5) English / Accented European Latin via Unicode NFKD diacritic folding ('corazón'->'corazon', 'déjà'->'deja')
+    folded = unicodedata.normalize("NFKD", tok).encode("ascii", "ignore").decode("ascii").lower()
+    clean = "".join(c for c in folded if c in valid_chars)
     return clean or "*"
 
 
@@ -6229,13 +6724,17 @@ def _tokenize_and_romanize_line_for_ctc(
     text: str,
     valid_chars: set[str],
     is_ja: bool = False,
+    lang_hint: str = "",
+    valid_speaker_keys: Optional[set[str]] = None,
 ) -> list[tuple[str, str]]:
     """Tokenize & romanize a lyric line for MMS_FA CTC forced alignment.
     For Japanese lines containing Kanji, runs full-phrase `pykakasi` BEFORE token splitting so compound Kanji
     readings (`今日`->`kyou`, `世界`->`sekai`, `大人`->`otona`) use authentic Japanese Hepburn phonemes instead of
-    wrong Mandarin `pypinyin` readings, while keeping pure-Kana morae split cleanly for crisp KTV highlighting!
+    wrong Mandarin `pypinyin` readings, while strictly preserving solo narrative colons (`他說：`, `Baby:`)!
     """
-    body = INLINE_SPEAKER_TAG_RE.sub("", text or "")
+    body = _strip_verified_speaker_tags(text or "", valid_speaker_keys=valid_speaker_keys)
+    if any(b in body for b in "[【(（"):
+        body = _LANG_OR_VOCAL_TAG_RE.sub(" ", body)
     if not body.strip():
         return []
     if is_ja and re.search(r"[\u4e00-\u9fff\u3400-\u4dbf]", body):
@@ -6254,18 +6753,20 @@ def _tokenize_and_romanize_line_for_ctc(
                 if re.search(r"[\u4e00-\u9fff\u3400-\u4dbf]", orig):
                     hep = (it.get("hepburn") or "").lower()
                     clean = "".join(c for c in hep if c in valid_chars)
-                    # Strip stray punctuation from edges of compound Kanji chunk
                     orig_clean = orig.strip()
                     if orig_clean:
-                        out_ja.append((orig_clean, clean or _romanize_token_for_ctc(orig_clean, valid_chars)))
+                        out_ja.append((orig_clean, clean or _romanize_token_for_ctc(orig_clean, valid_chars, lang_hint="ja")))
                 else:
                     for tk in _CTC_TOKEN_RE.findall(orig):
-                        out_ja.append((tk, _romanize_token_for_ctc(tk, valid_chars)))
+                        out_ja.append((tk, _romanize_token_for_ctc(tk, valid_chars, lang_hint="ja")))
             if out_ja:
                 return out_ja
         except Exception:
             pass
-    return [(tk, _romanize_token_for_ctc(tk, valid_chars)) for tk in _tokenize_line_for_ctc(body)]
+    return [
+        (tk, _romanize_token_for_ctc(tk, valid_chars, lang_hint=lang_hint))
+        for tk in _tokenize_line_for_ctc(text or "", valid_speaker_keys=valid_speaker_keys)
+    ]
 
 
 def _compute_voicing_profile_20ms(audio_16k: np.ndarray, step_sec: float = 0.02) -> np.ndarray:
@@ -7076,7 +7577,8 @@ def _rescue_drifted_repeated_choruses(
 
             tgt_full_span = max(0.5, tgt_t1 - tgt_t0)
             if tgt_s + blk_len == n and tgt_full_span > ref_full_span * 1.15:
-                scale = min(1.08, tgt_full_span / ref_full_span)
+                # Allow slow rubato final choruses up to 1.25x instead of premature clamping at 1.08x!
+                scale = min(1.25, tgt_full_span / ref_full_span)
             else:
                 scale = max(0.90, min(1.12, tgt_full_span / ref_full_span))
 
@@ -7218,12 +7720,22 @@ def _apply_single_line_acoustic_safeguards(
                 fixes += 1
 
     # (b) Intra-line word freeze-burst de-jitter (max_nonfinal >= 1.6s & min_w <= 0.08s & ratio >= 18x)
+    # Sustained-Note Protection (P1-4): NEVER overwrite genuine high-confidence held singing notes whose
+    # vocal energy stays active across the sustained word!
     for ln in out:
         ws = ln.get("words") or []
         if len(ws) < 4:
             continue
         wdurs = [max(0.01, float(w["end"]) - float(w["start"])) for w in ws]
-        if max(wdurs[:-1]) >= 1.6 and min(wdurs) <= 0.08 and (max(wdurs[:-1]) / min(wdurs)) >= 18.0:
+        max_nf = max(wdurs[:-1])
+        if max_nf >= 1.6 and min(wdurs) <= 0.08 and (max_nf / min(wdurs)) >= 18.0:
+            ln_ctc = float(ln.get("_ctc_conf") or 0.0)
+            max_idx = wdurs[:-1].index(max_nf)
+            if ln_ctc >= 0.25 and len(db20) > 0:
+                wf0 = max(0, int(float(ws[max_idx]["start"]) / 0.02))
+                wf1 = min(len(db20), int(float(ws[max_idx]["end"]) / 0.02))
+                if wf1 > wf0 + 10 and float(np.mean(db20[wf0:wf1] > global_thr)) >= 0.75:
+                    continue
             ls, le = float(ln["start"]), float(ln["end"])
             new_ws = [{"word": w["word"], "start": ls, "end": ls} for w in ws]
             _distribute_by_vocal_energy_cdf(new_ws, ls, le, db20, 0.02)
@@ -7338,6 +7850,7 @@ def _rescue_uncovered_voiced_holes(
         tot_s = float(sum(syls))
         acc = 0.0
         realigned: list[dict] = []
+        new_ctc_scores: list[float] = []
         prev_e_loc = span_start
         ok_all = True
         for m in range(best_k):
@@ -7356,15 +7869,23 @@ def _rescue_uncovered_voiced_holes(
                 ok_all = False
                 break
             realigned.append(ln_new)
+            new_ctc_scores.append(float(res_m[1]))
             prev_e_loc = float(ln_new["end"])
 
+        # Mandatory CTC Phoneme Pareto Gate (P1-4): prevents wordless harmonically voiced 'oh-oh-oh' / 'la-la-la'
+        # bridges from pulling healthy high-CTC fast verses backwards into non-lyric audio!
         if ok_all and len(realigned) == best_k and (float(sub[0]["start"]) - float(realigned[0]["start"])) >= 1.2:
-            for m in range(best_k):
-                out[i + m] = realigned[m]
-            rescued += best_k
-            i += best_k
-        else:
-            i += 1
+            old_ctc_vals = [float(x.get("_ctc_conf") or 0.0) for x in sub]
+            mean_old_ctc = float(np.mean(old_ctc_vals)) if old_ctc_vals else 0.0
+            mean_new_ctc = float(np.mean(new_ctc_scores)) if new_ctc_scores else 0.0
+            phoneme_ok = (mean_old_ctc < 0.08) or (mean_new_ctc >= max(0.08, mean_old_ctc * 0.78))
+            if phoneme_ok:
+                for m in range(best_k):
+                    out[i + m] = realigned[m]
+                rescued += best_k
+                i += best_k
+                continue
+        i += 1
 
     return out, rescued
 
@@ -7566,6 +8087,8 @@ def refine_lines_with_ctc(
     require_all_windows: bool = False,
     progress_cb=None,
     title_hint: str = "",
+    detected_lang: str = "",
+    sub_lang: str = "",
 ) -> tuple[list[dict], bool]:
     """Primary Stage-2 20ms Multilingual CTC Forced Aligner (`torchaudio.pipelines.MMS_FA`).
 
@@ -7627,7 +8150,11 @@ def refine_lines_with_ctc(
             else:
                 raise
 
-        is_ja_song = (detect_lyrics_language([ln.get("text", "") for ln in lines]) == "ja")
+        song_lang_ctc = (detected_lang or "").strip().lower() or detect_lyrics_language(
+            [ln.get("text", "") for ln in lines], sub_lang=sub_lang
+        )
+        is_ja_song = (song_lang_ctc == "ja")
+        song_spk_keys = _collect_song_speaker_keys(lines)
 
         def _align_segment_ctc(
             seg_audio: np.ndarray,
@@ -7644,7 +8171,9 @@ def refine_lines_with_ctc(
             for li in line_indices:
                 txt_li = text_override[li] if (text_override and li in text_override) else lines[li].get("text", "")
                 is_ja_li = is_ja_song or bool(re.search(r"[\u3040-\u30ff]", txt_li or ""))
-                for tk, rom in _tokenize_and_romanize_line_for_ctc(txt_li, valid_chars, is_ja=is_ja_li):
+                for tk, rom in _tokenize_and_romanize_line_for_ctc(
+                    txt_li, valid_chars, is_ja=is_ja_li, lang_hint=song_lang_ctc, valid_speaker_keys=song_spk_keys
+                ):
                     c0 = len(flat_ids)
                     for ch in rom:
                         cid = dictionary.get(ch)
@@ -7881,8 +8410,22 @@ def refine_lines_with_ctc(
         if refined_blocks == 0:
             return lines, False
         if require_all_windows and refined_blocks < len(blocks):
-            if any(not ln.get("words") for ln in out_lines if _tokenize_line_for_ctc(ln.get("text", ""))):
+            missing_lns = [
+                (li_m, ln_m) for li_m, ln_m in enumerate(out_lines)
+                if not ln_m.get("words") and _tokenize_line_for_ctc(ln_m.get("text", ""), valid_speaker_keys=song_spk_keys)
+            ]
+            # Partial tolerance (P1-4): never throw away 95%+ valid 20ms CTC just because 1-2 tiny (<0.40s)
+            # backing-vocal lines skipped CTC! Fill those tiny lines with even word timing and keep the song!
+            max_miss = max(2, int(len(out_lines) * 0.05))
+            if len(missing_lns) > max_miss or any(
+                (float(ln_m.get("end", 0.0)) - float(ln_m.get("start", 0.0))) >= 0.80 and len(missing_lns) > 1
+                for _, ln_m in missing_lns
+            ):
                 return lines, False
+            for _li_m, ln_m in missing_lns:
+                ln_m["words"] = _even_words_for_line(
+                    ln_m.get("text", ""), float(ln_m.get("start", 0.0)), float(ln_m.get("end", 0.4))
+                )
 
         out_lines = _enforce_strict_monotonic_bounds(out_lines, first_onset, audio_dur)
 
@@ -8194,7 +8737,7 @@ def _refine_stage2_words(
     ctc_lines, ctc_ok = refine_lines_with_ctc(
         lines, audio_16k, db_profile, step_sec, device_mode, first_onset,
         require_all_windows=require_all_windows, progress_cb=progress_cb,
-        title_hint=title_hint,
+        title_hint=title_hint, detected_lang=detected_lang, sub_lang=sub_lang,
     )
     if ctc_ok and ctc_lines:
         return ctc_lines, "ctc"
@@ -8242,7 +8785,8 @@ def refine_lines_with_qwen3(
         lang = detected_lang
     else:
         lang = _detect_cantonese_vs_mandarin_audio(
-            audio_16k, first_onset, lines, sub_lang=sub_lang, meta_lang=meta_lang
+            audio_16k, first_onset, lines, sub_lang=sub_lang, meta_lang=meta_lang,
+            db_profile=db_profile, step_sec=step_sec,
         )
     qwen_lang = QWEN3_LANG_MAP.get(lang)
     if not qwen_lang:
@@ -8666,14 +9210,16 @@ def _probe_matches_official_lyrics(
     off_all_txt = " ".join(sung_off)
     probe_cjk = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff]", probe_all_txt))
     probe_kana = len(re.findall(r"[\u3040-\u30ff]", probe_all_txt))
-    probe_lat = len(re.findall(r"[A-Za-z]", probe_all_txt))
+    probe_lat = len(re.findall(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]", probe_all_txt))
     probe_hangul = len(re.findall(r"[\uac00-\ud7af]", probe_all_txt))
-    probe_total = probe_cjk + probe_lat + probe_hangul
+    probe_other_script = len(re.findall(r"[\u0400-\u04FF\u0E00-\u0E7F\u0600-\u06FF\u0900-\u097F]", probe_all_txt))
+    probe_total = probe_cjk + probe_lat + probe_hangul + probe_other_script
     off_cjk = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff]", off_all_txt))
     off_kana = len(re.findall(r"[\u3040-\u30ff]", off_all_txt))
-    off_lat = len(re.findall(r"[A-Za-z]", off_all_txt))
+    off_lat = len(re.findall(r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]", off_all_txt))
     off_hangul = len(re.findall(r"[\uac00-\ud7af]", off_all_txt))
-    off_total = off_cjk + off_lat + off_hangul
+    off_other_script = len(re.findall(r"[\u0400-\u04FF\u0E00-\u0E7F\u0600-\u06FF\u0900-\u097F]", off_all_txt))
+    off_total = off_cjk + off_lat + off_hangul + off_other_script
     if probe_cjk >= 10 and (probe_cjk / max(1, probe_total)) >= 0.50 and (off_cjk / max(1, off_total)) < 0.08:
         return False, {"reason": "script_mismatch_cjk_audio_vs_non_cjk_official", "probe_cjk": probe_cjk, "off_cjk": off_cjk, "score": 0.0}
     if probe_lat >= 24 and (probe_cjk / max(1, probe_total)) < 0.08 and (off_cjk / max(1, off_total)) >= 0.55:
@@ -8718,8 +9264,14 @@ def _probe_matches_official_lyrics(
         score = round(0.50 * ov3 + 0.25 * ov2 + 0.25 * best_line_sim, 4)
         return ok, {"script": "cjk", "ov3": round(ov3, 3), "ov2": round(ov2, 3), "best_sim": round(best_line_sim, 3), "good_lines": good_lines, "score": score}
 
-    asr_words = [w for pt in probe_txts for w in re.findall(r"[a-z0-9'\uac00-\ud7af]{2,}", pt.lower())]
-    off_words = [w for ol in sung_off for w in re.findall(r"[a-z0-9'\uac00-\ud7af]{2,}", ol.lower())]
+    asr_words = [
+        w for pt in probe_txts
+        for w in re.findall(r"[a-z0-9'\u00c0-\u024f\u1e00-\u1eff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0900-\u097f]{2,}", pt.lower())
+    ]
+    off_words = [
+        w for ol in sung_off
+        for w in re.findall(r"[a-z0-9'\u00c0-\u024f\u1e00-\u1eff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0900-\u097f]{2,}", ol.lower())
+    ]
     asr_bg = [(asr_words[k], asr_words[k + 1]) for k in range(len(asr_words) - 1)]
     off_bg = {(off_words[k], off_words[k + 1]) for k in range(len(off_words) - 1)}
     if len(asr_bg) < 5:
@@ -8850,16 +9402,18 @@ def _qwen3_probe_windows(
         lang_out["prob"] = 0.95 if iso_lang else 0.0
 
     # Split probe text into clean clause-sized segments (~8-16 CJK chars / phrases) tagged with source window index
+    # Use whole-song `_is_non_chinese_cjk()` so pure-Kanji Japanese chunks are NEVER converted by Chinese OpenCC!
+    probe_is_non_zh = _is_non_chinese_cjk(" ".join(raw_texts)) or (iso_lang in ("ja", "ko", "ru", "th", "ar", "hi"))
     out: list[dict] = []
     for wi, (txt, lg) in enumerate(zip(raw_texts, raw_langs)):
-        if not txt:
+        if not txt or is_asr_repetition_loop(txt):
             continue
-        is_cjk = lg.lower() in ("chinese", "cantonese") or bool(re.search(r"[\u3400-\u9fff]", txt))
+        is_cjk = (not probe_is_non_zh) and (lg.lower() in ("chinese", "cantonese") or bool(re.search(r"[\u3400-\u9fff]", txt)))
         if is_cjk:
             txt = to_hk_traditional(txt)
         parts = [p.strip() for p in re.split(r"[。！？!?，、；;\n]+", txt) if p.strip()]
         for p in parts:
-            if HALLUCINATION_RE.search(p) or ASR_STANDALONE_HALLUCINATION_RE.match(p) or GARBAGE_CHARS_RE.search(p):
+            if HALLUCINATION_RE.search(p) or ASR_STANDALONE_HALLUCINATION_RE.match(p) or is_foreign_script_asr_hallucination(p, iso_lang):
                 continue
             if is_cjk and len(p) > 22:
                 # Split long unpunctuated Cantonese-HK output into overlapping ~10-char phrase probes
@@ -9168,7 +9722,8 @@ def _split_audio_for_qwen3_asr(
     if total_sec < 1.0 or len(db_profile) == 0:
         return []
     n_frames = len(db_profile)
-    active_thresh = float(np.percentile(db_profile, 85)) - 22.0
+    # Adaptive dynamic-range-aware floor (replaces rigid p85 - 22dB so quiet/whisper verses on ballads are preserved!)
+    active_thresh = max(-52.0, _adaptive_vocal_threshold_db(db_profile, margin_db=-2.0))
     chunks: list[tuple[float, float, np.ndarray]] = []
     t = max(0.0, first_onset - 0.3)
     while t < total_sec - 0.4:
@@ -9193,7 +9748,8 @@ def _split_audio_for_qwen3_asr(
         e_idx = int(round(end_sec * sr))
         if e_idx - s_idx >= int(sr * 0.6):
             chunks.append((start_sec, end_sec, audio_16k[s_idx:e_idx]))
-        t = max(end_sec, t + 1.0)
+        # Never skip 0.4s after a short chunk; advance cleanly to end_sec (with guaranteed forward progress)
+        t = max(end_sec, start_sec + 0.5)
     return chunks
 
 
@@ -9354,10 +9910,22 @@ def _infer_non_chinese_meta_lang(
             return "English"
     if not is_zh_cover:
         t_txt = title_hint or ""
-        d_txt = (desc_hint or "")[:800]
-        if re.search(r"[\u3040-\u30ff]", t_txt) or len(re.findall(r"[\u3040-\u30ff]", d_txt)) >= 4:
+        if re.search(r"[\u3040-\u30ff]", t_txt):
             return "Japanese"
-        if re.search(r"[\uac00-\ud7af]", t_txt) or len(re.findall(r"[\uac00-\ud7af]", d_txt)) >= 4:
+        if re.search(r"[\uac00-\ud7af]", t_txt):
+            return "Korean"
+        # Description script check requires meaningful ratio (>=8% and >=6 chars) AND must NOT contradict a
+        # Hanzi-heavy Chinese title (prevents '編曲：タカハシ' in a Cantonese MV description from locking Japanese!)
+        d_txt = re.sub(r"https?://\S+", "", (desc_hint or "")[:800])
+        d_compact = re.sub(r"[\s\W_]+", "", d_txt)
+        d_tot = max(1, len(d_compact))
+        d_kana = len(re.findall(r"[\u3040-\u30ff]", d_compact))
+        d_hangul = len(re.findall(r"[\uac00-\ud7af]", d_compact))
+        t_hanzi = len(re.findall(r"[\u4e00-\u9fff]", t_txt))
+        d_hanzi = len(re.findall(r"[\u4e00-\u9fff]", d_compact))
+        if d_kana >= 6 and (d_kana / d_tot) >= 0.08 and not (t_hanzi >= 4 and d_hanzi > d_kana * 3):
+            return "Japanese"
+        if d_hangul >= 6 and (d_hangul / d_tot) >= 0.08 and not (t_hanzi >= 4 and d_hanzi > d_hangul * 3):
             return "Korean"
     return ""
 
@@ -9613,9 +10181,16 @@ def _transcribe_with_qwen3_asr(
 
         for (s_sec, e_sec, seg_pcm), raw_txt, raw_lang in zip(chunks, chunk_texts, chunk_langs):
             txt = (raw_txt or "").strip()
-            if not txt or HALLUCINATION_RE.search(txt) or ASR_STANDALONE_HALLUCINATION_RE.match(txt) or GARBAGE_CHARS_RE.search(txt):
-                continue
             lg_low = raw_lang.lower()
+            lg_iso = {"chinese": "zh", "cantonese": "yue", "japanese": "ja", "korean": "ko", "english": "en", "russian": "ru", "thai": "th", "arabic": "ar", "hindi": "hi"}.get(lg_low, lg_low[:2])
+            if (
+                not txt
+                or is_asr_repetition_loop(txt)
+                or HALLUCINATION_RE.search(txt)
+                or ASR_STANDALONE_HALLUCINATION_RE.match(txt)
+                or is_foreign_script_asr_hallucination(txt, lg_iso)
+            ):
+                continue
             is_cjk = lg_low in ("chinese", "cantonese", "japanese", "korean") or bool(re.search(r"[\u4e00-\u9fff]", txt))
             if lg_low in ("chinese", "cantonese"):
                 txt = to_hk_traditional(txt)
@@ -9632,7 +10207,7 @@ def _transcribe_with_qwen3_asr(
                 words_abs = []
                 for it in aitems:
                     wt = (it.text or "").strip()
-                    if not wt or GARBAGE_CHARS_RE.search(wt):
+                    if not wt or is_foreign_script_asr_hallucination(wt, lg_iso):
                         continue
                     if lg_low in ("chinese", "cantonese"):
                         wt = to_hk_traditional(wt)
@@ -9767,6 +10342,7 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
     if is_global_collapse:
         pick_idxs = [int(len(lines) * 0.20), int(len(lines) * 0.60)]
         clips: list[np.ndarray] = []
+        clip_bounds: list[tuple[float, float]] = []
         ref_blobs: list[str] = []
         for pi in pick_idxs:
             lo = max(0, pi - 2)
@@ -9775,13 +10351,15 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
             e_t = min(audio_dur, float(lines[hi]["end"]) + 0.3, s_t + 24.0)
             if e_t - s_t >= 4.0:
                 clips.append(audio_16k[int(s_t * 16000) : int(e_t * 16000)])
+                clip_bounds.append((s_t, e_t))
                 ref_blobs.append(" ".join((lines[k].get("text") or "") for k in range(lo, hi + 1)))
         if not clips:
             return lines, False, 0
+        probe_lang_a: dict = {}
         prev_iso = getattr(_QWEN3_ISOLATE_TLS, "force", False)
         _QWEN3_ISOLATE_TLS.force = True
         try:
-            probe_out = _qwen3_probe_windows(clips, device_mode, title_hint=title_hint)
+            probe_out = _qwen3_probe_windows(clips, device_mode, title_hint=title_hint, lang_out=probe_lang_a)
         finally:
             _QWEN3_ISOLATE_TLS.force = prev_iso
         if not probe_out:
@@ -9790,9 +10368,31 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
         ref_text = " ".join(ref_blobs)
         sim = _lyric_similarity(asr_text, ref_text)
         if sim < 0.22 and len(_norm_lyrics_cmp(asr_text)) >= 12:
+            # Symmetric Acoustic-Evidence Gate (P0-7): NEVER discard 100% official lyrics (e.g. Taiwanese Hokkien,
+            # distorted metal/rock, heavy vocoder) just because BOTH CTC and Qwen3-ASR failed to understand them!
+            # Require the Qwen3-ASR replacement itself to prove materially stronger CTC acoustic match!
+            asr_by_win: dict[int, list[str]] = {}
+            for p in probe_out:
+                asr_by_win.setdefault(int(p.get("win", 0)), []).append(str(p.get("text") or ""))
+            eval_specs = [
+                (cb[0], cb[1], " ".join(asr_by_win.get(wi, [])))
+                for wi, cb in enumerate(clip_bounds)
+                if asr_by_win.get(wi)
+            ]
+            asr_ctc = _score_text_with_mms_ctc(
+                audio_16k, eval_specs, device_mode=device_mode, lang_hint=str(probe_lang_a.get("lang") or "")
+            )
+            if asr_ctc is not None and asr_ctc < max(0.16, med_sc + 0.10):
+                print(
+                    f"[Lyrics] Post-CTC Arbiter KEPT official lyrics (symmetric evidence guard: "
+                    f"old_ctc={med_sc:.3f}, asr_ctc={asr_ctc:.3f}, asr_sim={sim:.3f} -> dialect/FX/screamo protected).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return lines, False, 0
             print(
                 f"[Lyrics] Post-CTC Qwen3-ASR Arbiter REJECTED mismatched official lyrics "
-                f"(median_ctc={med_sc:.3f}, asr_sim={sim:.3f}); routing to full Qwen3-ASR.",
+                f"(median_ctc={med_sc:.3f}, asr_ctc={asr_ctc}, asr_sim={sim:.3f}); routing to full Qwen3-ASR.",
                 file=sys.stderr,
                 flush=True,
             )
@@ -9863,16 +10463,33 @@ def _arbitrate_low_confidence_spans_with_qwen3_asr(
             continue
         if not _is_genuine_lyric_span_text(asr_span_txt, song_is_cjk=song_is_cjk):
             # Wordless vocalizing / ad-lib humming (e.g. 'I I I yeah I I I'): NEVER splice into lyrics!
-            # If this collapsed run is a trailing phantom outro (final lines with sim < 0.10), strip cleanly.
-            if b == len(lines) - 1 and a >= int(0.75 * len(lines)) and sim < 0.10:
+            # Only trim a trailing phantom outro when CTC completely collapsed (mean < 0.05) AND sim < 0.10
+            # (protects belted high-note final choruses whose CTC sits at 0.06..0.12 while still trimming true phantom outros!).
+            old_tail_ctc = float(np.mean([float(lines[k].get("_ctc_conf") or 0.0) for k in range(a, b + 1)]))
+            if b == len(lines) - 1 and a >= int(0.75 * len(lines)) and sim < 0.10 and old_tail_ctc < 0.05:
                 replacements.append((a, b, []))
                 patched_spans += 1
                 print(
                     f"[Lyrics] Post-CTC Qwen3-ASR Arbiter trimmed trailing vocalizing-outro phantom span "
-                    f"[{sp_s:.1f}s-{sp_e:.1f}s] (lines {a}..{b}, asr_sim={sim:.3f}).",
+                    f"[{sp_s:.1f}s-{sp_e:.1f}s] (lines {a}..{b}, old_ctc={old_tail_ctc:.3f}, asr_sim={sim:.3f}).",
                     file=sys.stderr,
                     flush=True,
                 )
+            continue
+        # Symmetric CTC-Gain Evidence Gate for Case B local patching (P0-7):
+        # Only splice ASR over official text when ASR proves genuinely stronger acoustic phoneme match!
+        old_span_ctc = float(np.mean([float(lines[k].get("_ctc_conf") or 0.0) for k in range(a, b + 1)]))
+        asr_span_lang = detect_lyrics_language([asr_span_txt])
+        asr_span_ctc = _score_text_with_mms_ctc(
+            audio_16k, [(sp_s, sp_e, asr_span_txt)], device_mode=device_mode, lang_hint=asr_span_lang
+        )
+        if asr_span_ctc is not None and asr_span_ctc < max(0.18, old_span_ctc + 0.10):
+            print(
+                f"[Lyrics] Post-CTC Arbiter KEPT official local span [{sp_s:.1f}s-{sp_e:.1f}s] "
+                f"(old_ctc={old_span_ctc:.3f}, asr_ctc={asr_span_ctc:.3f}, asr_sim={sim:.3f}).",
+                file=sys.stderr,
+                flush=True,
+            )
             continue
         # Shift slice-local timestamps back to song absolute timeline cleanly clamped inside [sp_s, sp_e]
         base_off = 0.0 if is_abs_ts else sp_s
@@ -9937,9 +10554,16 @@ def _align_asr_chunks_with_qwen3_aligner(
 
         for (s_sec, e_sec, seg_pcm), raw_txt, raw_lang in zip(chunks, chunk_texts, chunk_langs):
             txt = (raw_txt or "").strip()
-            if not txt or HALLUCINATION_RE.search(txt) or ASR_STANDALONE_HALLUCINATION_RE.match(txt) or GARBAGE_CHARS_RE.search(txt):
-                continue
             lg_low = raw_lang.lower()
+            lg_iso = {"chinese": "zh", "cantonese": "yue", "japanese": "ja", "korean": "ko", "english": "en", "russian": "ru", "thai": "th", "arabic": "ar", "hindi": "hi"}.get(lg_low, lg_low[:2])
+            if (
+                not txt
+                or is_asr_repetition_loop(txt)
+                or HALLUCINATION_RE.search(txt)
+                or ASR_STANDALONE_HALLUCINATION_RE.match(txt)
+                or is_foreign_script_asr_hallucination(txt, lg_iso)
+            ):
+                continue
             is_cjk = lg_low in ("chinese", "cantonese", "japanese", "korean") or bool(re.search(r"[\u4e00-\u9fff]", txt))
             if lg_low in ("chinese", "cantonese"):
                 txt = to_hk_traditional(txt)
@@ -10199,6 +10823,20 @@ def fallback_free_transcribe(
     else:
         transcribe_input = str(vocals_path)
 
+    # Audio-grounded mid-song language check before Whisper transcription so an English intro/rap on a
+    # Cantonese/Mandarin/Japanese/Korean song NEVER locks Whisper's first-30s language detector to English!
+    forced_whisper_lang: Optional[str] = None
+    if audio_16k is not None and len(audio_16k) >= 16000 * 10:
+        dl_hint = (detected_lang or "").strip().lower().split("-")[0].split("_")[0]
+        if dl_hint in ("zh", "yue", "ja", "ko", "en", "es", "fr", "de", "it", "pt", "vi", "id", "ru", "uk", "th", "ar", "hi"):
+            forced_whisper_lang = dl_hint
+        else:
+            det_mid_l, det_mid_p = _detect_sung_audio_language(
+                audio_16k, db_profile, step_sec, first_onset, device_mode
+            )
+            if det_mid_l and det_mid_p >= 0.72:
+                forced_whisper_lang = det_mid_l
+
     def _run(dev: str):
         m = _load_faster_whisper_model(dev)
         try:
@@ -10212,6 +10850,7 @@ def fallback_free_transcribe(
                         batched = BatchedInferencePipeline(model=m)
                         segs, inf = batched.transcribe(
                             transcribe_input,
+                            language=forced_whisper_lang,
                             batch_size=8,
                             beam_size=2,
                             vad_filter=False,
@@ -10232,7 +10871,7 @@ def fallback_free_transcribe(
                             transcribe_input,
                             lambda sub_pcm: list(
                                 m.transcribe(
-                                    sub_pcm, beam_size=3, temperature=(0.0, 0.2), word_timestamps=True,
+                                    sub_pcm, language=forced_whisper_lang, beam_size=3, temperature=(0.0, 0.2), word_timestamps=True,
                                     vad_filter=False, condition_on_previous_text=False,
                                 )[0]
                             ),
@@ -10242,6 +10881,7 @@ def fallback_free_transcribe(
                     pass
             segs, inf = m.transcribe(
                 transcribe_input,
+                language=forced_whisper_lang,
                 beam_size=2 if dev == "cpu" else 5,
                 temperature=(0.0, 0.2),
                 word_timestamps=True,
@@ -10261,7 +10901,7 @@ def fallback_free_transcribe(
                     transcribe_input,
                     lambda sub_pcm: list(
                         m.transcribe(
-                            sub_pcm, beam_size=2 if dev == "cpu" else 3, temperature=(0.0, 0.2),
+                            sub_pcm, language=forced_whisper_lang, beam_size=2 if dev == "cpu" else 3, temperature=(0.0, 0.2),
                             word_timestamps=True, vad_filter=False, condition_on_previous_text=False,
                         )[0]
                     ),
@@ -10277,7 +10917,7 @@ def fallback_free_transcribe(
         used_dev = "cpu"
         segments, info = _run("cpu")
 
-    det_lang = (getattr(info, "language", "") or "").lower()
+    det_lang = (forced_whisper_lang or getattr(info, "language", "") or "").lower()
     is_cjk = det_lang in ("zh", "yue")
     split_lang = det_lang if det_lang in ("zh", "yue", "ja", "ko", "en") else ("zh" if is_cjk else "en")
     lines = []
@@ -10291,14 +10931,20 @@ def fallback_free_transcribe(
         if s_end < first_onset or not segment_has_vocal_energy(db_profile, step_sec, s_start, s_end):
             continue
         txt = (seg.text or "").strip()
-        if not txt or HALLUCINATION_RE.search(txt) or ASR_STANDALONE_HALLUCINATION_RE.match(txt) or GARBAGE_CHARS_RE.search(txt):
+        if (
+            not txt
+            or is_asr_repetition_loop(txt)
+            or HALLUCINATION_RE.search(txt)
+            or ASR_STANDALONE_HALLUCINATION_RE.match(txt)
+            or is_foreign_script_asr_hallucination(txt, det_lang)
+        ):
             continue
         if is_cjk:
             txt = to_hk_traditional(txt)
         words_mapped = []
         for w in (seg.words or []):
             wt = (w.word or "").strip()
-            if not wt or GARBAGE_CHARS_RE.search(wt):
+            if not wt or is_foreign_script_asr_hallucination(wt, det_lang):
                 continue
             ws_r = _map_comp_to_real(float(w.start), comp_time_map, is_end=False) if comp_time_map else float(w.start)
             we_r = _map_comp_to_real(float(w.end), comp_time_map, is_end=True) if comp_time_map else float(w.end)
@@ -10314,7 +10960,13 @@ def fallback_free_transcribe(
         sub_chunks = _split_long_asr_segment(s_start, s_end, txt, words_mapped, split_lang)
         for sub in sub_chunks:
             stxt = (sub.get("text") or "").strip()
-            if not stxt or HALLUCINATION_RE.search(stxt) or ASR_STANDALONE_HALLUCINATION_RE.match(stxt) or GARBAGE_CHARS_RE.search(stxt):
+            if (
+                not stxt
+                or is_asr_repetition_loop(stxt)
+                or HALLUCINATION_RE.search(stxt)
+                or ASR_STANDALONE_HALLUCINATION_RE.match(stxt)
+                or is_foreign_script_asr_hallucination(stxt, det_lang)
+            ):
                 continue
             s_clamped = round(max(first_onset, float(sub["start"])), 2)
             e_clamped = round(max(s_clamped + 0.4, float(sub["end"])), 2)
@@ -10355,10 +11007,12 @@ from lyrics_text import (
     INLINE_SPEAKER_TAG_RE,
     LEGAL_BOILERPLATE_RE,
     LIVE_KEYWORDS_RE,
+    LONG_ONLY_MASHUP_KEYWORDS_RE,
     MASHUP_KEYWORDS_RE,
     PARODY_OR_ALT_LANG_RE,
     SECTION_HEADER_RE,
     SPEAKER_PREFIX_RE,
+    SPEED_ALTERED_RE,
     VERSION_TAG_RE,
     YRC_LINE_RE,
     YRC_WORD_RE,
@@ -10376,6 +11030,7 @@ from lyrics_text import (
     _KTV_QUOTE_CHARS_RE,
     _KTV_SEP_PUNCT_RE,
     _KV_EDGE_CREDIT_RE,
+    _LANG_OR_VOCAL_TAG_RE,
     _OPENING_DUET_CREDIT_RE,
     _OPENING_TITLE_ARTIST_RE,
     _SPK_ATOM_PAT,
@@ -10385,6 +11040,7 @@ from lyrics_text import (
     _ZH_CREDIT_ROLE_PAT,
     _are_parallel_duet_lines,
     _clean_inline_lyric_markup,
+    _collect_song_speaker_keys,
     _drop_edge_credit_blocks,
     _even_words_for_line,
     _extract_standalone_speaker_prefix,
@@ -10402,11 +11058,15 @@ from lyrics_text import (
     _split_long_official_line,
     _strip_lyric_question_marks,
     _strip_unmatched_brackets_on_line,
+    _strip_verified_speaker_tags,
     _tokenize_line_for_ctc,
+    censor_mask_score,
     clean_lyric_lines,
     detect_lyrics_language,
     estimate_syllable_units,
     extract_lyrics_from_description,
+    is_asr_repetition_loop,
+    is_foreign_script_asr_hallucination,
     parse_lrc,
     parse_yrc,
     to_hk_traditional,
@@ -10550,34 +11210,43 @@ def _run_dual_local_ensemble_refinement(
             del fr_model
         _release_torch_vram()
 
-    # Pass B: koelony/Qwen3-ASR-1.7B-Cantonese-HK (LLM-Audio, ~5.1 GB VRAM, or 0.6B if tight)
+    # Pass B: Language-Matched LLM-Audio Peer (P0-1: STRICTLY run koelony Cantonese-HK ONLY on acoustically
+    # verified Cantonese 'yue' songs; for Mandarin 'zh' songs, run Qwen3-ASR Base with language='Chinese'!)
+    is_yue_ens = (eff_zh_reason == "yue")
+    ens_qwen_lang = "Cantonese" if is_yue_ens else "Chinese"
     hk_texts: list[str] = [""] * len(chunks)
     hk_model = None
     free_after_a = query_free_vram_mb()
     if free_after_a >= QWEN3_ASR_06B_MIN_VRAM_MB:
         use_17b = free_after_a >= QWEN3_ASR_17B_MIN_VRAM_MB
-        hk_repo = QWEN3_ASR_CANTONESE_MODEL if use_17b else QWEN3_ASR_CANTONESE_MODEL_06B
+        if is_yue_ens:
+            hk_repo = QWEN3_ASR_CANTONESE_MODEL if use_17b else QWEN3_ASR_CANTONESE_MODEL_06B
+        else:
+            hk_repo = QWEN3_ASR_BASE_MODEL if use_17b else QWEN3_ASR_BASE_MODEL_06B
         try:
             bs = 8 if use_17b else 2
             hk_model = _load_qwen3_asr_model(hk_repo, dtype, batch_size=bs, max_new_tokens=512)
             batch_audio = [(seg, 16000) for (_, _, seg) in chunks]
-            res_hk = hk_model.transcribe(audio=batch_audio, language="Cantonese", return_time_stamps=False)
+            res_hk = hk_model.transcribe(audio=batch_audio, language=ens_qwen_lang, return_time_stamps=False)
             for k, r in enumerate(res_hk):
                 if k < len(hk_texts):
-                    hk_texts[k] = str(getattr(r, "text", "") or "").strip()
+                    t_r = str(getattr(r, "text", "") or "").strip()
+                    hk_texts[k] = "" if is_asr_repetition_loop(t_r) else t_r
         except Exception as exc:
-            print(f"[LyricsRefine] koelony pass skipped: {exc}", file=sys.stderr, flush=True)
+            print(f"[LyricsRefine] Qwen3 ({ens_qwen_lang}) pass skipped: {exc}", file=sys.stderr, flush=True)
         finally:
             if hk_model is not None:
                 del hk_model
             _release_torch_vram()
 
+    # Strip any runaway repetition loops from FireRedASR2-AED chunks too
+    fr_texts = ["" if is_asr_repetition_loop(t) else t for t in fr_texts]
     has_fr = sum(len(t) for t in fr_texts) >= 8
     has_hk = sum(len(t) for t in hk_texts) >= 8
     if not has_fr and not has_hk:
         return [], ""
 
-    song_colloq = _cantonese_colloquial_ratio(" ".join(hk_texts if has_hk else fr_texts))
+    song_colloq = _cantonese_colloquial_ratio(" ".join(hk_texts if has_hk else fr_texts)) if is_yue_ens else 0.0
     merged_texts: list[str] = []
     tot_disagree = 0
     for ft, ht in zip(fr_texts, hk_texts):
@@ -10588,7 +11257,7 @@ def _run_dual_local_ensemble_refinement(
         else:
             merged_texts.append(to_hk_traditional(ft or ht))
 
-    chunk_langs = ["Cantonese"] * len(chunks)
+    chunk_langs = [ens_qwen_lang] * len(chunks)
     aligned = _align_asr_chunks_with_qwen3_aligner(chunks, merged_texts, chunk_langs, first_onset, dtype)
     if not aligned:
         return [], ""
@@ -10596,7 +11265,7 @@ def _run_dual_local_ensemble_refinement(
     # Stage 2: 20ms MMS_FA CTC forced alignment -> yields exact per-line `_ctc_conf`
     refined_lines, s2_eng = _refine_stage2_words(
         aligned, audio_16k, db_profile, step_sec, device_mode, first_onset,
-        sub_lang=sub_lang, meta_lang=meta_lang, title_hint=title_hint,
+        sub_lang=sub_lang, meta_lang=meta_lang, detected_lang=("yue" if is_yue_ens else "zh"), title_hint=title_hint,
     )
     # Whole-song cross-chorus self-voting using acoustic CTC confidence weights!
     voted_lines, chorus_fixes = apply_cross_chorus_self_voting(refined_lines, _romanize_for_chorus_voting)
@@ -10608,15 +11277,19 @@ def _run_dual_local_ensemble_refinement(
         )
         voted_lines, s2_eng = _refine_stage2_words(
             voted_lines, audio_16k, db_profile, step_sec, device_mode, first_onset,
-            sub_lang=sub_lang, meta_lang=meta_lang, title_hint=title_hint,
+            sub_lang=sub_lang, meta_lang=meta_lang, detected_lang=("yue" if is_yue_ens else "zh"), title_hint=title_hint,
         )
     print(
-        f"[LyricsRefine] Dual ensemble completed (fr={has_fr}, hk={has_hk}, colloq={song_colloq:.3f}, "
+        f"[LyricsRefine] Dual ensemble completed (lang={ens_qwen_lang}, fr={has_fr}, hk={has_hk}, colloq={song_colloq:.3f}, "
         f"resolved={tot_disagree}, chorus_fixes={chorus_fixes}, lines={len(voted_lines)}, eng={s2_eng}).",
         file=sys.stderr,
         flush=True,
     )
-    return voted_lines, ("ensemble_firered_koelony_ctc_ai" if s2_eng == "ctc" else "ensemble_firered_koelony_ai")
+    if is_yue_ens:
+        ens_tag = "ensemble_firered_koelony_ctc_ai" if s2_eng == "ctc" else "ensemble_firered_koelony_ai"
+    else:
+        ens_tag = "ensemble_firered_qwen3_ctc_ai" if s2_eng == "ctc" else "ensemble_firered_qwen3_ai"
+    return voted_lines, ens_tag
 
 
 def main() -> int:
@@ -10782,6 +11455,7 @@ def main() -> int:
                 "quality": qual,
                 "quality_score": q_metrics["score"],
                 "ctc_median": q_metrics["ctc_median"],
+                "ctc_p25": q_metrics["ctc_p25"],
                 "vocal_coverage": q_metrics["vocal_coverage"],
                 "lines": _sanitize_lyric_lines_output(raw_lines_out, audio_16k=audio_ref, title_hint=full_title_hint),
                 "created_at": now_ts,
@@ -10861,8 +11535,13 @@ def main() -> int:
                     old_data = json.loads(out_file.read_text(encoding="utf-8"))
                 except Exception:
                     old_data = {}
-            if old_data.get("quality") == "verified":
-                update("finalizing", 99, "已驗證歌詞無需精修")
+            if old_data.get("quality") in ("verified", "official"):
+                update("finalizing", 99, "官方或已驗證歌詞無需自由轉錄精修")
+                return 0
+            # Provenance guard even for legacy files lacking 'quality': NEVER overwrite official/human sources with free ASR!
+            old_src_r = str(old_data.get("source") or "").strip().lower()
+            if old_src_r and not any(old_src_r.startswith(p) for p in ("firered2_", "qwen3_cantonese_hk_", "qwen3_asr_", "whisper_")):
+                update("finalizing", 99, "官方歌詞無需自由轉錄精修")
                 return 0
             if not vocals_path.exists():
                 raise RuntimeError("找不到人聲檔，無法背景精修")
@@ -10874,6 +11553,8 @@ def main() -> int:
             old_metrics = compute_lyrics_quality_score(old_lines, db_profile=db_prof_r, step_sec=step_r)
             if old_data.get("ctc_median") and old_metrics["ctc_median"] == 0.0:
                 old_metrics["ctc_median"] = float(old_data["ctc_median"])
+                if old_data.get("ctc_p25"):
+                    old_metrics["ctc_p25"] = float(old_data["ctc_p25"])
                 old_metrics["score"] = float(old_data.get("quality_score") or old_metrics["score"])
 
             # Path A: Optional zero-cost Free-Tier Gemini 2.5 Flash (if billing-disabled key configured & circuit OK)
@@ -10990,6 +11671,20 @@ def main() -> int:
                         if alt_lang_key and alt_lang_key != yt_lang:
                             alt_url = yt_subs_urls.get(alt_lang_key, "")
                             alt_lines = _download_json3_subtitles(alt_url, alt_lang_key) if alt_url else None
+                            # Signed YouTube subtitle URLs expire after ~6h; refresh once on HTTP 403/410!
+                            if not alt_lines:
+                                _ref_subs_out: dict = {}
+                                fetch_youtube_human_subtitles(args.video_id, subs_out=_ref_subs_out)
+                                for _rk, _rfmts in (_ref_subs_out.get("subtitles") or {}).items():
+                                    if isinstance(_rk, str) and _rk.lower() != "live_chat" and isinstance(_rfmts, list):
+                                        _ru = next((f.get("url") for f in _rfmts if isinstance(f, dict) and f.get("ext") == "json3" and f.get("url")), "")
+                                        if _ru:
+                                            yt_subs_urls[_rk] = _ru
+                                alt_lang_key = _pick_youtube_subtitle_lang(
+                                    {k: [] for k in yt_subs_urls}, title="", video_lang=det_cc_lang, description=""
+                                ) or alt_lang_key
+                                alt_url = yt_subs_urls.get(alt_lang_key, "")
+                                alt_lines = _download_json3_subtitles(alt_url, alt_lang_key) if alt_url else None
                             if alt_lines:
                                 alt_lines = _sanitize_subtitle_lines(alt_lines)
                                 if alt_lines and _sub_lang_matches_audio_lang(alt_lang_key, alt_lines, det_cc_lang):
@@ -11196,13 +11891,24 @@ def main() -> int:
                                     if in_off_h:
                                         break
                                     yt_ref = yt_ref[1:]
-                    return _emit_lyrics_result(
-                        "youtube_sub_ctc" if yt_eng == "ctc" else "youtube_sub_qwen3",
-                        "同步字幕",
-                        yt_ref,
-                        audio_ref=audio_16k_yt,
-                        db_ref=db_prof_yt,
-                        step_ref=step_yt,
+                    # Fast-path phonetic confidence floor: if CTC collapsed across the human CC scaffold
+                    # (e.g. heavily shifted >2.5s CC or wrong-language CC), fall through to Stage-1 + Stage-2!
+                    yt_ctc_vals = [float(ln.get("_ctc_conf") or 0.0) for ln in yt_ref if ln.get("_ctc_conf") is not None]
+                    yt_ctc_ok = (not yt_ctc_vals) or (float(np.median(yt_ctc_vals)) >= 0.06)
+                    if yt_ctc_ok:
+                        return _emit_lyrics_result(
+                            "youtube_sub_ctc" if yt_eng == "ctc" else "youtube_sub_qwen3",
+                            "同步字幕",
+                            yt_ref,
+                            audio_ref=audio_16k_yt,
+                            db_ref=db_prof_yt,
+                            step_ref=step_yt,
+                        )
+                    print(
+                        f"[Lyrics] Layer 1 youtube_sub_ctc median_ctc={float(np.median(yt_ctc_vals)):.3f} < 0.06; "
+                        "falling through to full Stage-1 + Stage-2 alignment.",
+                        file=sys.stderr,
+                        flush=True,
                     )
             # Stage-2 skipped -> keep these exact human YouTube lines ONLY if they cover vocals and weren't upgraded!
             if cc_covers_vocals and not cc_upgraded_to_duet:
@@ -11214,7 +11920,9 @@ def main() -> int:
 
         # Layer 2: Generic parallel official lyrics lookup (Multi-Song Title Set -> LRCLIB + NetEase + YT Desc)
         update("running", 25, "搜尋歌詞中...")
-        has_mashup_kw = bool(MASHUP_KEYWORDS_RE.search(title))
+        has_mashup_kw = bool(MASHUP_KEYWORDS_RE.search(title)) or (
+            (duration >= 330.0) and bool(LONG_ONLY_MASHUP_KEYWORDS_RE.search(title))
+        )
         bracket_count_title = len(re.findall(r"《[^》]{1,48}》|「[^」]{1,48}」|『[^』]{1,48}』", title or ""))
         is_mashup_title = has_mashup_kw or (bracket_count_title >= 3) or (
             (duration == 0.0 or duration >= 330.0) and bool(re.search(r"》\s*《|」\s*「|』\s*『", title or ""))
@@ -11257,6 +11965,45 @@ def main() -> int:
         audio_16k, db_profile, step_sec, first_onset = (
             cached_vocal_profile if cached_vocal_profile is not None else detect_vocal_energy_profile(vocals_path)
         )
+
+        # First-Principles Pure-Instrumental / No-Vocal Acoustic Gate:
+        # Prevents guitar-backing / karaoke / off-vocal tracks (0% singing vocals, e.g. TSoyXHCvoVU) from
+        # force-aligning 90+ official lines into 5s of guitar bleed as 96 overlapping 0.15s garbage lines!
+        is_pure_inst, inst_stats = _is_pure_instrumental_audio(db_profile, step_sec)
+        if is_pure_inst:
+            audio_dur_inst = len(audio_16k) / 16000.0 if len(audio_16k) > 0 else duration
+            print(
+                f"[Lyrics] Pure-instrumental / no-vocal stem detected (stats={inst_stats}); bypassing forced alignment.",
+                file=sys.stderr,
+                flush=True,
+            )
+            if lrc_synced and len(lrc_synced) >= 6:
+                lrc_end_i = float(lrc_synced[-1]["end"])
+                if audio_dur_inst <= 0.0 or (lrc_end_i <= audio_dur_inst + 20.0 and abs(lrc_end_i - audio_dur_inst) <= max(45.0, audio_dur_inst * 0.25)):
+                    clean_inst_lrc = []
+                    for ln in lrc_synced:
+                        ns = round(max(0.0, float(ln["start"])), 2)
+                        ne = round(min(audio_dur_inst if audio_dur_inst > 0 else lrc_end_i, max(ns + 0.35, float(ln["end"]))), 2)
+                        if ne <= ns:
+                            continue
+                        ws_i = ln.get("words") or _even_words_for_line(ln.get("text", ""), ns, ne)
+                        clean_inst_lrc.append({"start": ns, "end": ne, "text": ln["text"], "words": ws_i})
+                    if len(clean_inst_lrc) >= 6:
+                        return _emit_lyrics_result(
+                            "instrumental_lrc_sync", "純伴奏同步歌詞", clean_inst_lrc,
+                            audio_ref=None, db_ref=db_profile, step_ref=step_sec, quality_override="official",
+                        )
+            notice_end = round(min(12.0, max(4.0, audio_dur_inst * 0.15)), 2) if audio_dur_inst > 0 else 8.0
+            notice_txt = "純音樂／純伴奏影片（未偵測到原唱人聲）"
+            return _emit_lyrics_result(
+                "instrumental_no_vocals",
+                "純伴奏",
+                [{"start": 0.5, "end": notice_end, "text": notice_txt, "words": _even_words_for_line(notice_txt, 0.5, notice_end)}],
+                audio_ref=None,
+                db_ref=db_profile,
+                step_ref=step_sec,
+                quality_override="official",
+            )
 
         # First-Principles Semantic Identity & Divergent-Sibling Disambiguation Gate:
         # Fires whenever:
@@ -11397,12 +12144,12 @@ def main() -> int:
                     lrc_src = "YouTube Human Subtitles (Official)"
 
         # Tier 0 (Studio Commercial Word-Level NetEase YRC): instant millisecond KTV timing when verified
-        # against THIS video's actual vocals by all 4 strict acoustic version gates (blocks Story MVs & live edits!).
+        # against THIS video's actual vocals by all 6 strict acoustic + phonetic gates (blocks Story MVs & live edits!).
         if lrc_synced and not force_ai and len(lrc_synced) >= 6 and len(audio_16k) > 0:
             is_word_timed_yrc = sum(1 for ln in lrc_synced if ln.get("words")) >= max(6, int(0.85 * len(lrc_synced)))
             if is_word_timed_yrc:
                 verified_yrc = _verify_and_shift_yrc_against_vocals(
-                    lrc_synced, audio_16k, db_profile, step_sec, first_onset
+                    lrc_synced, audio_16k, db_profile, step_sec, first_onset, device_mode=args.device_mode
                 )
                 if verified_yrc and len(verified_yrc) >= 6:
                     return _emit_lyrics_result(
@@ -11411,13 +12158,17 @@ def main() -> int:
                     )
 
         # Fast-path acoustic alignment when we have studio LRC scaffold (~2.0s total with 20ms CTC!):
-        # Auto-compensate MV-vs-Spotify intro offset AND enforce 3 acoustic gates:
-        # (1) tail uncovered vocals < 10s, (2) overall vocal span matches LRC span within 5s (blocks Story MVs!),
-        # (3) active vocal hit ratio >= 85% (blocks edits/medleys/wrong-version LRC!).
+        # Uses vectorized 20ms FFT vocal-mask cross-correlation (immune to spoken MV intros/count-ins!)
+        # AND enforces 3 acoustic gates + post-CTC phoneme confidence floor!
         if lrc_synced and not force_ai and len(lrc_synced) >= 4 and len(audio_16k) > 0:
-            shift = first_onset - float(lrc_synced[0]["start"])
-            eff_shift = shift if abs(shift) > 0.6 else 0.0
             audio_dur = len(audio_16k) / 16000.0
+            db20_lrc = _compute_db_profile_20ms(audio_16k, 0.02)
+            thr20_lrc = _adaptive_vocal_threshold_db(db20_lrc, margin_db=0.0) if len(db20_lrc) > 0 else -40.0
+            fft_shift_lrc = _estimate_fft_vocal_shift(
+                lrc_synced, audio_dur, db20_lrc, (db20_lrc > thr20_lrc), max_shift_sec=12.0, use_words=False
+            ) if len(db20_lrc) >= 250 else None
+            shift = fft_shift_lrc if fft_shift_lrc is not None else (first_onset - float(lrc_synced[0]["start"]))
+            eff_shift = shift if abs(shift) > 0.35 else 0.0
             lrc_tail_end = float(lrc_synced[-1]["end"]) + eff_shift
             lrc_covers_audio = True
             if len(db_profile) > 0 and step_sec > 0:
@@ -11467,13 +12218,22 @@ def main() -> int:
                     title_hint=full_title_hint,
                 )
                 if s2_eng and len(s2_lines) >= 4:
-                    return _emit_lyrics_result(
-                        "lrclib_ctc_align" if s2_eng == "ctc" else "lrclib_qwen3_align",
-                        "同步歌詞",
-                        s2_lines,
-                        audio_ref=audio_16k,
-                        db_ref=db_profile,
-                        step_ref=step_sec,
+                    lrc_ctc_vals = [float(ln.get("_ctc_conf") or 0.0) for ln in s2_lines if ln.get("_ctc_conf") is not None]
+                    lrc_ctc_ok = (not lrc_ctc_vals) or (float(np.median(lrc_ctc_vals)) >= 0.07)
+                    if lrc_ctc_ok:
+                        return _emit_lyrics_result(
+                            "lrclib_ctc_align" if s2_eng == "ctc" else "lrclib_qwen3_align",
+                            "同步歌詞",
+                            s2_lines,
+                            audio_ref=audio_16k,
+                            db_ref=db_profile,
+                            step_ref=step_sec,
+                        )
+                    print(
+                        f"[Lyrics] Layer 2 lrclib_ctc_align median_ctc={float(np.median(lrc_ctc_vals)):.3f} < 0.07; "
+                        "falling through to full Stage-1 + Stage-2 alignment.",
+                        file=sys.stderr,
+                        flush=True,
                     )
 
         # Layer 2B: Automatic Shazam audio fingerprinting when title did NOT resolve >=2 multi-song pools or found nothing.
