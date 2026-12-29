@@ -979,7 +979,7 @@ def test_line_overlap_hog_burst_and_cross_layer_fixes() -> None:
     assert "valid_empty" in st_src, "storage.py must accept valid empty _catalog.json!"
     assert "self._bump_lyrics_upload_gen(video_id)" in sep_src and "ev.wait(timeout=320.0)" in sep_src
     assert "self._lyrics_upload_epoch" in sep_src, "delete_cache clear-all must invalidate pending uploads via epoch!"
-    assert "await Task.Run(() => StopBackend());" in tray_src and "for (int attempt = 0; attempt < 24" in tray_src
+    assert "await StopBackendAsync();" in tray_src and "await StartBackendAsync();" in tray_src and "for (int attempt = 0; attempt < 50" in tray_src
     assert not (ROOT / "public" / "assets" / "aistudio").exists(), "Leaked aistudio screenshots must not exist in repo!"
     print("[PASS] Line overlap/hog-burst resolver, EN syllable CDF, empty _catalog.json, upload-gen invalidation & TrayApp polling")
 
@@ -4567,9 +4567,24 @@ def test_full_stack_hardening_invariants() -> None:
         else:
             os.environ["CUDA_VISIBLE_DEVICES"] = old_cvd
 
-    # 5) TrayApp GDI leak, non-blocking stop, flicker & gateway sync invariants
+    # 5) TrayApp GDI leak, non-blocking stop, flicker, gateway sync & self-healing zombie-mutex/start-stop invariants
     tray_cs = (ROOT / "tray-app" / "TrayApp.cs").read_text(encoding="utf-8")
-    assert "StopBackendAsync()" in tray_cs and "KARAOKE_GATEWAY_URL" in tray_cs and "stableActSig" in tray_cs
+    for tok in (
+        "StopBackendAsync()",
+        "StartBackendAsync()",
+        "KARAOKE_GATEWAY_URL",
+        "stableActSig",
+        "_lifecycleGen",
+        "KillZombieSiblings()",
+        "ShowAckEventName",
+        "_trayMenu.Close()",
+        "Environment.Exit(0)",
+        "procToStop.EnableRaisingEvents = false;",
+    ):
+        assert tok in tray_cs, f"Missing TrayApp hardening invariant: {tok}"
+    # Lock-discipline invariant: StopBackendCore MUST detach _backendProcess under O(1) lock and NEVER call Dispose() inside lock(_procLock)!
+    stop_core_body = tray_cs.split("private void StopBackendCore()")[1].split("private async Task PollAllAsync()")[0]
+    assert "procToStop = _backendProcess;" in stop_core_body and stop_core_body.index("}") < stop_core_body.index("procToStop.Dispose()")
     lw_body = tray_cs.split("private void LayoutWorkspace()")[1].split("private void BuildTray()")[0]
     assert "new Font(" not in lw_body, "GDI Font handle leak inside LayoutWorkspace()!"
 

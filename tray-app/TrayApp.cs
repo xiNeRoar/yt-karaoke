@@ -21,9 +21,31 @@ namespace YtKaraokeTray
     {
         private const string MutexName = "Global\\YtAiKaraokeTrayController_SingleInstance";
         private const string ShowEventName = "Global\\YtAiKaraokeTrayController_ShowWindow";
+        private const string ShowAckEventName = "Global\\YtAiKaraokeTrayController_ShowAck";
 
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
+
+        private static void KillZombieSiblings()
+        {
+            int myPid = Process.GetCurrentProcess().Id;
+            string myName = Process.GetCurrentProcess().ProcessName;
+            try
+            {
+                foreach (var p in Process.GetProcessesByName(myName))
+                {
+                    try
+                    {
+                        if (p.Id == myPid) continue;
+                        p.Kill();
+                        p.WaitForExit(2000);
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+        }
 
         [STAThread]
         static void Main()
@@ -32,22 +54,77 @@ namespace YtKaraokeTray
             ServicePointManager.Expect100Continue = false;
             ServicePointManager.DefaultConnectionLimit = 16;
 
-            bool createdNew;
-            using (var mutex = new Mutex(true, MutexName, out createdNew))
+            Mutex mutex = null;
+            bool createdNew = false;
+            try
             {
+                mutex = new Mutex(true, MutexName, out createdNew);
                 if (!createdNew)
+                {
+                    bool acked = false;
+                    try
+                    {
+                        EventWaitHandle ackEv = null;
+                        try { ackEv = EventWaitHandle.OpenExisting(ShowAckEventName); ackEv.Reset(); } catch { }
+                        try
+                        {
+                            using (var ev = EventWaitHandle.OpenExisting(ShowEventName)) ev.Set();
+                            if (ackEv != null) acked = ackEv.WaitOne(1200);
+                        }
+                        finally { if (ackEv != null) ackEv.Dispose(); }
+                    }
+                    catch { }
+
+                    if (acked)
+                    {
+                        return;
+                    }
+
+                    // Existing instance failed to acknowledge (zombie process after quit/crash):
+                    // self-heal by terminating the zombie and reclaiming the single-instance mutex!
+                    try { mutex.Dispose(); } catch { }
+                    mutex = null;
+                    KillZombieSiblings();
+                    for (int attempt = 0; attempt < 15 && !createdNew; attempt++)
+                    {
+                        Thread.Sleep(200);
+                        try
+                        {
+                            mutex = new Mutex(true, MutexName, out createdNew);
+                            if (!createdNew)
+                            {
+                                try { mutex.Dispose(); } catch { }
+                                mutex = null;
+                            }
+                        }
+                        catch { }
+                    }
+                    if (!createdNew) return;
+                }
+
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += (s, e) =>
                 {
                     try
                     {
-                        using (var ev = EventWaitHandle.OpenExisting(ShowEventName)) ev.Set();
+                        string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".gemini\antigravity\scratch\yt-karaoke\backend\tmp");
+                        Directory.CreateDirectory(logDir);
+                        File.AppendAllText(Path.Combine(logDir, "tray_error.log"), DateTime.Now.ToString("s") + " " + e.Exception + Environment.NewLine, Encoding.UTF8);
                     }
                     catch { }
-                    return;
-                }
+                };
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new MainForm(ShowEventName));
+                Application.Run(new MainForm(ShowEventName, ShowAckEventName));
+            }
+            finally
+            {
+                if (mutex != null)
+                {
+                    try { if (createdNew) mutex.ReleaseMutex(); } catch { }
+                    try { mutex.Dispose(); } catch { }
+                }
             }
         }
     }
@@ -345,11 +422,15 @@ namespace YtKaraokeTray
 
         private readonly ProcessJobTracker _jobTracker = new ProcessJobTracker();
         private readonly EventWaitHandle _showWindowEvent;
+        private readonly EventWaitHandle _showAckEvent;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
 
         private Process _backendProcess;
         private readonly object _procLock = new object();
+        private readonly List<string> _recentStartupStderr = new List<string>();
+        private long _lifecycleGen = 0;
+        private bool _transitionInFlight = false;
         private bool _isExiting = false;
         private bool _pollInFlight = false;
         private bool _trayHintShown = false;
@@ -480,7 +561,7 @@ namespace YtKaraokeTray
             return (int)Math.Round(px * _dpiScale);
         }
 
-        public MainForm(string showEventName)
+        public MainForm(string showEventName, string showAckEventName)
         {
             using (var g = Graphics.FromHwnd(IntPtr.Zero))
             {
@@ -502,6 +583,7 @@ namespace YtKaraokeTray
             _fontMono = new Font("Consolas", 9.2f, FontStyle.Regular);
 
             _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName);
+            _showAckEvent = new EventWaitHandle(false, EventResetMode.ManualReset, showAckEventName);
             _iconRunning = CreateTrayIcon(true);
             _iconStopped = CreateTrayIcon(false);
 
@@ -520,7 +602,7 @@ namespace YtKaraokeTray
                 if (!_backendOnline)
                 {
                     await AutoSyncOnStartupAsync();
-                    StartBackend();
+                    await StartBackendAsync();
                 }
             };
         }
@@ -685,7 +767,7 @@ namespace YtKaraokeTray
             _btnToggleServer.Click += async (s, e) =>
             {
                 if (_backendOnline || _starting) await StopBackendAsync();
-                else StartBackend();
+                else await StartBackendAsync();
             };
             Controls.Add(_btnToggleServer);
 
@@ -1130,7 +1212,7 @@ namespace YtKaraokeTray
             _trayToggleItem = new ToolStripMenuItem("停止唱K 服務", null, async (s, e) =>
             {
                 if (_backendOnline || _starting) await StopBackendAsync();
-                else StartBackend();
+                else await StartBackendAsync();
             });
             _trayMenu.Items.Add(_trayToggleItem);
 
@@ -1190,7 +1272,14 @@ namespace YtKaraokeTray
             {
                 while (!_cts.IsCancellationRequested)
                 {
-                    try { if (_showWindowEvent.WaitOne(500) && !IsDisposed && IsHandleCreated) BeginInvoke((Action)RestoreFromTray); }
+                    try
+                    {
+                        if (_showWindowEvent.WaitOne(500) && !_isExiting && !IsDisposed && IsHandleCreated)
+                        {
+                            try { _showAckEvent.Set(); } catch { }
+                            BeginInvoke((Action)RestoreFromTray);
+                        }
+                    }
                     catch { break; }
                 }
             });
@@ -1219,69 +1308,228 @@ namespace YtKaraokeTray
             catch { }
         }
 
-        private void StartBackend()
+        private void SetToggleEnabled(bool enabled)
         {
-            lock (_procLock)
+            if (IsDisposed) return;
+            if (InvokeRequired)
             {
-                if (_backendProcess != null && !_backendProcess.HasExited) return;
-                if (!File.Exists(PythonExe) || !File.Exists(MainPy))
-                {
-                    MessageBox.Show("搵唔到 Backend Python 環境：\n" + PythonExe, "啟動失敗", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return;
-                }
-                _starting = true;
-                UpdateOfflineUI();
+                try { BeginInvoke((Action)(() => SetToggleEnabled(enabled))); } catch { }
+                return;
+            }
+            if (_btnToggleServer != null && !_btnToggleServer.IsDisposed) _btnToggleServer.Enabled = enabled;
+            if (_trayToggleItem != null) _trayToggleItem.Enabled = enabled;
+        }
 
-                var psi = new ProcessStartInfo
-                {
-                    FileName = PythonExe,
-                    Arguments = "-u \"" + MainPy + "\"",
-                    WorkingDirectory = BackendDir,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    StandardOutputEncoding = Encoding.UTF8,
-                    StandardErrorEncoding = Encoding.UTF8
-                };
-                psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
-                psi.EnvironmentVariables["KARAOKE_DEVICE"] = _deviceMode;
-                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KARAOKE_MIN_FREE_VRAM_MB")))
-                {
-                    psi.EnvironmentVariables["KARAOKE_MIN_FREE_VRAM_MB"] = "2200";
-                }
-                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KARAOKE_GATEWAY_URL")))
-                {
-                    psi.EnvironmentVariables["KARAOKE_GATEWAY_URL"] = "https://karaoke.xinehub.com";
-                }
+        private async Task<bool> StartBackendAsync()
+        {
+            if (_transitionInFlight || _isExiting || IsDisposed) return false;
+            if (!File.Exists(PythonExe) || !File.Exists(MainPy))
+            {
+                MessageBox.Show("搵唔到 Backend Python 環境：\n" + PythonExe, "啟動失敗", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
 
-                var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-                proc.OutputDataReceived += (s, e) => AppendLog(e.Data);
-                proc.ErrorDataReceived += (s, e) => AppendLog(e.Data);
-                proc.Exited += (s, e) =>
+            _transitionInFlight = true;
+            long myGen = Interlocked.Increment(ref _lifecycleGen);
+            _starting = true;
+            _backendOnline = false;
+            SetToggleEnabled(false);
+            UpdateOfflineUI();
+
+            string spawnErr = null;
+            Process launchedProc = null;
+            try
+            {
+                await Task.Run(() =>
                 {
-                    bool isCurrent;
+                    Process staleProc = null;
                     lock (_procLock)
                     {
-                        isCurrent = (_backendProcess == proc);
-                        if (isCurrent)
+                        if (_backendProcess != null)
                         {
-                            _starting = false;
-                            _backendOnline = false;
+                            bool stillAlive = false;
+                            try { stillAlive = !_backendProcess.HasExited; } catch { stillAlive = false; }
+                            if (stillAlive)
+                            {
+                                launchedProc = _backendProcess;
+                                return;
+                            }
+                            staleProc = _backendProcess;
+                            _backendProcess = null;
                         }
                     }
-                    if (!isCurrent) return;
-                    AppendLog("[System] Backend process exited.");
-                    if (!IsDisposed && IsHandleCreated) BeginInvoke((Action)UpdateOfflineUI);
-                };
+                    // NEVER call Process.Dispose() while holding _procLock (prevents CLR Exited-event AB-BA deadlock!)
+                    if (staleProc != null)
+                    {
+                        try { staleProc.EnableRaisingEvents = false; } catch { }
+                        try { staleProc.Dispose(); } catch { }
+                    }
 
-                proc.Start();
-                _jobTracker.AddProcess(proc);
-                proc.BeginOutputReadLine();
-                proc.BeginErrorReadLine();
-                _backendProcess = proc;
-                AppendLog("[System] Backend started (PID " + proc.Id + ").");
+                    // Clear any orphaned Python listener still clinging to port 18765 before spawning fresh uvicorn
+                    foreach (int pid in FindListeningPidsOnPort(18765))
+                    {
+                        try
+                        {
+                            using (var oldP = Process.GetProcessById(pid))
+                            {
+                                string pn = (oldP.ProcessName ?? "").ToLowerInvariant();
+                                if (pn == "python" || pn == "pythonw" || pn == "uv") KillPidTree(pid);
+                            }
+                        }
+                        catch { }
+                    }
+
+                    lock (_recentStartupStderr) { _recentStartupStderr.Clear(); }
+
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = PythonExe,
+                        Arguments = "-u \"" + MainPy + "\"",
+                        WorkingDirectory = BackendDir,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8
+                    };
+                    psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+                    psi.EnvironmentVariables["KARAOKE_DEVICE"] = _deviceMode;
+                    if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KARAOKE_MIN_FREE_VRAM_MB")))
+                    {
+                        psi.EnvironmentVariables["KARAOKE_MIN_FREE_VRAM_MB"] = "2200";
+                    }
+                    if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KARAOKE_GATEWAY_URL")))
+                    {
+                        psi.EnvironmentVariables["KARAOKE_GATEWAY_URL"] = "https://karaoke.xinehub.com";
+                    }
+
+                    var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                    proc.OutputDataReceived += (s, e) =>
+                    {
+                        if (!string.IsNullOrEmpty(e.Data))
+                        {
+                            lock (_recentStartupStderr)
+                            {
+                                if (_recentStartupStderr.Count > 24) _recentStartupStderr.RemoveAt(0);
+                                _recentStartupStderr.Add(e.Data);
+                            }
+                            AppendLog(e.Data);
+                        }
+                    };
+                    proc.ErrorDataReceived += (s, e) =>
+                    {
+                        if (!string.IsNullOrEmpty(e.Data))
+                        {
+                            lock (_recentStartupStderr)
+                            {
+                                if (_recentStartupStderr.Count > 24) _recentStartupStderr.RemoveAt(0);
+                                _recentStartupStderr.Add(e.Data);
+                            }
+                            AppendLog(e.Data);
+                        }
+                    };
+                    proc.Exited += (s, e) =>
+                    {
+                        bool isCurrent;
+                        lock (_procLock)
+                        {
+                            isCurrent = (_backendProcess == proc);
+                            if (isCurrent)
+                            {
+                                _backendProcess = null;
+                                _starting = false;
+                                _backendOnline = false;
+                            }
+                        }
+                        if (!isCurrent) return;
+                        AppendLog("[System] Backend process exited.");
+                        if (!_isExiting && !IsDisposed && IsHandleCreated) BeginInvoke((Action)UpdateOfflineUI);
+                    };
+
+                    try
+                    {
+                        proc.Start();
+                        _jobTracker.AddProcess(proc);
+                        lock (_procLock) { _backendProcess = proc; }
+                        proc.BeginOutputReadLine();
+                        proc.BeginErrorReadLine();
+                        launchedProc = proc;
+                        AppendLog("[System] Backend started (PID " + proc.Id + ").");
+                    }
+                    catch (Exception ex)
+                    {
+                        spawnErr = ex.Message;
+                        try { proc.EnableRaisingEvents = false; } catch { }
+                        try { proc.Dispose(); } catch { }
+                    }
+                });
+
+                if (spawnErr != null || launchedProc == null)
+                {
+                    _starting = false;
+                    _backendOnline = false;
+                    AppendLog("[System] Failed to start backend: " + (spawnErr ?? "unknown error"));
+                    UpdateOfflineUI();
+                    if (!_isExiting && !IsDisposed)
+                    {
+                        MessageBox.Show("無法啟動本機唱K 服務：\n\n" + (spawnErr ?? "未知錯誤"), "啟動失敗", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    return false;
+                }
+
+                // Re-enable toggle while waiting so user can still cancel startup if desired
+                SetToggleEnabled(true);
+                _transitionInFlight = false;
+
+                // Actively verify /api/health comes online (up to 25s) so UI updates immediately instead of leaving user guessing
+                for (int attempt = 0; attempt < 50 && !_isExiting && !IsDisposed; attempt++)
+                {
+                    if (Interlocked.Read(ref _lifecycleGen) != myGen) return false;
+                    bool exitedEarly = false;
+                    try { exitedEarly = launchedProc.HasExited; } catch { exitedEarly = true; }
+                    if (exitedEarly)
+                    {
+                        string tail;
+                        lock (_recentStartupStderr) { tail = string.Join(Environment.NewLine, _recentStartupStderr); }
+                        _starting = false;
+                        _backendOnline = false;
+                        UpdateOfflineUI();
+                        AppendLog("[System] Backend exited before becoming ready.");
+                        if (!_isExiting && !IsDisposed)
+                        {
+                            MessageBox.Show("唱K 服務啟動中途退出：\n\n" + (string.IsNullOrEmpty(tail) ? "請查看右側系統實時日誌。" : tail), "啟動失敗", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                        return false;
+                    }
+                    string healthCheck = await HttpRequestAsync("GET", "/api/health", null, 1000, false);
+                    if (Interlocked.Read(ref _lifecycleGen) != myGen) return false;
+                    if (!string.IsNullOrEmpty(healthCheck))
+                    {
+                        await PollAllAsync();
+                        return _backendOnline;
+                    }
+                    await Task.Delay(500);
+                }
+
+                if (Interlocked.Read(ref _lifecycleGen) == myGen && !_backendOnline)
+                {
+                    _starting = false;
+                    UpdateOfflineUI();
+                    AppendLog("[System] Backend startup timed out after 25s.");
+                }
+                return _backendOnline;
             }
+            finally
+            {
+                _transitionInFlight = false;
+                SetToggleEnabled(true);
+            }
+        }
+
+        private void StartBackend()
+        {
+            Task<bool> _ignored = StartBackendAsync();
         }
 
         private List<int> FindListeningPidsOnPort(int port)
@@ -1347,17 +1595,27 @@ namespace YtKaraokeTray
 
         private async Task StopBackendAsync()
         {
+            if (_transitionInFlight) return;
+            _transitionInFlight = true;
+            Interlocked.Increment(ref _lifecycleGen);
+            SetToggleEnabled(false);
             if (_btnToggleServer != null && !_btnToggleServer.IsDisposed)
             {
-                _btnToggleServer.Enabled = false;
                 _btnToggleServer.Text = "停止中...";
             }
-            await Task.Run(() => StopBackendCore());
-            if (!IsDisposed)
+            try
             {
-                AppendLog("[System] Backend stopped.");
-                UpdateOfflineUI();
-                if (_btnToggleServer != null && !_btnToggleServer.IsDisposed) _btnToggleServer.Enabled = true;
+                await Task.Run(() => StopBackendCore());
+            }
+            finally
+            {
+                _transitionInFlight = false;
+                if (!_isExiting && !IsDisposed)
+                {
+                    AppendLog("[System] Backend stopped.");
+                    UpdateOfflineUI();
+                    SetToggleEnabled(true);
+                }
             }
         }
 
@@ -1370,65 +1628,84 @@ namespace YtKaraokeTray
 
         private void StopBackendCore()
         {
+            // Detach _backendProcess under an O(1) lock BEFORE any network I/O, taskkill, or Dispose!
+            // Calling Process.Dispose() while holding _procLock deadlocks against proc.Exited waiting on _procLock.
+            Process procToStop = null;
+            int procPid = 0;
             lock (_procLock)
             {
                 _starting = false;
+                _backendOnline = false;
+                procToStop = _backendProcess;
+                _backendProcess = null;
+            }
 
+            if (procToStop != null)
+            {
+                try { procToStop.EnableRaisingEvents = false; } catch { }
+                try { if (!procToStop.HasExited) procPid = procToStop.Id; } catch { }
+            }
+
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(ApiBase + "/api/admin/shutdown");
+                req.Method = "POST";
+                req.Timeout = 1500;
+                req.ReadWriteTimeout = 1500;
+                string tok = ReadAdminToken();
+                if (!string.IsNullOrEmpty(tok)) req.Headers["X-Admin-Token"] = tok;
+                req.ContentLength = 0;
+                using (var resp = (HttpWebResponse)req.GetResponse()) { }
+                Thread.Sleep(250);
+            }
+            catch { }
+
+            if (procToStop != null)
+            {
                 try
                 {
-                    var req = (HttpWebRequest)WebRequest.Create(ApiBase + "/api/admin/shutdown");
-                    req.Method = "POST";
-                    req.Timeout = 1500;
-                    req.ReadWriteTimeout = 1500;
-                    string tok = ReadAdminToken();
-                    if (!string.IsNullOrEmpty(tok)) req.Headers["X-Admin-Token"] = tok;
-                    req.ContentLength = 0;
-                    using (var resp = (HttpWebResponse)req.GetResponse()) { }
-                    Thread.Sleep(250);
+                    if (procPid > 0 && !procToStop.HasExited) KillPidTree(procPid);
                 }
                 catch { }
-
-                if (_backendProcess != null)
+                finally
                 {
-                    try
-                    {
-                        if (!_backendProcess.HasExited) KillPidTree(_backendProcess.Id);
-                    }
-                    catch { }
-                    finally
-                    {
-                        try { _backendProcess.Dispose(); } catch { }
-                        _backendProcess = null;
-                    }
+                    try { procToStop.Dispose(); } catch { }
                 }
+            }
 
-                foreach (int pid in FindListeningPidsOnPort(18765))
+            foreach (int pid in FindListeningPidsOnPort(18765))
+            {
+                try
                 {
-                    try
+                    using (var proc = Process.GetProcessById(pid))
                     {
-                        using (var proc = Process.GetProcessById(pid))
+                        string pname = (proc.ProcessName ?? "").ToLowerInvariant();
+                        if (pname == "python" || pname == "pythonw" || pname == "uv")
                         {
-                            string pname = (proc.ProcessName ?? "").ToLowerInvariant();
-                            if (pname == "python" || pname == "pythonw" || pname == "uv")
-                            {
-                                KillPidTree(pid);
-                            }
+                            KillPidTree(pid);
                         }
                     }
-                    catch { }
                 }
+                catch { }
+            }
 
-                _backendOnline = false;
+            // Wait briefly until port 18765 is actually released so an immediate restart never hits Errno 10048
+            for (int w = 0; w < 10; w++)
+            {
+                if (FindListeningPidsOnPort(18765).Count == 0) break;
+                Thread.Sleep(150);
             }
         }
 
         private async Task PollAllAsync()
         {
-            if (_pollInFlight || IsDisposed) return;
+            if (_pollInFlight || _isExiting || IsDisposed) return;
             _pollInFlight = true;
+            long pollGen = Interlocked.Read(ref _lifecycleGen);
             try
             {
                 string healthRaw = await HttpRequestAsync("GET", "/api/health", null, 1800, false);
+                if (Interlocked.Read(ref _lifecycleGen) != pollGen || _isExiting || IsDisposed) return;
                 if (healthRaw == null)
                 {
                     _backendOnline = false;
@@ -1444,6 +1721,7 @@ namespace YtKaraokeTray
                     return;
                 }
 
+                if (Interlocked.Read(ref _lifecycleGen) != pollGen || _isExiting || IsDisposed) return;
                 _backendOnline = true;
                 _starting = false;
                 _deviceMode = GetStr(h, "device_mode", "auto");
@@ -2141,20 +2419,9 @@ namespace YtKaraokeTray
                     }
 
                     if (_btnCheckUpdate != null && !IsDisposed) _btnCheckUpdate.Text = "重啟中...";
-                    await Task.Run(() => StopBackend());
-                    await Task.Delay(500);
-                    StartBackend();
-                    bool becameOnline = false;
-                    for (int attempt = 0; attempt < 24 && !IsDisposed; attempt++)
-                    {
-                        await Task.Delay(500);
-                        string healthCheck = await HttpRequestAsync("GET", "/api/health", null, 1200, false);
-                        if (!string.IsNullOrEmpty(healthCheck))
-                        {
-                            becameOnline = true;
-                            break;
-                        }
-                    }
+                    await StopBackendAsync();
+                    await Task.Delay(400);
+                    bool becameOnline = await StartBackendAsync();
                     await PollAllAsync();
                     if (becameOnline || _backendOnline)
                     {
@@ -2163,7 +2430,7 @@ namespace YtKaraokeTray
                 }
                 else
                 {
-                    StartBackend();
+                    await StartBackendAsync();
                 }
 
                 if (_btnCheckUpdate != null && !IsDisposed) _btnCheckUpdate.Text = "已更新 ✓";
@@ -2522,17 +2789,37 @@ namespace YtKaraokeTray
         private void QuitApplication()
         {
             _isExiting = true;
-            _cts.Cancel();
-            _pollTimer.Stop();
-            StopBackend();
-            _trayIcon.Visible = false;
-            _trayIcon.Dispose();
-            if (_iconRunning != null) { _iconRunning.Dispose(); _iconRunning = null; }
-            if (_iconStopped != null) { _iconStopped.Dispose(); _iconStopped = null; }
-            if (_fontModeActive != null) { _fontModeActive.Dispose(); _fontModeActive = null; }
-            if (_fontModeNormal != null) { _fontModeNormal.Dispose(); _fontModeNormal = null; }
-            _jobTracker.Dispose();
-            Application.Exit();
+            Interlocked.Increment(ref _lifecycleGen);
+            try
+            {
+                try { _cts.Cancel(); } catch { }
+                try { _pollTimer.Stop(); } catch { }
+                // Close & dispose ContextMenuStrip BEFORE shutdown so no modal tray menu pump can ever keep a zombie process alive!
+                try { if (_trayMenu != null) { _trayMenu.Close(); _trayMenu.Dispose(); } } catch { }
+                try { StopBackendCore(); } catch { }
+                try
+                {
+                    if (_trayIcon != null)
+                    {
+                        _trayIcon.Visible = false;
+                        _trayIcon.Dispose();
+                    }
+                }
+                catch { }
+                if (_iconRunning != null) { try { _iconRunning.Dispose(); } catch { } _iconRunning = null; }
+                if (_iconStopped != null) { try { _iconStopped.Dispose(); } catch { } _iconStopped = null; }
+                if (_fontModeActive != null) { try { _fontModeActive.Dispose(); } catch { } _fontModeActive = null; }
+                if (_fontModeNormal != null) { try { _fontModeNormal.Dispose(); } catch { } _fontModeNormal = null; }
+                try { _jobTracker.Dispose(); } catch { }
+                try { _showWindowEvent.Dispose(); } catch { }
+                try { _showAckEvent.Dispose(); } catch { }
+                try { Application.Exit(); } catch { }
+            }
+            finally
+            {
+                // Guaranteed OS-level exit so the single-instance Mutex is ALWAYS released immediately (zero zombie lockouts!)
+                Environment.Exit(0);
+            }
         }
     }
 
