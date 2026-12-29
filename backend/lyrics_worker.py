@@ -242,7 +242,10 @@ def _sanitize_lyric_lines_output(
         if not raw_t:
             continue
         if filter_credits and (
-            CREDIT_LINE_RE.match(raw_t) or SECTION_HEADER_RE.match(raw_t) or _is_instrumental_placeholder(raw_t)
+            CREDIT_LINE_RE.match(raw_t)
+            or LEGAL_BOILERPLATE_RE.search(raw_t)
+            or SECTION_HEADER_RE.match(raw_t)
+            or _is_instrumental_placeholder(raw_t)
         ):
             continue
         pre_cleaned.append({**ln, "text": raw_t})
@@ -255,7 +258,10 @@ def _sanitize_lyric_lines_output(
         if not clean_t:
             continue
         if filter_credits and (
-            CREDIT_LINE_RE.match(clean_t) or SECTION_HEADER_RE.match(clean_t) or _is_instrumental_placeholder(clean_t)
+            CREDIT_LINE_RE.match(clean_t)
+            or LEGAL_BOILERPLATE_RE.search(clean_t)
+            or SECTION_HEADER_RE.match(clean_t)
+            or _is_instrumental_placeholder(clean_t)
         ):
             continue
         if clean_t:
@@ -1922,10 +1928,16 @@ def fetch_official_lyrics(
                             best_synced_is_yrc = False
 
     # 3) Unified YouTube Description fusion:
-    #    Catches 改詞版 / parodies / brand-new tracks AND official duet MVs whose description carries artist-published
-    #    speaker labels (e.g. 'C:'/'M:'/'D:', 'J:'/'T:'/'J+T:', or '男：'/'女：') that crowd-sourced LRCLIB/NetEase
-    #    stripped or degraded (when best_synced is None so zero verified YRC/synced timing is lost!).
-    if yt_desc and (not best_lines or _pool_duet_tag_count(best_lines) < 2 or not best_artist_matched or best_synced is None):
+    #    Catches 改詞版 / parodies / brand-new tracks, official duet MVs with artist-published speaker labels,
+    #    AND uncensored official label descriptions when Mainland NetEase censored or altered lyrics
+    #    (strictly preserving verified Tier-0 NetEase YRC and duet speaker tags!).
+    if yt_desc and (
+        not best_lines
+        or _pool_duet_tag_count(best_lines) < 2
+        or not best_artist_matched
+        or best_synced is None
+        or (best_source.startswith("NetEase") and not best_synced_is_yrc)
+    ):
         desc_lines = extract_lyrics_from_description(yt_desc)
         if desc_lines:
             def _cjk_line_frac(ls_p: list[str]) -> float:
@@ -1943,12 +1955,28 @@ def fetch_official_lyrics(
                 and (desc_cjk != best_cjk)
                 and (desc_cjk == ctx_has_cjk)
             )
+            desc_same_song = bool(best_lines) and _sources_represent_same_song(best_lines, desc_lines, min_completeness=0.90)
             desc_richer_duet = (
                 _has_verified_duet_tags(desc_lines)
                 and _sources_represent_same_song(best_lines, desc_lines)
                 and (
                     _pool_duet_tag_count(best_lines) < 2
                     or (best_synced is None and _pool_duet_tag_count(desc_lines) > _pool_duet_tag_count(best_lines) + 2)
+                )
+            )
+            desc_chars = sum(len(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))) for x in desc_lines)
+            best_chars = sum(len(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))) for x in best_lines) if best_lines else 0
+            desc_uncensored_upgrade = (
+                desc_same_song
+                and len(desc_lines) >= 12
+                and best_source.startswith("NetEase")
+                and not best_synced_is_yrc
+                and not _cand_truncates_same_song(best_lines, desc_lines)
+                and ((_pool_duet_tag_count(best_lines) < 2) or (_pool_duet_tag_count(desc_lines) >= 2))
+                and desc_chars >= int(best_chars * 0.94)
+                and (
+                    _cand_truncates_same_song(desc_lines, best_lines)
+                    or _lyric_similarity(" ".join(best_lines), " ".join(desc_lines)) < 0.96
                 )
             )
             if not best_lines or cross_script_hijack:
@@ -1963,6 +1991,11 @@ def fetch_official_lyrics(
                 if best_synced is not None and _pool_duet_tag_count([x.get("text", "") for x in best_synced]) < 2:
                     best_synced = None
                     best_synced_score = 0.0
+            elif desc_uncensored_upgrade:
+                best_lines = desc_lines
+                best_source = "YouTube Description (Official)"
+                best_synced = None
+                best_synced_score = 0.0
 
     # 4) Same-Song Completeness Monotonicity Invariant:
     #    When an artist/band alias difference (e.g. '吳雨霏' vs 'Ping Pung' on 《二十世紀少年》) caused an abridged
@@ -6559,7 +6592,12 @@ def _rescue_drifted_repeated_choruses(
 
         occ_info.sort(key=lambda x: x[0], reverse=True)
         ref_h, ref_cr, ref_hg, ref_bs, ref_sc, ref_igap, ref_s = occ_info[0]
-        if ref_cr > 0 or ref_hg > 0 or ref_bs > 0 or ref_sc < 0.11 or ref_igap >= 12.0:
+        ref_is_clean_fx = (
+            ref_cr == 0 and ref_hg == 0 and ref_bs == 0
+            and 0.04 <= ref_sc < 0.11
+            and _voc_hit_ratio(out[ref_s : ref_s + blk_len]) >= 0.85
+        )
+        if ref_cr > 0 or ref_hg > 0 or ref_bs > 0 or (ref_sc < 0.11 and not ref_is_clean_fx) or ref_igap >= 12.0:
             continue
         ref_sub = out[ref_s : ref_s + blk_len]
         ref_t0 = float(ref_sub[0]["start"])
@@ -6682,11 +6720,18 @@ def _rescue_drifted_repeated_choruses(
             if relocated_island is None and tgt_cr == 0 and tgt_hg == 0 and tgt_bs == 0 and tgt_sc >= 0.13:
                 continue
 
-            needs_rescue = (
-                (relocated_island is not None)
-                or (tgt_sc < min(0.10, ref_sc * 0.55))
-                or (max_rat >= 2.1 and (tgt_cr > 0 or tgt_hg > 0 or tgt_bs > 0 or tgt_sc < ref_sc * 0.85))
-            )
+            if ref_is_clean_fx:
+                needs_rescue = (
+                    (relocated_island is not None)
+                    or ((tgt_cr > 0 or tgt_hg > 0 or tgt_bs > 0) and max_rat >= 1.8)
+                    or (max_rat >= 2.2 and tgt_sc < ref_sc)
+                )
+            else:
+                needs_rescue = (
+                    (relocated_island is not None)
+                    or (tgt_sc < min(0.10, ref_sc * 0.55))
+                    or (max_rat >= 2.1 and (tgt_cr > 0 or tgt_hg > 0 or tgt_bs > 0 or tgt_sc < ref_sc * 0.85))
+                )
             if not needs_rescue:
                 continue
 
@@ -6762,7 +6807,13 @@ def _rescue_drifted_repeated_choruses(
                         })
                 else:
                     pws = _even_words_for_line(tgt_sub[m]["text"], ls, le)
-                proj_lines.append({"start": round(ls, 2), "end": round(le, 2), "text": tgt_sub[m]["text"], "words": pws})
+                proj_lines.append({
+                    "start": round(ls, 2),
+                    "end": round(le, 2),
+                    "text": tgt_sub[m]["text"],
+                    "words": pws,
+                    "_ctc_conf": round(float(ref_sub[m].get("_ctc_conf", ref_sc)), 4),
+                })
 
             # Step 1: Try Twin-Prior Guided Local CTC first (preserves live 20ms vocal rubato!)
             guided: list[dict] = []
@@ -6794,34 +6845,37 @@ def _rescue_drifted_repeated_choruses(
                 ),
                 default=1.0,
             )
+            # Strict Pareto Acceptance Gate: evaluate Guided CTC first (preserves live rubato),
+            # falling back to Twin Projection if Guided CTC fails the Pareto gate instead of aborting rescue!
+            cands_m2h: list[list[dict]] = []
             if g_sc >= 0.09 and g_cr == 0 and g_hg == 0 and g_bs == 0 and g_rat < 1.80:
-                chosen = guided
-            else:
-                chosen = proj_lines
+                cands_m2h.append(guided)
+            cands_m2h.append(proj_lines)
 
-            # Strict Pareto Acceptance Gate: never regress defects or vocal coverage!
-            _, new_cr, new_hg, new_bs, _ = _chorus_block_health(chosen, [0.15] * blk_len)
-            new_rat = max(
-                (
-                    max(
-                        (float(ref_sub[m]["end"]) - float(ref_sub[m]["start"])) / max(0.15, float(chosen[m]["end"]) - float(chosen[m]["start"])),
-                        ((float(chosen[m]["end"]) - float(chosen[m]["start"])) / max(0.15, float(ref_sub[m]["end"]) - float(ref_sub[m]["start"]))) if m < blk_len - 1 else 1.0,
-                    )
-                    for m in range(blk_len)
-                ),
-                default=1.0,
-            )
             old_voc = _voc_hit_ratio(tgt_sub)
-            new_voc = _voc_hit_ratio(chosen)
-            if (
-                new_cr <= tgt_cr
-                and new_hg <= tgt_hg
-                and new_bs <= tgt_bs
-                and (new_rat <= max_rat or tgt_sc < 0.10)
-                and new_voc >= old_voc - 0.025
-            ):
-                out[tgt_s : tgt_s + blk_len] = chosen
-                rescued_count += 1
+            for cand_m2h in cands_m2h:
+                _, new_cr, new_hg, new_bs, _ = _chorus_block_health(cand_m2h, [0.15] * blk_len)
+                new_rat = max(
+                    (
+                        max(
+                            (float(ref_sub[m]["end"]) - float(ref_sub[m]["start"])) / max(0.15, float(cand_m2h[m]["end"]) - float(cand_m2h[m]["start"])),
+                            ((float(cand_m2h[m]["end"]) - float(cand_m2h[m]["start"])) / max(0.15, float(ref_sub[m]["end"]) - float(ref_sub[m]["start"]))) if m < blk_len - 1 else 1.0,
+                        )
+                        for m in range(blk_len)
+                    ),
+                    default=1.0,
+                )
+                new_voc = _voc_hit_ratio(cand_m2h)
+                if (
+                    new_cr <= tgt_cr
+                    and new_hg <= tgt_hg
+                    and new_bs <= tgt_bs
+                    and (new_rat <= max_rat or tgt_sc < 0.10)
+                    and new_voc >= old_voc - 0.025
+                ):
+                    out[tgt_s : tgt_s + blk_len] = cand_m2h
+                    rescued_count += 1
+                    break
 
     return out, rescued_count
 
@@ -7476,6 +7530,47 @@ def refine_lines_with_ctc(
                                 out_lines[li]["words"] = _even_words_for_line(lines[li].get("text", ""), orig_s, orig_e)
                             continue
 
+                    # Zero-Confidence CTC Distortion Guard for pre-timed human scaffolds (require_all_windows=True):
+                    # When MMS_FA is acoustically blind (sc_li < 0.04 on heavy vocoder/FX/unromanizable symbols) AND
+                    # materially crushes, bloats, or shifts the human line, NEVER overwrite human timing with noise!
+                    low_conf_distorted = (
+                        require_all_windows
+                        and sc_li < 0.04
+                        and orig_dur >= 0.80
+                        and (
+                            ctc_total_dur < orig_dur * 0.48
+                            or ctc_total_dur > orig_dur * 1.55
+                            or abs(float(ws[0]["start"]) - orig_s) > 0.85
+                        )
+                    )
+                    if low_conf_distorted:
+                        loc_s = max(0.0, orig_s - 0.35)
+                        loc_e = min(audio_dur, orig_e + 0.35)
+                        loc_seg = audio_16k[int(loc_s * 16000) : int(loc_e * 16000)]
+                        loc_res = _align_segment_ctc(loc_seg, loc_s, [li], loc_e)
+                        loc_ws = (loc_res[0].get(li) if loc_res else None) or []
+                        loc_sc = loc_res[1].get(li, 0.0) if loc_res else 0.0
+                        loc_dur = (float(loc_ws[-1]["end"]) - float(loc_ws[0]["start"])) if loc_ws else 0.0
+                        if (
+                            loc_ws
+                            and loc_sc >= 0.05
+                            and (orig_dur * 0.48) <= loc_dur <= (orig_dur * 1.55)
+                            and abs(float(loc_ws[0]["start"]) - orig_s) <= 0.70
+                        ):
+                            ws = loc_ws
+                            sc_li = loc_sc
+                            gm_li = loc_res[2].get(li, gm_li) if loc_res else gm_li
+                        else:
+                            out_lines[li]["start"] = round(orig_s, 2)
+                            out_lines[li]["end"] = round(orig_e, 2)
+                            out_lines[li]["words"] = _even_words_for_line(lines[li].get("text", ""), orig_s, orig_e)
+                            out_lines[li]["_ctc_conf"] = round(float(sc_li), 4)
+                            line_ctc_scores[li] = sc_li
+                            line_ctc_geoms[li] = gm_li
+                            refined_line_count += 1
+                            block_ok = True
+                            continue
+
                 out_lines[li]["start"] = round(ws[0]["start"], 2)
                 out_lines[li]["end"] = round(max(ws[0]["start"] + 0.15, ws[-1]["end"]), 2)
                 out_lines[li]["words"] = ws
@@ -7515,6 +7610,7 @@ def refine_lines_with_ctc(
                     "end": round(max(lws[0]["start"] + 0.15, lws[-1]["end"]), 2),
                     "text": ln_obj.get("text", ""),
                     "words": lws,
+                    "_ctc_conf": round(float(r_loc[1].get(li_idx, 0.0)), 4),
                 },
                 r_loc[1].get(li_idx, 0.0),
             )
@@ -9934,6 +10030,7 @@ from lyrics_text import (
     GARBAGE_CHARS_RE,
     HALLUCINATION_RE,
     INLINE_SPEAKER_TAG_RE,
+    LEGAL_BOILERPLATE_RE,
     LIVE_KEYWORDS_RE,
     MASHUP_KEYWORDS_RE,
     PARODY_OR_ALT_LANG_RE,
@@ -10904,14 +11001,62 @@ def main() -> int:
                     official_lines = []
                     lrc_src = ""
 
-        # P0-7 Fallback: under force_ai, if Layer 2 DB lookup found nothing, fall back to audio-verified human CC text!
-        if not official_lines and yt_force_ai_fallback_lines and yt_lines:
+        # P0-7 Ground-Truth Video Text Authority under force_ai ("AI 對齊"):
+        # Always run full acoustic Stage-1 + Stage-2 alignment under force_ai, while NEVER throwing away
+        # audio-verified, full-coverage human YouTube subtitles in favor of censored/abridged Mainland NetEase DB!
+        if yt_force_ai_fallback_lines and yt_lines:
             det_fb_lang = (cached_probe_lang_info.get("lang") or "")
             if not det_fb_lang and len(audio_16k) >= 16000 * 10:
-                det_fb_lang, _ = _detect_sung_audio_language(audio_16k, db_profile, step_sec, first_onset, args.device_mode)
-            if (not det_fb_lang) or _sub_lang_matches_audio_lang(yt_lang, yt_lines, det_fb_lang):
+                cc_script_fb = detect_lyrics_language(yt_force_ai_fallback_lines, sub_lang=yt_lang)
+                det_fb_lang, _ = _detect_sung_audio_language(
+                    audio_16k, db_profile, step_sec, first_onset, args.device_mode, expected_lang=cc_script_fb
+                )
+            cc_lang_ok_fb = (not det_fb_lang) or _sub_lang_matches_audio_lang(yt_lang, yt_lines, det_fb_lang)
+            cc_cov_ok_fb = True
+            if cc_lang_ok_fb and len(db_profile) > 0 and step_sec > 0:
+                cov_thr_fb = _adaptive_vocal_threshold_db(db_profile, margin_db=2.0)
+                act_m_fb = db_profile > cov_thr_fb
+                tot_act_fb = int(np.sum(act_m_fb))
+                if tot_act_fb >= int(15.0 / step_sec):
+                    cov_m_fb = np.zeros(len(db_profile), dtype=bool)
+                    for ln in yt_lines:
+                        i0_fb = max(0, int((float(ln["start"]) - 1.0) / step_sec))
+                        i1_fb = min(len(db_profile), int((float(ln["end"]) + 1.0) / step_sec) + 1)
+                        cov_m_fb[i0_fb:i1_fb] = True
+                    cov_r_fb = float(np.sum(act_m_fb & cov_m_fb)) / max(1, tot_act_fb)
+                    h_fb = max(0, int((float(yt_lines[0]["start"]) - 2.5) / step_sec))
+                    t_fb = min(len(db_profile), int((float(yt_lines[-1]["end"]) + 3.5) / step_sec))
+                    uncov_h_fb = float(np.sum(act_m_fb[:h_fb])) * step_sec if h_fb > 0 else 0.0
+                    uncov_t_fb = float(np.sum(act_m_fb[t_fb:])) * step_sec if t_fb < len(db_profile) else 0.0
+                    if cov_r_fb < 0.70 or uncov_h_fb >= 9.0 or uncov_t_fb >= 9.0:
+                        cc_cov_ok_fb = False
+            if cc_lang_ok_fb and not official_lines:
                 official_lines = yt_force_ai_fallback_lines
                 lrc_src = "YouTube Human Subtitles (force_ai fallback)"
+            elif (
+                cc_lang_ok_fb
+                and cc_cov_ok_fb
+                and official_lines
+                and not lrc_src.startswith("YouTube Description")
+                and not lrc_src.startswith("Multi-Song")
+                and _sources_represent_same_song(official_lines, yt_force_ai_fallback_lines, min_completeness=0.90)
+                and not _cand_truncates_same_song(official_lines, yt_force_ai_fallback_lines)
+                and not (_has_verified_duet_tags(official_lines) and _pool_duet_tag_count(yt_force_ai_fallback_lines) < 2)
+                and len(yt_force_ai_fallback_lines) <= int(len(official_lines) * 1.25)
+            ):
+                cc_ch_fb = sum(len(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))) for x in yt_force_ai_fallback_lines)
+                off_ch_fb = sum(len(_norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", x))) for x in official_lines)
+                if cc_ch_fb >= int(off_ch_fb * 0.94) and (
+                    lrc_src.startswith("NetEase") or _cand_truncates_same_song(yt_force_ai_fallback_lines, official_lines)
+                ):
+                    print(
+                        f"[Lyrics] force_ai kept uncensored human YouTube CC ({len(yt_force_ai_fallback_lines)}L) "
+                        f"over DB ({lrc_src}, {len(official_lines)}L) for full acoustic alignment.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    official_lines = yt_force_ai_fallback_lines
+                    lrc_src = "YouTube Human Subtitles (Official)"
 
         # Tier 0 (Studio Commercial Word-Level NetEase YRC): instant millisecond KTV timing when verified
         # against THIS video's actual vocals by all 4 strict acoustic version gates (blocks Story MVs & live edits!).

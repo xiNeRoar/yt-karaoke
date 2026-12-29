@@ -56,7 +56,7 @@ _ZH_CREDIT_ROLE_PAT = (
     r"(?:助理|副|主|資深|资深|[總总]|[現现][場场]|[後后]期|聲[音學学]|声音|音[訊讯頻频])?工程[師师]|"
     r"[詞词]|曲|[編编]|[監监]|OP|SP|ISRC"
     r"|[\u4e00-\u9fff]{0,4}(?:吉他|結他|[貝贝]斯|鼓|[鍵键][盤盘]|[鋼钢]琴|提琴|弦[樂乐]|管[樂乐]|打[擊击][樂乐]|合成器|和[音聲声]|合音|人[聲声]|"
-    r"[錄录]音|混音|[縮缩]混|母[帶带]|[製制]作|配唱|[編编]曲|[編编]程|[監监][製制]|音[樂乐]|藝[術术]|[視视][覺觉]|企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|版[權权]|"
+    r"[錄录]音|混音|[縮缩]混|母[帶带]|[製制]作|配唱|[編编]曲|[編编]程|[監监][製制]|音[樂乐]|藝[術术]|[視视][覺觉]|企[劃划]|策[劃划]|[統统][籌筹]|[後后]期|版[權权](?:[聲声]明)?|法[律务][聲声]明|免[責责][聲声]明|授[權权][聲声]明|"
     r"[發发]行|出品|宣[傳传]|[鳴鸣][謝谢])(?:[室棚師师組组團团手長长人理監监員员]|工程[師师]|指導|指导|[總总][監监]|[編编][寫写]|助理|[團团][隊队]|[設设][計计]|[處处]理)?)"
 )
 
@@ -98,6 +98,40 @@ CREDIT_LINE_RE = re.compile(
 
 SECTION_HEADER_RE = re.compile(
     r"^\s*[\[\(（【]?\s*(?:intro|outro|verse|pre-?chorus|chorus|bridge|hook|interlude|instrumental|solo|rap|break|refrain|coda|end)\s*(?:\d+[a-z]?)?\s*[\]\)）】]?\s*$",
+    re.IGNORECASE,
+)
+
+
+# Universal non-lyric legal / copyright / anti-AI-training / platform boilerplate contract across TC, SC, EN, JA, KO.
+# Eliminates the entire 2025/2026 NetEase / QQ Music / YouTube legal-disclaimer class that otherwise steals 6-10s
+# of monotonic forced-alignment syllable budget from real song endings.
+LEGAL_BOILERPLATE_RE = re.compile(
+    r"(?:"
+    r"(?:版[權权]|法[律务]|免[責责]|授[權权])[聲声]明"
+    r"|著作[權权]人"
+    r"|未[經经](?:書面|书面)?(?:[許许]可|授[權权]).{0,24}(?:不得|禁止|翻唱|翻[錄录]|[轉转][載载]|使用|商用)"
+    r"|(?:本作品|本歌曲|本[錄录]音|此作品).{0,16}(?:禁止|不得).{0,20}(?:用[於于]|使用|翻唱|\bAI\b|人工智能)"
+    r"|禁止用[於于].{0,16}(?:人工智能|\bAI\b|模型|[訓训][練练]|生成)"
+    r"|人工智能.{0,16}(?:[訓训][練练]|模仿|學習|学习|生成)"
+    r"|版[權权]所有.{0,10}(?:翻版必究|侵[權权]必究|不得|保留|©)"
+    r"|侵[權权]必究|翻版必究|保留(?:一切|所有)[權权]利"
+    r"|(?:QQ音[樂乐]|網易雲音[樂乐]|网易云音乐|酷狗音[樂乐]|騰訊音[樂乐]|腾讯音乐).{0,12}(?:[獨独]家|版[權权]|授[權权]|正版|提供)"
+    r"|\ball\s+rights\s+reserved\b"
+    r"|\bunauthorized\s+(?:reproduction|copying|use|distribution|broadcasting)\b"
+    r"|\b(?:provided|licensed)\s+to\s+youtube\s+by\b|\bauto-generated\s+by\s+youtube\b"
+    r"|\blyrics?\s+(?:powered|provided)\s+by\b"
+    r"|無断(?:転載|使用|複製)禁止|무단\s*(?:전재|복제|배포)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+_STANZA_PERFORMER_HEADER_RE = re.compile(
+    r"^\s*[\(\[（【]\s*([^()\[\]（）【】]{1,24})\s*[\)\]）】]\s*$"
+)
+
+_SUNG_EXCL_RE = re.compile(
+    r"^(?:oh+|ah+|uh+|mm+|hm+|oo+h?|hey+|yo+|yeah+|yea+|yep|yay|woah+|whoa+|la+|na+|ha+|da+|ba+|woo+|ayy+|skrrt|ok|okay|啊+|哦+|喔+|唉+|嗯+|哈+|啦+|耶+)$",
     re.IGNORECASE,
 )
 
@@ -189,10 +223,12 @@ def extract_lyrics_from_description(yt_desc: str) -> list[str]:
     best_block: list[str] = []
     cur_block: list[str] = []
     blank_run = 0
+    at_stanza_start = True
     for raw in yt_desc.splitlines():
         s = raw.strip()
         if not s:
             blank_run += 1
+            at_stanza_start = True
             if blank_run >= 3:
                 if len(cur_block) > len(best_block):
                     best_block = cur_block
@@ -204,23 +240,53 @@ def extract_lyrics_from_description(yt_desc: str) -> list[str]:
             if len(cur_block) > len(best_block):
                 best_block = cur_block
             cur_block = []
+            at_stanza_start = True
             continue
         if SECTION_HEADER_RE.match(s):
             # In-song section markers like [Chorus] / [Verse 2] separate stanzas without ending the song
+            at_stanza_start = True
             continue
-        max_line_len = 88 if not re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", s) else 46
-        if url_re.search(s) or CREDIT_LINE_RE.match(s) or len(s) > max_line_len or len(s) < 2:
+        # Stanza-opening performer/rapper headers like '(E.SO)', '(Kenzy)', '(MUTA)', '[瘦子]', '(Verse 1 - E.SO)'
+        # separate verses without truncating the lyrics block AND without leaking unsung names into KTV lyrics,
+        # while strictly preserving canonical duet speaker tags like '（男）'/'（女）'/'（合）' and sung exclamations!
+        if at_stanza_start and not _extract_standalone_speaker_prefix(s):
+            m_ph = _STANZA_PERFORMER_HEADER_RE.match(s)
+            if m_ph:
+                inner_ph = m_ph.group(1).strip()
+                is_section_kw = bool(
+                    re.search(r"\b(?:intro|outro|verse|pre-?chorus|chorus|bridge|hook|rap|part)\b", inner_ph, re.IGNORECASE)
+                )
+                is_single_handle = (
+                    (" " not in inner_ph)
+                    and not _SUNG_EXCL_RE.match(inner_ph)
+                    and bool(re.search(r"[A-Za-z\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", inner_ph))
+                )
+                if is_section_kw or is_single_handle:
+                    continue
+        has_cjk_line = bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", s))
+        min_line_len = 1 if has_cjk_line else 2
+        max_line_len = 88 if not has_cjk_line else 46
+        if (
+            url_re.search(s)
+            or CREDIT_LINE_RE.match(s)
+            or LEGAL_BOILERPLATE_RE.search(s)
+            or len(s) > max_line_len
+            or len(s) < min_line_len
+        ):
             if len(cur_block) > len(best_block):
                 best_block = cur_block
             cur_block = []
+            at_stanza_start = True
             continue
-        # Must contain real text across Hanzi, Japanese Kana, Korean Hangul, or Latin words
-        if re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,}|[A-Za-z]{3,}", s):
+        # Must contain real text across Hanzi, Kana, Hangul, Latin words (>=2), or alphanumeric hooks ('Y2K', '5G', 'A1')
+        if re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]|[A-Za-z]{2,}|(?:[A-Za-z][0-9]|[0-9][A-Za-z])", s):
             cur_block.append(s)
+            at_stanza_start = False
         else:
             if len(cur_block) > len(best_block):
                 best_block = cur_block
             cur_block = []
+            at_stanza_start = True
     if len(cur_block) > len(best_block):
         best_block = cur_block
     if len(best_block) < 8:
@@ -402,14 +468,26 @@ def _sanitize_subtitle_lines(sub_lines: Optional[list[dict]]) -> Optional[list[d
         if (
             non_lyric_cue_re.match(clean_t)
             or CREDIT_LINE_RE.match(clean_t)
+            or LEGAL_BOILERPLATE_RE.search(clean_t)
             or SECTION_HEADER_RE.match(clean_t)
             or _is_instrumental_placeholder(clean_t)
         ):
             continue
+        # Drop opening MV title card (e.g. '頑童MJ116《Y2K》', '陳奕迅 - 孤勇者', '周杰倫【晴天】') when non-recurring!
+        if not out and (_OPENING_TITLE_ARTIST_RE.match(clean_t) or _OPENING_DUET_CREDIT_RE.match(clean_t)):
+            norm_card = _norm_lyrics_cmp(clean_t)
+            recurs_later = bool(norm_card) and any(
+                _norm_lyrics_cmp(_clean_inline_lyric_markup(str(other.get("text") or ""), strip_unmatched=True)) == norm_card
+                for other in sub_lines
+                if other is not ln
+            )
+            if not recurs_later:
+                continue
         if pending_spk and not DUET_LEAD_SPEAKER_RE.match(clean_t):
             clean_t = f"{pending_spk}{clean_t}"
         pending_spk = ""
         out.append({**ln, "text": clean_t})
+    out = _drop_edge_credit_blocks(out, lambda x: x["text"])
     return out if len(out) >= 4 else None
 
 
@@ -436,7 +514,13 @@ def _normalize_ktv_display_punctuation(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-_OPENING_TITLE_ARTIST_RE = re.compile(r"^.{1,36}\s[-—–]\s.{1,64}$")
+_OPENING_TITLE_ARTIST_RE = re.compile(
+    r"^(?:"
+    r".{1,36}\s[-—–]\s.{1,64}"
+    r"|[^，。！？,.!?]{1,28}\s*(?:《[^《》]{1,48}》|『[^『』]{1,48}』|【[^【】]{1,48}】)(?:\s*[\(\[（【][^()\[\]（）【】]{1,32}[\)\]）】])?"
+    r"|(?:《[^《》]{1,48}》|『[^『』]{1,48}』)(?:\s*[-—–/｜|]\s*.{1,36})?"
+    r")$"
+)
 
 
 _OPENING_DUET_CREDIT_RE = re.compile(
@@ -497,7 +581,7 @@ def _drop_edge_credit_blocks(items: list, text_fn) -> list:
         # Returns (is_confirmed_credit, is_generic_kv, is_ignorable_edge)
         if not t or _is_instrumental_placeholder(t):
             return (False, False, True)
-        if CREDIT_LINE_RE.match(t) or _SPACE_EDGE_CREDIT_RE.match(t):
+        if CREDIT_LINE_RE.match(t) or LEGAL_BOILERPLATE_RE.search(t) or _SPACE_EDGE_CREDIT_RE.match(t):
             return (True, False, False)
         m_kv = _KV_EDGE_CREDIT_RE.match(t)
         if m_kv:
@@ -509,6 +593,15 @@ def _drop_edge_credit_blocks(items: list, text_fn) -> list:
                 and "'" not in k_raw
                 and len(k_raw.split()) <= 4
             ):
+                # Structural prose-notice closure: a single head/tail 'Key：...' legal/platform prose paragraph
+                # (>=32 Hanzi, >=95 chars, or >=40 chars containing sentence/parenthetical punctuation) is NEVER a lyric!
+                is_long_prose_notice = (
+                    len(t) >= 95
+                    or len(re.findall(r"[\u4e00-\u9fff]", t)) >= 32
+                    or (len(t) >= 40 and any(p in t for p in ("。", "（", "(")))
+                )
+                if is_long_prose_notice:
+                    return (True, False, False)
                 return (False, True, False)
         return (False, False, False)
 
@@ -595,7 +688,12 @@ def clean_lyric_lines(raw_lines: list[str]) -> list[str]:
 
     staged: list[str] = []
     for s in pre_norm:
-        if CREDIT_LINE_RE.match(s) or SECTION_HEADER_RE.match(s) or _is_instrumental_placeholder(s):
+        if (
+            CREDIT_LINE_RE.match(s)
+            or LEGAL_BOILERPLATE_RE.search(s)
+            or SECTION_HEADER_RE.match(s)
+            or _is_instrumental_placeholder(s)
+        ):
             continue
         if not staged and (_OPENING_TITLE_ARTIST_RE.match(s) or _OPENING_DUET_CREDIT_RE.match(s)):
             continue
@@ -708,11 +806,14 @@ def parse_lrc(lrc_text: str) -> list[dict]:
         x for x in raw_entries
         if x["text"]
         and not CREDIT_LINE_RE.match(x["text"])
+        and not LEGAL_BOILERPLATE_RE.search(x["text"])
         and not SECTION_HEADER_RE.match(x["text"])
         and not _is_instrumental_placeholder(x["text"])
     ]
-    # Drop opening [00:00.00] "Title - Artist" header line common in NetEase LRC files
-    if raw_entries and raw_entries[0]["start"] <= 0.5 and re.search(r"\s[-—–]\s", raw_entries[0]["text"]):
+    # Drop opening [00:00.00] "Title - Artist" / "Artist《Title》" header line common in NetEase LRC files
+    if raw_entries and raw_entries[0]["start"] <= 0.5 and (
+        _OPENING_TITLE_ARTIST_RE.match(raw_entries[0]["text"]) or re.search(r"\s[-—–]\s", raw_entries[0]["text"])
+    ):
         if len(raw_entries) >= 2 and (raw_entries[1]["start"] - raw_entries[0]["start"]) >= 2.0:
             raw_entries.pop(0)
 
@@ -1104,7 +1205,13 @@ def parse_yrc(yrc_text: str) -> list[dict]:
     for line_s, line_e, toks in parsed_rows:
         joined_raw = "".join(t[2] for t in toks)
         text = _clean_inline_lyric_markup(re.sub(r"\s+", " ", joined_raw).strip(), strip_unmatched=True)
-        if not text or CREDIT_LINE_RE.match(text) or SECTION_HEADER_RE.match(text) or _is_instrumental_placeholder(text):
+        if (
+            not text
+            or CREDIT_LINE_RE.match(text)
+            or LEGAL_BOILERPLATE_RE.search(text)
+            or SECTION_HEADER_RE.match(text)
+            or _is_instrumental_placeholder(text)
+        ):
             continue
         clean_text = _clean_inline_lyric_markup(text if is_non_zh else to_hk_traditional(text), strip_unmatched=True)
         if not clean_text:
@@ -1212,8 +1319,10 @@ def parse_yrc(yrc_text: str) -> list[dict]:
         lines.append({"start": ls, "end": le, "text": clean_text, "words": words_out})
 
     lines.sort(key=lambda x: x["start"])
-    # Drop opening [00:00.00] "Title - Artist" header line common in NetEase YRC/LRC files
-    if lines and lines[0]["start"] <= 0.5 and re.search(r"\s[-—–]\s", lines[0]["text"]):
+    # Drop opening [00:00.00] "Title - Artist" / "Artist《Title》" header line common in NetEase YRC/LRC files
+    if lines and lines[0]["start"] <= 0.5 and (
+        _OPENING_TITLE_ARTIST_RE.match(lines[0]["text"]) or re.search(r"\s[-—–]\s", lines[0]["text"])
+    ):
         if len(lines) >= 2 and (lines[1]["start"] - lines[0]["start"]) >= 2.0:
             lines.pop(0)
 

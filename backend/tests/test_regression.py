@@ -5116,6 +5116,176 @@ def test_web_acceleration_and_k_room_completeness_v270() -> None:
     print("[PASS] v2.7.0 Web Acceleration (SelectiveGZip, Stem Cache API, Prefetch, 0ms Search) & Complete K-Room Remote Invariants")
 
 
+def test_legal_boilerplate_desc_hooks_title_card_and_low_conf_ctc_invariants() -> None:
+    """Verify 4 generic first-principles invariants across ALL songs:
+    1. Universal legal / copyright / anti-AI boilerplate + structural prose-notice closure across ALL parsers.
+    2. Description lyric extraction across alphanumeric hooks ('Y2K'), short lines, and stanza performer headers ('(E.SO)').
+    3. Opening MV title-card stripping ('Artist《Title》', 'Artist【Title】') & tail credit closure in _sanitize_subtitle_lines.
+    4. Uncensored video-source authority (desc_uncensored_upgrade + force_ai verified CC) & zero-confidence CTC distortion guard.
+    """
+    import lyrics_text as lt
+    import lyrics_worker as lw
+
+    ai_notice_tc = (
+        "版權聲明：未經著作權人書面許可，任何人不得以任何方式使用（包括翻唱、翻錄等）。"
+        "未經授權，本作品禁止用於人工智能（AI）的訓練、模仿、學習、生成等相關活動。"
+    )
+    ai_notice_sc = "版权声明：未经著作权人书面许可，本作品禁止用于人工智能（AI）的训练、模仿、生成等相关活动。"
+    novel_prose_notice = "使用條款：本歌曲受國際著作公約保護，任何個人或機構皆不得作商業用途（含二次發行）。"
+
+    # 1) Universal legal & prose-notice stripping across clean_lyric_lines, parse_lrc, parse_yrc, _sanitize_subtitle_lines, output gate
+    raw_with_legal = [
+        "我說著死語但我還沒要死",
+        "我真的要死我也會是笑死",
+        "我上過電視我也上過報紙",
+        "他說什麼是報紙什麼報紙",
+        "還不是當爸了Be Alright",
+        ai_notice_tc,
+        ai_notice_sc,
+        novel_prose_notice,
+        "All rights reserved by Rock Records",
+        "Provided to YouTube by Universal Music",
+        "無断転載禁止",
+    ]
+    cleaned = lt.clean_lyric_lines(raw_with_legal)
+    assert len(cleaned) == 5 and cleaned[-1] == "還不是當爸了Be Alright", f"Legal boilerplate leaked in clean_lyric_lines: {cleaned}"
+
+    lrc_with_legal = (
+        "[00:00.00]頑童MJ116《Y2K》\n"
+        "[00:26.00]我說著死語但我還沒要死\n"
+        "[00:28.00]我真的要死我也會是笑死\n"
+        "[00:30.00]我上過電視我也上過報紙\n"
+        "[00:32.00]他說什麼是報紙什麼報紙\n"
+        "[00:34.00]我抓神奇寶貝不是寶可夢\n"
+        f"[02:44.00]{ai_notice_tc}\n"
+        f"[02:45.00]{novel_prose_notice}\n"
+    )
+    parsed_lrc = lt.parse_lrc(lrc_with_legal)
+    exp_line0 = lt.to_hk_traditional("我說著死語但我還沒要死")
+    assert len(parsed_lrc) == 5 and parsed_lrc[0]["text"] == exp_line0, f"LRC title/legal leaked: {parsed_lrc}"
+
+    yrc_with_legal = (
+        "[0,1000](0,500,0)頑童MJ116(500,500,0)《Y2K》\n"
+        "[26000,1800](26000,900,0)我說著死語(26900,900,0)但我還沒要死\n"
+        "[28000,1800](28000,900,0)我真的要死(28900,900,0)我也會是笑死\n"
+        "[30000,1800](30000,900,0)我上過電視(30900,900,0)我也上過報紙\n"
+        "[32000,1800](32000,900,0)他說什麼是(32900,900,0)報紙什麼報紙\n"
+        "[34000,1800](34000,900,0)我抓神奇寶(34900,900,0)貝不是寶可夢\n"
+        f"[164000,3000](164000,3000,0){ai_notice_sc}\n"
+    )
+    parsed_yrc = lt.parse_yrc(yrc_with_legal)
+    assert len(parsed_yrc) == 5 and parsed_yrc[0]["text"] == exp_line0, f"YRC title/legal leaked: {parsed_yrc}"
+
+    out_san = lw._sanitize_lyric_lines_output([
+        {"start": 1.0, "end": 3.0, "text": "第一句歌詞", "words": []},
+        {"start": 3.1, "end": 5.0, "text": "第二句歌詞", "words": []},
+        {"start": 5.1, "end": 7.0, "text": "第三句歌詞", "words": []},
+        {"start": 7.1, "end": 9.0, "text": "第四句歌詞", "words": []},
+        {"start": 9.1, "end": 12.0, "text": ai_notice_tc, "words": []},
+    ])
+    assert len(out_san) == 4, f"Output gate failed to strip legal disclaimer: {out_san}"
+
+    # Zero false positives on real lyrics!
+    for ok_ln in ("我愛你永遠不會變", "他說「我愛你」", "這首歌屬於我們的青春", "Y2K", "Still been locked in"):
+        assert not lt.LEGAL_BOILERPLATE_RE.search(ok_ln), f"LEGAL_BOILERPLATE_RE false-matched lyric: {ok_ln!r}"
+        assert not lt._OPENING_TITLE_ARTIST_RE.match(ok_ln), f"_OPENING_TITLE_ARTIST_RE false-matched lyric: {ok_ln!r}"
+
+    # 2) extract_lyrics_from_description: preserves alphanumeric hooks ('Y2K', '5G'), short lines ('Oh', '走'),
+    #    skips stanza performer headers '(E.SO)' / '(Kenzy)' / '(MUTA)' without splitting the song, keeps canonical '（男）'!
+    desc_sample = (
+        "官方介紹段落 https://example.com\n\n"
+        "作詞：頑童MJ116\n"
+        "作曲：頑童MJ116\n\n"
+        "(E.SO)\n"
+        "我說著死語但我還沒要死\n"
+        "我真的要死我也會是笑死\n"
+        "Y2K\n"
+        "沒什麼變\n"
+        "Oh\n"
+        "走\n\n"
+        "(Kenzy)\n"
+        "我就崇拜著 古惑仔 小海豚大改\n"
+        "聽呼吸不說謊\n"
+        "Y2K\n"
+        "別碎碎念\n\n"
+        "(MUTA)\n"
+        "網咖煙霧瀰漫\n"
+        "天堂上能抓到通緝犯\n"
+        "還不是當爸了Be Alright\n\n"
+        "Music Credit\n"
+        "詞 Lyricist：頑童MJ116\n"
+    )
+    ext_desc = lt.extract_lyrics_from_description(desc_sample)
+    assert len(ext_desc) >= 13, f"extract_lyrics_from_description truncated at Y2K/performer header: {ext_desc}"
+    assert "Y2K" in ext_desc and "Oh" in ext_desc and "走" in ext_desc, f"Short/alphanumeric hooks dropped: {ext_desc}"
+    assert ext_desc[0] == exp_line0 and ext_desc[-1] == "還不是當爸了Be Alright", ext_desc
+    assert not any(tag in " ".join(ext_desc) for tag in ("E.SO", "Kenzy", "MUTA", "Lyricist")), f"Performer/credit leaked: {ext_desc}"
+
+    # 3) _sanitize_subtitle_lines strips opening '頑童MJ116《Y2K》' card & trailing legal notice while preserving real body
+    cc_in = [
+        {"start": 10.28, "end": 16.09, "text": "頑童MJ116《Y2K》", "words": []},
+        {"start": 26.03, "end": 27.94, "text": "我說著死語但我還沒要死", "words": []},
+        {"start": 27.94, "end": 29.89, "text": "我真的要死我也會是笑死", "words": []},
+        {"start": 29.89, "end": 31.57, "text": "我上過電視我也上過報紙", "words": []},
+        {"start": 31.57, "end": 33.63, "text": "還不是當爸了Be Alright", "words": []},
+        {"start": 165.00, "end": 168.00, "text": ai_notice_tc, "words": []},
+    ]
+    cc_san = lt._sanitize_subtitle_lines(cc_in)
+    assert cc_san is not None and len(cc_san) == 4, f"CC title card or legal tail not stripped: {cc_san}"
+    assert cc_san[0]["text"] == "我說著死語但我還沒要死" and cc_san[-1]["text"] == "還不是當爸了Be Alright"
+
+    # 4) Structural guards in lyrics_worker.py: uncensored official upgrade, force_ai verified CC authority, low-conf CTC guard,
+    #    plus vocoder/FX clean-twin chorus rescue & _ctc_conf preservation!
+    lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert "desc_uncensored_upgrade" in lw_src and "YouTube Description (Official)" in lw_src
+    assert "YouTube Human Subtitles (Official)" in lw_src
+    assert "low_conf_distorted" in lw_src and "sc_li < 0.04" in lw_src
+
+    import numpy as np
+    db20_fx = np.full(8000, -18.0, dtype=np.float32)  # 160s active singing
+    def _mk_fx(s, e, txt, c):
+        return {"start": s, "end": e, "text": txt, "words": lt._even_words_for_line(txt, s, e), "_ctc_conf": c}
+    fx_lines = [
+        # Clean vocoder Chorus 1 (mean_sc=0.064, 0 defects!)
+        _mk_fx(72.22, 72.90, "Y2K", 0.043),
+        _mk_fx(73.80, 74.82, "沒什麼變", 0.025),
+        _mk_fx(75.84, 77.77, "Still been locked in", 0.122),
+        _mk_fx(77.85, 78.63, "That's my shit", 0.206),
+        _mk_fx(79.89, 80.55, "Y2K", 0.001),
+        _mk_fx(81.47, 82.47, "別碎碎念", 0.006),
+        _mk_fx(83.39, 85.13, "不是不喜歡", 0.019),
+        _mk_fx(85.21, 86.35, "是超討M", 0.051),
+        # Crushed vocoder Chorus 2 (L8=0.16s, L14=0.40s crushed, L15=3.08s bloated!)
+        _mk_fx(117.62, 117.78, "Y2K", 0.02),
+        _mk_fx(118.20, 120.90, "沒什麼變", 0.02),
+        _mk_fx(121.92, 123.85, "Still been locked in", 0.168),
+        _mk_fx(123.93, 124.71, "That's my shit", 0.218),
+        _mk_fx(125.97, 127.11, "Y2K", 0.001),
+        _mk_fx(127.55, 128.55, "別碎碎念", 0.001),
+        _mk_fx(129.49, 129.89, "不是不喜歡", 0.001),
+        _mk_fx(129.93, 133.01, "是超討M", 0.003),
+        _mk_fx(133.01, 133.91, "蕭呸騎勁戰", 0.260),
+    ]
+    fx_scores = [x["_ctc_conf"] for x in fx_lines]
+    # Also verify M2h Pareto fallback: if guided CTC passes quality but lands in silence (fails new_voc),
+    # rescue MUST fall back to Twin Projection instead of aborting and leaving Chorus 2 crushed!
+    db20_fx_sil = db20_fx.copy()
+    db20_fx_sil[:200] = -70.0  # 0..4s silent zone
+    def _bad_voc_guided(idx, ln, ws, we):
+        return (
+            {"start": 0.5, "end": round(0.5 + (ln["end"] - ln["start"]), 2), "text": ln["text"],
+             "words": lt._even_words_for_line(ln["text"], 0.5, 0.5 + (ln["end"] - ln["start"])), "_ctc_conf": 0.25},
+            0.25,
+        )
+    fx_res, fx_cnt = lw._rescue_drifted_repeated_choruses(
+        fx_lines, fx_scores, 168.0, db20_fx_sil, -45.0, _bad_voc_guided
+    )
+    assert fx_cnt == 1, f"Crushed vocoder Chorus 2 was not rescued via Pareto fallback: {fx_res[8:16]}"
+    assert (fx_res[8]["end"] - fx_res[8]["start"]) >= 0.55 and (fx_res[14]["end"] - fx_res[14]["start"]) >= 1.40, fx_res[8:16]
+    assert all("_ctc_conf" in x for x in fx_res[8:16]), f"Rescued chorus dropped _ctc_conf: {fx_res[8:16]}"
+    print("[PASS] Universal legal/AI boilerplate contract, description hooks/headers, MV title-card strip & low-conf CTC distortion guard")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -5151,6 +5321,7 @@ def main() -> int:
     test_full_stack_hardening_invariants()
     test_three_pillar_eventual_consistency_lyrics_architecture()
     test_web_acceleration_and_k_room_completeness_v270()
+    test_legal_boilerplate_desc_hooks_title_card_and_low_conf_ctc_invariants()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")
