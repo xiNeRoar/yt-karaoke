@@ -1030,8 +1030,10 @@ class KaraokeSeparatorManager:
         t_err.start()
 
         start_mono = time.monotonic()
-        last_activity_mono = start_mono
-        last_sig = None
+        last_progress_mono = start_mono
+        last_heartbeat_mono = start_mono
+        last_progress_sig = None
+        last_hb_ts = None
 
         while True:
             try:
@@ -1043,22 +1045,41 @@ class KaraokeSeparatorManager:
 
             cur = self._read_job_status(video_id, mode) or {}
             now_mono = time.monotonic()
-            sig = (
+            progress_sig = (
                 cur.get("status"),
                 cur.get("progress"),
                 cur.get("stage_text"),
                 cur.get("device_used"),
-                cur.get("updated_at"),
             )
-            if sig != last_sig:
-                last_sig = sig
-                last_activity_mono = now_mono
+            hb_ts = cur.get("updated_at")
+            if progress_sig != last_progress_sig:
+                last_progress_sig = progress_sig
+                last_progress_mono = now_mono
+                last_heartbeat_mono = now_mono
+                last_hb_ts = hb_ts
+            elif hb_ts is not None and hb_ts != last_hb_ts:
+                last_hb_ts = hb_ts
+                last_heartbeat_mono = now_mono
 
             hard_timeout, stall_timeout = self._compute_worker_timeouts(cur, effective_mode)
-            stalled_for = now_mono - last_activity_mono
+            hb_stalled_for = now_mono - last_heartbeat_mono
+            progress_stalled_for = now_mono - last_progress_mono
             elapsed_total = now_mono - start_mono
 
-            if stalled_for > stall_timeout:
+            dev_used = str(cur.get("device_used") or "")
+            is_cpu = (effective_mode == "cpu") or ("CPU Fast AI" in dev_used) or ("Dynamic CPU" in dev_used)
+            cur_pct = int(cur.get("progress") or 0)
+            # Startup/model-load (<42%), CPU execution, and parallel VBR FFmpeg encoding (>=90%) can
+            # legitimately take >300s under host CPU/disk contention while worker heartbeat stays alive.
+            in_heavy_phase = (cur_pct < 42) or (cur_pct >= 90) or is_cpu
+            heartbeat_alive = hb_stalled_for <= stall_timeout
+            progress_stall_limit = (
+                min(hard_timeout, max(stall_timeout, 540.0))
+                if (heartbeat_alive and in_heavy_phase)
+                else stall_timeout
+            )
+
+            if hb_stalled_for > stall_timeout or progress_stalled_for > progress_stall_limit:
                 proc.kill()
                 try:
                     proc.wait(timeout=5.0)
@@ -1068,7 +1089,7 @@ class KaraokeSeparatorManager:
                 stderr_text = "".join(stderr_chunks)
                 self.log.error(
                     "Separate",
-                    f"Worker stalled ({video_id}, {mode}) no progress for {int(stalled_for)}s | stderr: {summarize_worker_stderr(stderr_text, max_chars=1200)}",
+                    f"Worker stalled ({video_id}, {mode}) hb_idle={int(hb_stalled_for)}s progress_idle={int(progress_stalled_for)}s | stderr: {summarize_worker_stderr(stderr_text, max_chars=1200)}",
                 )
                 raise RuntimeError("處理程序長時間無回應，已自動中止保護系統資源。")
 

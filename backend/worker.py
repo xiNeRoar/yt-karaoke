@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -300,6 +301,102 @@ def write_status(status_file: Path, payload: dict) -> None:
     write_json_atomic(status_file, payload, stamp_updated_at=True)
 
 
+def _seed_verified_model_cache(separator, model_dir: Path) -> None:
+    """Pre-populate audio-separator's per-process checksum cache from disk when (size, mtime_ns, expected_sha256) match.
+
+    Eliminates redundant 913 MB SHA-256 disk reads on every song while strictly re-verifying whenever
+    file size, mtime, or upstream expected checksum changes.
+    """
+    cache_file = model_dir / ".verified_checksums.json"
+    if not cache_file.exists():
+        return
+    try:
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        if not isinstance(cached, dict):
+            return
+        checksums = separator.get_model_checksums() or {}
+        verified_set = getattr(separator, "_verified_model_files", None)
+        if not isinstance(verified_set, set):
+            return
+        for fname, rec in cached.items():
+            if not isinstance(rec, dict):
+                continue
+            expected_sha = checksums.get(fname)
+            if not expected_sha or rec.get("sha256") != expected_sha:
+                continue
+            fpath = model_dir / fname
+            if not fpath.is_file():
+                continue
+            st = fpath.stat()
+            if st.st_size == rec.get("size") and st.st_mtime_ns == rec.get("mtime_ns"):
+                verified_set.add((os.path.abspath(fpath), st.st_size, st.st_mtime_ns))
+    except Exception:
+        pass
+
+
+def _persist_verified_model_cache(separator, model_dir: Path) -> None:
+    """Persist verified (size, mtime_ns, sha256) entries so future workers skip redundant full-file hashing."""
+    cache_file = model_dir / ".verified_checksums.json"
+    try:
+        checksums = separator.get_model_checksums() or {}
+        verified_set = getattr(separator, "_verified_model_files", None) or set()
+        if not verified_set:
+            return
+        existing: dict = {}
+        if cache_file.exists():
+            try:
+                loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        model_dir_abs = os.path.abspath(model_dir)
+        changed = False
+        for abspath_str, size, mtime_ns in verified_set:
+            if os.path.dirname(abspath_str) != model_dir_abs:
+                continue
+            fname = os.path.basename(abspath_str)
+            expected_sha = checksums.get(fname)
+            if not expected_sha:
+                continue
+            new_rec = {"size": int(size), "mtime_ns": int(mtime_ns), "sha256": expected_sha}
+            if existing.get(fname) != new_rec:
+                existing[fname] = new_rec
+                changed = True
+        if changed:
+            write_json_atomic(cache_file, existing, stamp_updated_at=False)
+    except Exception:
+        pass
+
+
+def start_status_heartbeat(
+    status_file: Path,
+    state: dict,
+    state_lock: threading.Lock,
+    hb_stop: threading.Event,
+    started: float,
+    interval_sec: float = 25.0,
+) -> threading.Thread:
+    """Refresh status_file updated_at/elapsed_sec while worker is actively loading, separating, or encoding."""
+    active_statuses = {"downloading", "separating", "finalizing"}
+
+    def _heartbeat_loop() -> None:
+        while not hb_stop.wait(interval_sec):
+            with state_lock:
+                if hb_stop.is_set() or state.get("status") not in active_statuses:
+                    return
+                state["elapsed_sec"] = round(time.time() - started, 1)
+                snap = dict(state)
+            try:
+                write_status(status_file, snap)
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_heartbeat_loop, daemon=True, name="worker-heartbeat")
+    t.start()
+    return t
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--video-id", required=True)
@@ -333,10 +430,21 @@ def main() -> int:
         "elapsed_sec": 0.0,
     }
 
+    state_lock = threading.Lock()
+    hb_stop = threading.Event()
+
     def update(**kwargs):
-        state.update(kwargs)
-        state["elapsed_sec"] = round(time.time() - started, 1)
-        write_status(status_file, state)
+        with state_lock:
+            state.update(kwargs)
+            state["elapsed_sec"] = round(time.time() - started, 1)
+            if state.get("status") in ("ready", "error"):
+                hb_stop.set()
+            snap = dict(state)
+        write_status(status_file, snap)
+
+    def _set_device_used(label: str) -> None:
+        with state_lock:
+            state["device_used"] = label
 
     work_dir = TEMP_DIR / f"{args.video_id}_{args.mode}_{int(started)}"
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -345,6 +453,7 @@ def main() -> int:
     except Exception:
         pass
     update()
+    start_status_heartbeat(status_file, state, state_lock, hb_stop, started, interval_sec=25.0)
 
     try:
         ffmpeg_dir = find_ffmpeg_dir()
@@ -638,9 +747,12 @@ def main() -> int:
                 separator.onnx_execution_provider = ["CPUExecutionProvider"]
 
             update(progress=34, stage_text="準備去人聲中...")
+            _seed_verified_model_cache(separator, MODEL_DIR)
             separator.load_model(model_filename=model_filename)
+            _persist_verified_model_cache(separator, MODEL_DIR)
             if use_cpu_fast_model:
-                state["device_used"] = "CPU Fast AI (MDX-Net HQ3 · 0 MB VRAM)"
+                _set_device_used("CPU Fast AI (MDX-Net HQ3 · 0 MB VRAM)")
+            update(progress=38, stage_text="準備去人聲中...")
 
             # Install Real-Time Dynamic GPU <-> CPU Scheduler onto the loaded RoFormer instance!
             mi = separator.model_instance
@@ -683,14 +795,14 @@ def main() -> int:
                         mi.model_run.to(cuda_dev)
                         dyn_state["dev"] = "cuda"
                         dyn_state["switches"] += 1
-                        state["device_used"] = f"Dynamic GPU ({gpu_name})"
+                        _set_device_used(f"Dynamic GPU ({gpu_name})")
                     else:
                         mi.model_run.to(cpu_dev)
                         gc.collect()
                         torch.cuda.empty_cache()
                         dyn_state["dev"] = "cpu"
                         dyn_state["switches"] += 1
-                        state["device_used"] = "Dynamic CPU (讓出 VRAM)"
+                        _set_device_used("Dynamic CPU (讓出 VRAM)")
 
                 def dynamic_run_roformer_model(part):
                     # Decide optimal device BEFORE EVERY CHUNK (~0.05ms check)
@@ -759,7 +871,7 @@ def main() -> int:
                     return out.detach()
 
                 mi._run_roformer_model = dynamic_run_roformer_model
-                state["device_used"] = f"Dynamic ({gpu_name} / CPU)"
+                _set_device_used(f"Dynamic ({gpu_name} / CPU)")
 
             try:
                 update(progress=42, stage_text="去人聲中... 0%")
@@ -824,6 +936,8 @@ def main() -> int:
             ffmpeg_dir=ffmpeg_dir,
         )
 
+        with state_lock:
+            dev_used_snapshot = state["device_used"]
         elapsed = round(time.time() - started, 1)
         meta = {
             "video_id": args.video_id,
@@ -843,7 +957,7 @@ def main() -> int:
             "subtitles_urls": yt_sub_urls,
             "yt_sub_lines": yt_sub_lines,
             "yt_meta_present": True,
-            "device_used": state["device_used"],
+            "device_used": dev_used_snapshot,
             "elapsed_sec": elapsed,
             "created_at": time.time(),
         }
@@ -874,6 +988,7 @@ def main() -> int:
         print(f"{tag} ({err_cat}) {summarize_worker_stderr(str(exc), max_chars=800)}", file=sys.stderr, flush=True)
         return 1
     finally:
+        hb_stop.set()
         shutil.rmtree(work_dir, ignore_errors=True)
 
 

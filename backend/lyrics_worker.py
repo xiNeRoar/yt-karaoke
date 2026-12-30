@@ -12025,6 +12025,7 @@ def main() -> int:
             )
         )
         if need_semantic_check:
+            update("running", 32, "驗證歌詞人聲中...")
             cached_semantic_probe = fast_probe_transcribe_for_rescue(
                 audio_16k, first_onset, args.device_mode,
                 title_hint=full_title_hint,

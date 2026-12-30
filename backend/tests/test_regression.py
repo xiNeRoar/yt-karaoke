@@ -5573,6 +5573,194 @@ def test_full_pipeline_p0_p1_structural_contracts() -> None:
     print("[PASS] Full Pipeline P0 + P1 + P2 First-Principles Structural Contracts")
 
 
+def test_worker_heartbeat_checksum_cache_and_phase_watchdog() -> None:
+    """Lock in worker heartbeat liveness, verified-model checksum reuse, and phase-aware watchdog invariants."""
+    import io
+    import types
+    import separator as sep
+    import worker as wk
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+
+        # 1) Worker status heartbeat refreshes updated_at & elapsed_sec during long active phases and stops on ready/error
+        sf = tdir / "status.json"
+        state = {
+            "video_id": "hb_test_0001",
+            "mode": "pure",
+            "status": "separating",
+            "progress": 34,
+            "stage_text": "準備去人聲中...",
+            "error": None,
+            "elapsed_sec": 0.0,
+        }
+        lk = threading.Lock()
+        hb_stop = threading.Event()
+        t0 = time.time() - 5.0
+        wk.write_status(sf, dict(state))
+        first_snap = json.loads(sf.read_text(encoding="utf-8"))
+        th = wk.start_status_heartbeat(sf, state, lk, hb_stop, t0, interval_sec=0.10)
+        try:
+            deadline = time.time() + 2.0
+            refreshed = None
+            while time.time() < deadline:
+                cur = json.loads(sf.read_text(encoding="utf-8"))
+                if float(cur.get("updated_at") or 0.0) > float(first_snap.get("updated_at") or 0.0):
+                    refreshed = cur
+                    break
+                time.sleep(0.03)
+            assert refreshed is not None, "Worker heartbeat did not refresh updated_at!"
+            assert float(refreshed.get("elapsed_sec") or 0.0) >= 4.5, refreshed
+            with lk:
+                state["status"] = "ready"
+            hb_stop.set()
+            th.join(timeout=2.0)
+            assert not th.is_alive(), "Worker heartbeat thread did not stop on hb_stop!"
+        finally:
+            hb_stop.set()
+
+        # 2) Verified model checksum cache: hits when (size, mtime_ns, sha256) match; invalidates on mismatch
+        mdir = tdir / "models"
+        mdir.mkdir(parents=True, exist_ok=True)
+        mfile = mdir / "dummy_model.ckpt"
+        mfile.write_bytes(b"model-payload-v1")
+        st = mfile.stat()
+
+        class _FakeSep:
+            def __init__(self, sha_val: str) -> None:
+                self._sha = sha_val
+                self._verified_model_files: set = set()
+
+            def get_model_checksums(self) -> dict:
+                return {"dummy_model.ckpt": self._sha}
+
+        s1 = _FakeSep("abc123")
+        s1._verified_model_files.add((os.path.abspath(mfile), st.st_size, st.st_mtime_ns))
+        wk._persist_verified_model_cache(s1, mdir)
+        assert (mdir / ".verified_checksums.json").exists()
+
+        s2 = _FakeSep("abc123")
+        wk._seed_verified_model_cache(s2, mdir)
+        assert (os.path.abspath(mfile), st.st_size, st.st_mtime_ns) in s2._verified_model_files
+
+        # Upstream checksum change -> cache miss (must NOT pre-verify!)
+        s3 = _FakeSep("different_sha")
+        wk._seed_verified_model_cache(s3, mdir)
+        assert len(s3._verified_model_files) == 0
+
+        # Modified file size -> cache miss (must NOT pre-verify!)
+        mfile.write_bytes(b"model-payload-v2-longer")
+        s4 = _FakeSep("abc123")
+        wk._seed_verified_model_cache(s4, mdir)
+        assert len(s4._verified_model_files) == 0
+
+        # 3) Phase-aware watchdog in separator.py
+        fake_mgr = sep.KaraokeSeparatorManager.__new__(sep.KaraokeSeparatorManager)
+        fake_mgr.log = types.SimpleNamespace(info=lambda *a: None, warning=lambda *a: None, error=lambda *a: None)
+        orig_jobs_dir = sep.JOBS_DIR
+        orig_timeouts = sep.KaraokeSeparatorManager._compute_worker_timeouts
+        try:
+            sep.JOBS_DIR = tdir / "jobs"
+            sep.JOBS_DIR.mkdir(parents=True, exist_ok=True)
+            sep.KaraokeSeparatorManager._compute_worker_timeouts = staticmethod(lambda cur, eff: (0.8, 0.14))
+
+            # Case A: Alive heartbeat during progress=34 (model load) survives > stall_timeout (0.14s) and finishes cleanly
+            vid_a = "wd_alive_001"
+            sf_a = sep.JOBS_DIR / f"{vid_a}__pure.json"
+            sf_a.write_text(json.dumps({"status": "separating", "progress": 34, "stage_text": "準備去人聲中...", "device_used": "AUTO", "updated_at": 1.0}), encoding="utf-8")
+
+            class _ProcAlive:
+                def __init__(self) -> None:
+                    self.stderr = io.StringIO("")
+                    self.polls = 0
+                    self.killed = False
+                    self.returncode = 0
+
+                def wait(self, timeout=None):
+                    self.polls += 1
+                    if self.polls <= 5:
+                        sf_a.write_text(json.dumps({
+                            "status": "separating", "progress": 34, "stage_text": "準備去人聲中...",
+                            "device_used": "AUTO", "updated_at": 1.0 + self.polls,
+                        }), encoding="utf-8")
+                        time.sleep(0.05)
+                        raise subprocess.TimeoutExpired("w", timeout)
+                    return 0
+
+                def kill(self):
+                    self.killed = True
+
+            pa = _ProcAlive()
+            fake_mgr._wait_worker_with_watchdog(pa, vid_a, "pure", "auto")
+            assert not pa.killed, "Watchdog killed healthy worker with alive heartbeat during model load!"
+
+            # Case B: Dead heartbeat (frozen updated_at) at progress=34 IS killed after stall_timeout
+            vid_b = "wd_dead_0002"
+            sf_b = sep.JOBS_DIR / f"{vid_b}__pure.json"
+            sf_b.write_text(json.dumps({"status": "separating", "progress": 34, "stage_text": "準備去人聲中...", "device_used": "AUTO", "updated_at": 1.0}), encoding="utf-8")
+
+            class _ProcDead:
+                def __init__(self) -> None:
+                    self.stderr = io.StringIO("")
+                    self.killed = False
+                    self.returncode = -9
+
+                def wait(self, timeout=None):
+                    if not self.killed:
+                        time.sleep(0.05)
+                        raise subprocess.TimeoutExpired("w", timeout)
+                    return -9
+
+                def kill(self):
+                    self.killed = True
+
+            pb = _ProcDead()
+            raised_b = False
+            try:
+                fake_mgr._wait_worker_with_watchdog(pb, vid_b, "pure", "auto")
+            except RuntimeError:
+                raised_b = True
+            assert raised_b and pb.killed, "Watchdog failed to kill worker with frozen heartbeat!"
+
+            # Case C: Stuck GPU chunking (progress=55, non-heavy phase) IS killed even if heartbeat ticks
+            vid_c = "wd_gpu_00003"
+            sf_c = sep.JOBS_DIR / f"{vid_c}__pure.json"
+            sf_c.write_text(json.dumps({"status": "separating", "progress": 55, "stage_text": "去人聲中... 27%", "device_used": "Dynamic GPU (RTX 5060 Ti)", "updated_at": 1.0}), encoding="utf-8")
+
+            class _ProcGpuStuck:
+                def __init__(self) -> None:
+                    self.stderr = io.StringIO("")
+                    self.polls = 0
+                    self.killed = False
+
+                def wait(self, timeout=None):
+                    if not self.killed:
+                        self.polls += 1
+                        sf_c.write_text(json.dumps({
+                            "status": "separating", "progress": 55, "stage_text": "去人聲中... 27%",
+                            "device_used": "Dynamic GPU (RTX 5060 Ti)", "updated_at": 1.0 + self.polls,
+                        }), encoding="utf-8")
+                        time.sleep(0.05)
+                        raise subprocess.TimeoutExpired("w", timeout)
+                    return -9
+
+                def kill(self):
+                    self.killed = True
+
+            pc = _ProcGpuStuck()
+            raised_c = False
+            try:
+                fake_mgr._wait_worker_with_watchdog(pc, vid_c, "pure", "auto")
+            except RuntimeError:
+                raised_c = True
+            assert raised_c and pc.killed, "Watchdog failed to kill stuck GPU chunking phase!"
+        finally:
+            sep.JOBS_DIR = orig_jobs_dir
+            sep.KaraokeSeparatorManager._compute_worker_timeouts = staticmethod(orig_timeouts)
+
+    print("[PASS] Worker heartbeat, verified checksum cache, and phase-aware watchdog invariants")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -5611,6 +5799,7 @@ def main() -> int:
     test_legal_boilerplate_desc_hooks_title_card_and_low_conf_ctc_invariants()
     test_qwen3_offline_loader_and_ctranslate2_process_isolation()
     test_full_pipeline_p0_p1_structural_contracts()
+    test_worker_heartbeat_checksum_cache_and_phase_watchdog()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")
