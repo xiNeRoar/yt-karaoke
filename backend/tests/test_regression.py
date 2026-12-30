@@ -1431,13 +1431,13 @@ def test_batched_clip_timestamps_and_vram_guard() -> None:
     fb_clips = lw.build_batched_clip_timestamps([], np.array([], dtype=np.float32), 0.1, 65.0, max_clip_sec=28.0)
     assert len(fb_clips) == 3 and all(0.5 <= (c["end"] - c["start"]) <= 28.0 for c in fb_clips), f"Fallback clips invalid: {fb_clips}"
 
-    # 3) Source invariants: BatchedInferencePipeline clip_timestamps + anti-loop fallback + 3200MB Whisper VRAM guard
+    # 3) Source invariants: BatchedInferencePipeline clip_timestamps + anti-loop fallback + 3600MB Whisper VRAM guard
     lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
     sep_src = (BACKEND / "separator.py").read_text(encoding="utf-8")
     assert "clip_timestamps=clip_ts" in lw_src and "without_timestamps=False" in lw_src
     assert "temperature=0.0" in lw_src and "no_repeat_ngram_size=3" in lw_src
-    assert "WHISPER_MIN_VRAM_MB = 3200" in lw_src and "free_mb < 3200" in sep_src
-    print("[PASS] Batched clip_timestamps trough splitting, anti-loop fallback & 3200MB WDDM VRAM guard")
+    assert "WHISPER_MIN_VRAM_MB = 3600" in lw_src and "initial_free_mb < 3600" in sep_src
+    print("[PASS] Batched clip_timestamps trough splitting, anti-loop fallback & 3600MB WDDM VRAM guard")
 
 
 def test_cpu_thread_cap_hq_yield_and_credit_dedup() -> None:
@@ -6060,6 +6060,96 @@ def test_lyrics_watchdog_compute_lock_and_order_independent_isolation() -> None:
         lk1.release()
         th_w.join(timeout=2.0)
         assert events == ["acquired_2"], f"Second compute worker failed to wake up after release: {events}"
+
+        # 4) WDDM headroom + device_used timeout scaling + auto->cpu stall/crash retry for _run_lyrics_worker
+        from collections import OrderedDict
+
+        assert lw.WHISPER_MIN_VRAM_MB >= 3600, f"WHISPER_MIN_VRAM_MB={lw.WHISPER_MIN_VRAM_MB} too tight for WDDM!"
+        assert "progress_callback=_throttled_pbar_cb" in lw_src, "Stage-1 align must report real progress_callback!"
+        assert '"device_used": last_state["device_used"]' in lw_src, "lyrics_worker must publish device_used in status JSON!"
+        to_gpu = sep.KaraokeSeparatorManager._compute_lyrics_timeouts(240.0, "auto", 8000.0, {"device_used": "cuda"})
+        to_cpu_tag = sep.KaraokeSeparatorManager._compute_lyrics_timeouts(240.0, "auto", 8000.0, {"device_used": "cpu"})
+        assert to_cpu_tag[0] > to_gpu[0], f"CPU device_used tag should scale hard timeout upward: {to_cpu_tag} vs {to_gpu}"
+        assert "cap_sec = 600.0 if is_cpu_phase else 240.0" in sep_src, "CUDA lyrics stall must be caught at 240s instead of 600s!"
+
+        fake_ly_mgr = sep.KaraokeSeparatorManager.__new__(sep.KaraokeSeparatorManager)
+        fake_ly_mgr._lock = threading.RLock()
+        fake_ly_mgr._lyrics_lock = threading.Lock()
+        fake_ly_mgr._gpu_compute_lock = threading.Lock()
+        fake_ly_mgr._active_procs = {}
+        fake_ly_mgr._lyrics_in_progress = {"lyretry0001"}
+        fake_ly_mgr._lyrics_mem_cache = OrderedDict()
+        fake_ly_mgr._lyrics_mem_max = 500
+        fake_ly_mgr._lyrics_gdrive_missing = OrderedDict()
+        fake_ly_mgr._lyrics_missing_max = 2000
+        fake_ly_mgr._pending_lyrics_refinements = OrderedDict()
+        fake_ly_mgr._lyrics_refine_max = 200
+        fake_ly_mgr._lyrics_refine_backoff = {}
+        fake_ly_mgr._lyrics_upload_gen = OrderedDict()
+        fake_ly_mgr._lyrics_upload_gen_max = 2000
+        fake_ly_mgr._lyrics_upload_epoch = 0
+        fake_ly_mgr._lyrics_updated_map = OrderedDict()
+        fake_ly_mgr._lyrics_updated_max = 64
+        fake_ly_mgr.device_mode = "auto"
+        fake_ly_mgr.storage_mode = "local"
+        fake_ly_mgr.pause_new_jobs = False
+        fake_ly_mgr.gemini_api_key = ""
+        fake_ly_mgr.gemini_max_daily_calls = 40
+        fake_ly_mgr.cache_dir = tdir / "ly_cache"
+        (fake_ly_mgr.cache_dir / "lyretry0001" / "pure").mkdir(parents=True, exist_ok=True)
+        (fake_ly_mgr.cache_dir / "lyretry0001" / "pure" / "vocals.mp3").write_bytes(b"ID3" + b"\x00" * 64)
+        (fake_ly_mgr.cache_dir / "lyretry0001" / "pure" / "meta.json").write_text('{"title":"T","duration":241.0,"yt_meta_present":true}', encoding="utf-8")
+        fake_ly_mgr.gdrive = types.SimpleNamespace(is_configured=lambda: False, has_song=lambda *a: False)
+        fake_ly_mgr.log = types.SimpleNamespace(
+            info=lambda *a: None,
+            warning=lambda *a: None,
+            error=lambda *a: None,
+            trigger_sync_async=lambda: None,
+        )
+        ly_seen_modes: list[str] = []
+        ly_seen_cvd: list[str] = []
+        ly_out_path = fake_ly_mgr._lyrics_file("lyretry0001")
+
+        class _DummyLyProc:
+            def __init__(self, cmd, **kw) -> None:
+                self.stdout = io.StringIO("")
+                self.returncode = 0
+                env_arg = kw.get("env") or {}
+                ly_seen_cvd.append(str(env_arg.get("CUDA_VISIBLE_DEVICES", "")))
+                for item in cmd:
+                    if isinstance(item, str) and item.startswith("--device-mode="):
+                        ly_seen_modes.append(item.split("=", 1)[1])
+                if len(ly_seen_modes) == 2:
+                    ly_out_path.parent.mkdir(parents=True, exist_ok=True)
+                    ly_out_path.write_text(json.dumps({"lines": [{"start": 1.0, "end": 2.0, "text": "好", "words": []}]}), encoding="utf-8")
+
+        def _fake_ly_wd(proc, vid, dur, eff, fmb):
+            if len(ly_seen_modes) == 1:
+                raise RuntimeError("歌詞生成逾時")
+            return ""
+
+        orig_popen_ly = sep.subprocess.Popen
+        orig_gpu_ly = sep.query_nvidia_gpu
+        orig_wd_ly = fake_ly_mgr._wait_lyrics_with_watchdog
+        orig_jobs_ly = sep.JOBS_DIR
+        try:
+            sep.JOBS_DIR = tdir / "jobs_ly_retry"
+            sep.JOBS_DIR.mkdir(parents=True, exist_ok=True)
+            sf_ly_r = sep.JOBS_DIR / "lyrics__lyretry0001.json"
+            sf_ly_r.write_text(json.dumps({"video_id": "lyretry0001", "status": "running", "progress": 50}), encoding="utf-8")
+            sep.subprocess.Popen = _DummyLyProc
+            sep.query_nvidia_gpu = lambda: (True, "RTX 5060 Ti", 4634.0, 16311.0)
+            fake_ly_mgr._wait_lyrics_with_watchdog = _fake_ly_wd
+            fake_ly_mgr._run_lyrics_worker("lyretry0001", "pure", False, sf_ly_r)
+            assert ly_seen_modes == ["auto", "cpu"], f"Expected auto->cpu lyrics retry, got {ly_seen_modes}"
+            assert ly_seen_cvd == ["", "-1"], f"Expected CUDA_VISIBLE_DEVICES=-1 on CPU retry, got {ly_seen_cvd}"
+            final_ly_r = json.loads(sf_ly_r.read_text(encoding="utf-8"))
+            assert final_ly_r["status"] == "ready", final_ly_r
+        finally:
+            sep.subprocess.Popen = orig_popen_ly
+            sep.query_nvidia_gpu = orig_gpu_ly
+            fake_ly_mgr._wait_lyrics_with_watchdog = orig_wd_ly
+            sep.JOBS_DIR = orig_jobs_ly
 
     print("[PASS] Lyrics watchdog, shared GPU compute lock, and order-independent Qwen3 isolation")
 

@@ -1021,8 +1021,9 @@ class KaraokeSeparatorManager:
         cur_status: Optional[dict] = None,
     ) -> tuple[float, float]:
         """Compute (hard_timeout_sec, stall_timeout_sec) scaled by duration and CPU-vs-GPU execution."""
+        cur_dev = str((cur_status or {}).get("device_used") or "").strip().lower()
         st_txt = str((cur_status or {}).get("stage_text") or "")
-        is_cpu_lyrics = (eff_mode == "cpu") or (initial_free_mb < 3200) or ("CPU" in st_txt)
+        is_cpu_lyrics = (eff_mode == "cpu") or (cur_dev == "cpu") or (initial_free_mb < 3600) or ("cpu" in st_txt.lower())
         if is_cpu_lyrics:
             hard_timeout = float(max(720, min(5400, int(dur_sec * 3.5) + 240))) if dur_sec > 0 else 960.0
         elif initial_free_mb < 6500:
@@ -1211,14 +1212,17 @@ class KaraokeSeparatorManager:
         def _limits(cur: dict, hb_stalled_for: float) -> tuple[float, float, float]:
             hard_timeout, stall_timeout = self._compute_lyrics_timeouts(dur_sec, eff_mode, initial_free_mb, cur)
             cur_pct = int(cur.get("progress") or 0)
+            cur_dev = str(cur.get("device_used") or "").strip().lower()
+            st_txt = str(cur.get("stage_text") or "").lower()
+            is_cpu_phase = (eff_mode == "cpu") or (cur_dev == "cpu") or (initial_free_mb < 3600) or ("cpu" in st_txt)
             heartbeat_alive = hb_stalled_for <= stall_timeout
-            # Single-stage forced alignment / CPU transcription can stay at one percentage for >300s while heartbeat ticks.
+            # CPU transcription/alignment can take longer between ticks; CUDA Stage-1/2 deadlocks are caught at 240s so CPU retry kicks in promptly.
             in_heavy_phase = cur_pct >= 25
-            progress_stall_limit = (
-                min(hard_timeout, max(stall_timeout, 600.0))
-                if (heartbeat_alive and in_heavy_phase)
-                else stall_timeout
-            )
+            if heartbeat_alive and in_heavy_phase:
+                cap_sec = 600.0 if is_cpu_phase else 240.0
+                progress_stall_limit = min(hard_timeout, max(stall_timeout, cap_sec))
+            else:
+                progress_stall_limit = stall_timeout
             return (hard_timeout, stall_timeout, progress_stall_limit)
 
         return self._wait_subprocess_with_watchdog(
@@ -1292,7 +1296,16 @@ class KaraokeSeparatorManager:
                         except RuntimeError as wd_err:
                             if sep_try == 0 and effective_mode == "auto" and not self.pause_new_jobs:
                                 cur_snap = self._read_job_status(video_id, mode) or {}
-                                retry_mode = "cpu" if int(cur_snap.get("progress") or 0) < 42 else "auto"
+                                cur_dev_used = str(cur_snap.get("device_used") or "")
+                                retry_mode = (
+                                    "cpu"
+                                    if (
+                                        int(cur_snap.get("progress") or 0) < 42
+                                        or free_mb < 4500
+                                        or "Dynamic" in cur_dev_used
+                                    )
+                                    else "auto"
+                                )
                                 self.log.warning(
                                     "Separate",
                                     f"Retrying {video_id} ({mode}) in mode={retry_mode} after worker stall: {wd_err}",
@@ -1969,55 +1982,111 @@ class KaraokeSeparatorManager:
                     elif self.device_mode == "gpu":
                         eff_mode = "gpu"
                     else:
-                        # Allow MMS_FA 20ms CTC (>=1200MB) on GPU while lyrics_worker keeps Whisper CPU-safe below 3200MB!
+                        # Allow MMS_FA 20ms CTC (>=1200MB) on GPU while lyrics_worker keeps Whisper CPU-safe below 3600MB!
                         eff_mode = "auto" if free_mb >= 1200 else "cpu"
 
                     # Use --flag=value syntax so video IDs or song titles starting with '-' (e.g. -8HPO9tXnZU) never break argparse!
                     dur_sec = float(meta.get("duration") or 0.0)
-                    cmd = [
-                        sys.executable,
-                        "-u",
-                        str(LYRICS_WORKER_SCRIPT),
-                        f"--video-id={video_id}",
-                        f"--vocals-path={vocals_path}",
-                        f"--out-file={out_file}",
-                        f"--status-file={status_file}",
-                        f"--device-mode={eff_mode}",
-                        f"--force-ai={'1' if force_ai else '0'}",
-                        f"--title={meta.get('title') or ''}",
-                        f"--duration={dur_sec}",
-                    ]
-                    if inst_path and inst_path.exists():
-                        cmd.append(f"--inst-path={inst_path}")
-                    if temp_meta_file and temp_meta_file.exists():
-                        cmd.append(f"--meta-file={temp_meta_file}")
-                    ly_env = os.environ.copy()
-                    if eff_mode == "cpu":
-                        ly_env["CUDA_VISIBLE_DEVICES"] = "-1"
-                    if self.gemini_api_key and not ly_env.get("GEMINI_API_KEY"):
-                        ly_env["GEMINI_API_KEY"] = self.gemini_api_key
-                    ly_env.setdefault("GEMINI_MAX_DAILY_CALLS", str(self.gemini_max_daily_calls))
-                    ly_env["KARAOKE_RUNTIME_DIR"] = str(RUNTIME_DIR)
-                    ly_env["KARAOKE_QWEN3_SUBPROC"] = "1"
-                    proc = subprocess.Popen(
-                        cmd,
-                        cwd=str(BASE_DIR),
-                        env=ly_env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
-                    )
-                    with self._lock:
-                        self._active_procs[key] = proc
-
-                    try:
-                        stderr_text = self._wait_lyrics_with_watchdog(proc, video_id, dur_sec, eff_mode, free_mb)
-                    finally:
+                    stderr_text = ""
+                    proc = None
+                    run_mode = eff_mode
+                    for ly_try in range(2):
+                        cmd = [
+                            sys.executable,
+                            "-u",
+                            str(LYRICS_WORKER_SCRIPT),
+                            f"--video-id={video_id}",
+                            f"--vocals-path={vocals_path}",
+                            f"--out-file={out_file}",
+                            f"--status-file={status_file}",
+                            f"--device-mode={run_mode}",
+                            f"--force-ai={'1' if force_ai else '0'}",
+                            f"--title={meta.get('title') or ''}",
+                            f"--duration={dur_sec}",
+                        ]
+                        if inst_path and inst_path.exists():
+                            cmd.append(f"--inst-path={inst_path}")
+                        if temp_meta_file and temp_meta_file.exists():
+                            cmd.append(f"--meta-file={temp_meta_file}")
+                        ly_env = os.environ.copy()
+                        if run_mode == "cpu":
+                            ly_env["CUDA_VISIBLE_DEVICES"] = "-1"
+                        if self.gemini_api_key and not ly_env.get("GEMINI_API_KEY"):
+                            ly_env["GEMINI_API_KEY"] = self.gemini_api_key
+                        ly_env.setdefault("GEMINI_MAX_DAILY_CALLS", str(self.gemini_max_daily_calls))
+                        ly_env["KARAOKE_RUNTIME_DIR"] = str(RUNTIME_DIR)
+                        ly_env["KARAOKE_QWEN3_SUBPROC"] = "1"
+                        proc = subprocess.Popen(
+                            cmd,
+                            cwd=str(BASE_DIR),
+                            env=ly_env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                        )
                         with self._lock:
-                            self._active_procs.pop(key, None)
+                            self._active_procs[key] = proc
+
+                        try:
+                            stderr_text = self._wait_lyrics_with_watchdog(proc, video_id, dur_sec, run_mode, free_mb)
+                        except RuntimeError as ly_wd_err:
+                            if ly_try == 0 and eff_mode == "auto" and run_mode != "cpu" and not self.pause_new_jobs:
+                                self.log.warning(
+                                    "Lyrics",
+                                    f"Retrying {video_id} in mode=cpu after CUDA/auto worker stall: {ly_wd_err}",
+                                )
+                                try:
+                                    out_file.unlink(missing_ok=True)
+                                except Exception:
+                                    pass
+                                run_mode = "cpu"
+                                _write_json_atomic(
+                                    status_file,
+                                    {
+                                        "video_id": video_id,
+                                        "status": "running",
+                                        "progress": 12,
+                                        "stage_text": "偵測到 GPU 忙碌，自動切換穩定 CPU 模式重試中...",
+                                        "device_used": "cpu",
+                                        "error": None,
+                                    },
+                                )
+                                continue
+                            raise
+                        finally:
+                            with self._lock:
+                                self._active_procs.pop(key, None)
+
+                        if proc.returncode != 0 and ly_try == 0 and eff_mode == "auto" and run_mode != "cpu" and not self.pause_new_jobs:
+                            cur_err_snap = self._read_lyrics_status(video_id) or {}
+                            cur_err_msg = str(cur_err_snap.get("error") or "")
+                            is_missing_input = any(tok in cur_err_msg for tok in ("找不到", "搵唔到", "請先", "過短"))
+                            if not is_missing_input:
+                                self.log.warning(
+                                    "Lyrics",
+                                    f"Retrying {video_id} in mode=cpu after worker exit rc={proc.returncode}",
+                                )
+                                try:
+                                    out_file.unlink(missing_ok=True)
+                                except Exception:
+                                    pass
+                                run_mode = "cpu"
+                                _write_json_atomic(
+                                    status_file,
+                                    {
+                                        "video_id": video_id,
+                                        "status": "running",
+                                        "progress": 12,
+                                        "stage_text": "偵測到 GPU 異常，自動切換穩定 CPU 模式重試中...",
+                                        "device_used": "cpu",
+                                        "error": None,
+                                    },
+                                )
+                                continue
+                        break
                 finally:
                     if gpu_lock is not None:
                         gpu_lock.release()

@@ -423,7 +423,7 @@ def _handle_qwen3_isolated_job(req_path: Path) -> int:
     return 0
 
 
-WHISPER_MIN_VRAM_MB = 3200  # large-v3-turbo float16 weights (~2.34 GB) + KV cache (~0.85 GB) before WDDM PCIe spill
+WHISPER_MIN_VRAM_MB = 3600  # large-v3-turbo float16 weights (~2.34 GB) + KV cache (~0.85 GB) + CUDA/cuDNN context (~0.4 GB) before WDDM PCIe spill
 
 
 def compute_cpu_thread_cap() -> int:
@@ -5372,6 +5372,7 @@ def _live_section_anchored_align(
     device_mode: str = "auto",
     reject_out: Optional[dict] = None,
     same_song_editions: Optional[list[dict]] = None,
+    progress_cb=None,
 ) -> list[dict]:
     """Live/Concert/Medley-aware alignment:
     1. Transcribes active vocal regions (using GPU BatchedInferencePipeline when available for 4-6x speed!)
@@ -5486,6 +5487,7 @@ def _live_section_anchored_align(
             suppress_silence=False,
             regroup=False,
             condition_on_previous_text=False,
+            progress_callback=progress_cb,
             verbose=False,
         )
         raw_segments = list(res.segments or [])
@@ -9523,6 +9525,8 @@ def align_official_lyrics_with_stable_ts(
     title_hint: str = "",
     verified_ground_truth: bool = False,
     same_song_editions: Optional[list[dict]] = None,
+    progress_cb=None,
+    device_cb=None,
 ) -> tuple[list[dict], str, bool]:
     """Force-align 100% REAL official lyrics text directly onto isolated vocals.mp3.
     Automatically detects mid-song starts, skipped/swapped concert verses, or encores and
@@ -9545,7 +9549,29 @@ def align_official_lyrics_with_stable_ts(
     text_block = "\n".join(lead_official_lines)
     audio_dur = (len(audio_16k) / 16000.0) if len(audio_16k) > 0 else 0.0
 
+    def _notify_dev(dev_name: str) -> None:
+        if device_cb is not None:
+            try:
+                device_cb(dev_name)
+            except Exception:
+                pass
+
+    last_cb_ts = [0.0]
+
+    def _throttled_pbar_cb(seek: float, total: float) -> None:
+        if progress_cb is None or not total or total <= 0:
+            return
+        now_cb = time.monotonic()
+        if (now_cb - last_cb_ts[0]) < 2.0 and seek < total:
+            return
+        last_cb_ts[0] = now_cb
+        try:
+            progress_cb(float(seek), float(total))
+        except Exception:
+            pass
+
     used_dev = "cuda" if use_cuda else "cpu"
+    _notify_dev(used_dev)
     print(
         f"[Lyrics] Stage-1 align ({used_dev}, lines={len(lead_official_lines)}, prefer_live={prefer_live}, free_vram={free_mb:.0f}MB)",
         file=sys.stderr,
@@ -9559,6 +9585,7 @@ def align_official_lyrics_with_stable_ts(
             if used_dev == "cuda":
                 print(f"[Lyrics] Load CUDA fallback to CPU: {e}", file=sys.stderr, flush=True)
                 used_dev = "cpu"
+                _notify_dev("cpu")
                 model = _load_stable_whisper_model("cpu")
             else:
                 raise
@@ -9575,30 +9602,41 @@ def align_official_lyrics_with_stable_ts(
         if lang_out is not None:
             lang_out["lang"] = lang
 
+        def _switch_to_cpu_model(reason_msg: str) -> None:
+            nonlocal model, used_dev
+            print(reason_msg, file=sys.stderr, flush=True)
+            used_dev = "cpu"
+            _notify_dev("cpu")
+            _unload_whisper_model(model)
+            model = None
+            model = _load_stable_whisper_model("cpu")
+
         def _run_live_safe() -> list[dict]:
             nonlocal model, used_dev
             try:
+                if used_dev == "cuda" and device_mode != "gpu":
+                    rem_mb = query_free_vram_mb()
+                    if 0.0 < rem_mb < 700.0:
+                        _switch_to_cpu_model(f"[Lyrics] Live-align VRAM dipped ({rem_mb:.0f}MB < 700MB) -> switching to CPU")
                 res_lv = _live_section_anchored_align(
                     model, vocals_path, audio_16k, db_profile, step_sec, lead_official_lines, lang, first_onset,
                     use_cuda=(used_dev == "cuda"), inst_path=inst_path, shazam_already_tried=shazam_already_tried,
                     initial_song_pools=proj_pools, title_hint=title_hint,
                     device_mode=device_mode, reject_out=lang_out,
                     same_song_editions=same_song_editions,
+                    progress_cb=_throttled_pbar_cb,
                 )
                 return _attach_projected_duet_counters(res_lv, lead_official_lines, proj_counters_by_idx)
             except Exception as e:
                 if used_dev == "cuda":
-                    print(f"[Lyrics] Live-align CUDA fallback to CPU: {e}", file=sys.stderr, flush=True)
-                    used_dev = "cpu"
-                    _unload_whisper_model(model)
-                    model = None
-                    model = _load_stable_whisper_model("cpu")
+                    _switch_to_cpu_model(f"[Lyrics] Live-align CUDA fallback to CPU: {e}")
                     res_lv = _live_section_anchored_align(
                         model, vocals_path, audio_16k, db_profile, step_sec, lead_official_lines, lang, first_onset,
                         use_cuda=False, inst_path=inst_path, shazam_already_tried=shazam_already_tried,
                         initial_song_pools=proj_pools, title_hint=title_hint,
                         device_mode=device_mode, reject_out=lang_out,
                         same_song_editions=same_song_editions,
+                        progress_cb=_throttled_pbar_cb,
                     )
                     return _attach_projected_duet_counters(res_lv, lead_official_lines, proj_counters_by_idx)
                 raise
@@ -9617,6 +9655,11 @@ def align_official_lyrics_with_stable_ts(
         else:
             align_audio, time_map = str(vocals_path), []
 
+        if used_dev == "cuda" and device_mode != "gpu":
+            rem_mb = query_free_vram_mb()
+            if 0.0 < rem_mb < 700.0:
+                _switch_to_cpu_model(f"[Lyrics] Stage-1 VRAM dipped before align ({rem_mb:.0f}MB < 700MB) -> switching to CPU")
+
         try:
             aligned = model.align(
                 align_audio,
@@ -9624,21 +9667,19 @@ def align_official_lyrics_with_stable_ts(
                 language=whisper_lang,
                 original_split=True,
                 fast_mode=(used_dev == "cpu"),
+                progress_callback=_throttled_pbar_cb,
                 verbose=False,
             )
         except Exception as e:
             if used_dev == "cuda":
-                print(f"[Lyrics] Forced-align CUDA fallback to CPU: {e}", file=sys.stderr, flush=True)
-                used_dev = "cpu"
-                _unload_whisper_model(model)
-                model = None
-                model = _load_stable_whisper_model("cpu")
+                _switch_to_cpu_model(f"[Lyrics] Forced-align CUDA fallback to CPU: {e}")
                 aligned = model.align(
                     align_audio,
                     text_block,
                     language=whisper_lang,
                     original_split=True,
                     fast_mode=True,
+                    progress_callback=_throttled_pbar_cb,
                     verbose=False,
                 )
             else:
@@ -10546,6 +10587,8 @@ def _transcribe_with_qwen3_asr(
     desc_hint: str = "",
     sub_lang: str = "",
     meta_lang: str = "",
+    progress_cb=None,
+    device_cb=None,
 ) -> tuple[list[dict], str]:
     """SOTA Singing-Aware Free Transcription using adaptive VRAM-tiered Qwen3-ASR:
     - Tier 1 (>=5.6 GB free VRAM): Qwen3-ASR-1.7B + koelony/Qwen3-ASR-1.7B-Cantonese-HK
@@ -11211,6 +11254,8 @@ def _transcribe_with_fireredasr2_aed(
     desc_hint: str = "",
     sub_lang: str = "",
     meta_lang: str = "",
+    progress_cb=None,
+    device_cb=None,
 ) -> tuple[list[dict], str]:
     """Data-proven SOTA local Cantonese/Mandarin singing transcriber (FireRedTeam/FireRedASR2-AED).
 
@@ -11338,6 +11383,8 @@ def fallback_free_transcribe(
     desc_hint: str = "",
     sub_lang: str = "",
     meta_lang: str = "",
+    progress_cb=None,
+    device_cb=None,
 ) -> tuple[list[dict], str]:
     """Tiered free transcription used ONLY when NO official or description lyrics exist:
     1. Optional Zero-Cost Free-Tier Gemini 2.5 Flash (ONLY if billing-disabled GEMINI_API_KEY configured & circuit OK),
@@ -11497,11 +11544,21 @@ def fallback_free_transcribe(
             _unload_whisper_model(m)
 
     used_dev = "cuda" if use_cuda else "cpu"
+    if device_cb is not None:
+        try:
+            device_cb(used_dev)
+        except Exception:
+            pass
     print(f"[Lyrics] Whisper free transcribe ({used_dev}, free_vram={free_mb:.0f}MB)", file=sys.stderr, flush=True)
     try:
         segments, info = _run(used_dev)
     except Exception:
         used_dev = "cpu"
+        if device_cb is not None:
+            try:
+                device_cb("cpu")
+            except Exception:
+                pass
         segments, info = _run("cpu")
 
     det_lang = (forced_whisper_lang or getattr(info, "language", "") or "").lower()
@@ -11924,7 +11981,7 @@ def main() -> int:
         except Exception:
             meta_data = {}
 
-    last_state = {"status": "running", "progress": 10, "stage_text": "載入歌詞中...", "error": None}
+    last_state = {"status": "running", "progress": 10, "stage_text": "載入歌詞中...", "device_used": args.device_mode, "error": None}
     state_lock = threading.Lock()
     hb_stop = threading.Event()
 
@@ -11938,10 +11995,39 @@ def main() -> int:
                 "status": status,
                 "progress": progress,
                 "stage_text": stage_text,
+                "device_used": last_state["device_used"],
                 "error": error,
                 "elapsed_sec": round(time.time() - started, 1),
             }
         write_status(status_file, snap)
+
+    def _set_device_used(dev_label: str) -> None:
+        with state_lock:
+            last_state["device_used"] = dev_label
+            if last_state["status"] != "running":
+                return
+            snap = {
+                "video_id": args.video_id,
+                "status": last_state["status"],
+                "progress": last_state["progress"],
+                "stage_text": last_state["stage_text"],
+                "device_used": dev_label,
+                "error": last_state["error"],
+                "elapsed_sec": round(time.time() - started, 1),
+            }
+        try:
+            write_status(status_file, snap)
+        except Exception:
+            pass
+
+    def _make_stage_progress_cb(lo_pct: int, hi_pct: int, label_txt: str):
+        def _cb(seek: float, total: float) -> None:
+            if not total or total <= 0:
+                return
+            frac = max(0.0, min(1.0, float(seek) / float(total)))
+            pct = int(lo_pct + frac * max(1, hi_pct - lo_pct))
+            update("running", pct, f"{label_txt} {int(round(frac * 100))}%")
+        return _cb
 
     def _heartbeat_loop() -> None:
         """Keep updated_at fresh during long CPU alignments (e.g. 8-10 min medleys) so monitors never false-alarm."""
@@ -11954,6 +12040,7 @@ def main() -> int:
                     "status": last_state["status"],
                     "progress": last_state["progress"],
                     "stage_text": last_state["stage_text"],
+                    "device_used": last_state["device_used"],
                     "error": last_state["error"],
                     "elapsed_sec": round(time.time() - started, 1),
                 }
@@ -12093,6 +12180,8 @@ def main() -> int:
                 sub_lang=yt_lang, meta_lang=yt_video_lang, lang_out=lang_out_v,
                 title_hint=full_title_hint,
                 verified_ground_truth=True,
+                progress_cb=_make_stage_progress_cb(30, 72, "對齊已驗證歌詞中..."),
+                device_cb=_set_device_used,
             )
             if not v_lines:
                 # Even-distribute fallback if stable-ts skipped; Stage-2 20ms CTC still refines every word!
@@ -12897,6 +12986,8 @@ def main() -> int:
                 sub_lang=yt_lang, meta_lang=yt_video_lang, lang_out=lang_out,
                 title_hint=f"{title} {yt_artist}".strip(),
                 same_song_editions=(official_meta.get("same_song_editions") or None),
+                progress_cb=_make_stage_progress_cb(50, 79, "對齊歌詞中..."),
+                device_cb=_set_device_used,
             )
             s2_eng = ""
             if not ai_lines and lang_out.get("official_rejected"):
@@ -12906,6 +12997,7 @@ def main() -> int:
                     title_hint=full_title_hint, audio_16k=audio_16k,
                     detected_lang=(lang_out.get("lang") or cached_probe_lang_info.get("lang") or ""),
                     desc_hint=yt_desc, sub_lang=yt_lang, meta_lang=yt_video_lang,
+                    device_cb=_set_device_used,
                 )
                 if fb_lines:
                     fb_lines, fb_s2 = _refine_stage2_words(
@@ -13006,6 +13098,8 @@ def main() -> int:
                     initial_song_pools=(rescued_pools if len(rescued_pools) >= 2 else None),
                     sub_lang=yt_lang, meta_lang=yt_video_lang, lang_out=lang_out_r,
                     title_hint=full_title_hint,
+                    progress_cb=_make_stage_progress_cb(75, 86, "對齊歌詞中..."),
+                    device_cb=_set_device_used,
                 )
                 if rescued_aligned and not lang_out_r.get("official_rejected"):
                     ai_lines = rescued_aligned
