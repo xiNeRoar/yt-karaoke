@@ -1067,11 +1067,12 @@ class KaraokeSeparatorManager:
             elapsed_total = now_mono - start_mono
 
             dev_used = str(cur.get("device_used") or "")
+            cur_stage = str(cur.get("stage_text") or "")
             is_cpu = (effective_mode == "cpu") or ("CPU Fast AI" in dev_used) or ("Dynamic CPU" in dev_used)
             cur_pct = int(cur.get("progress") or 0)
-            # Startup/model-load (<42%), CPU execution, and parallel VBR FFmpeg encoding (>=90%) can
-            # legitimately take >300s under host CPU/disk contention while worker heartbeat stays alive.
-            in_heavy_phase = (cur_pct < 42) or (cur_pct >= 90) or is_cpu
+            # Startup/model-load (<42%), initial prepare_mix + chunk 0 (42% / 0%), CPU execution, and parallel
+            # VBR FFmpeg encoding (>=90%) can legitimately take >300s under host contention while heartbeat stays alive.
+            in_heavy_phase = (cur_pct < 42) or (cur_pct == 42 and "0%" in cur_stage) or (cur_pct >= 90) or is_cpu
             heartbeat_alive = hb_stalled_for <= stall_timeout
             progress_stall_limit = (
                 min(hard_timeout, max(stall_timeout, 540.0))
@@ -1121,43 +1122,73 @@ class KaraokeSeparatorManager:
                 )
 
                 # Use --flag=value syntax so YouTube video IDs starting with '-' (e.g. -8HPO9tXnZU) never break argparse!
-                cmd = [
-                    sys.executable,
-                    "-u",
-                    str(WORKER_SCRIPT),
-                    f"--video-id={video_id}",
-                    f"--mode={mode}",
-                    f"--url={target_url}",
-                    f"--device-mode={effective_mode}",
-                    f"--max-duration-min={getattr(self, 'max_video_duration_min', 15)}",
-                    f"--cache-dir={self.cache_dir}",
-                    f"--status-file={status_file}",
-                ]
+                stderr_text = ""
+                proc = None
+                run_mode = effective_mode
+                for sep_try in range(2):
+                    cmd = [
+                        sys.executable,
+                        "-u",
+                        str(WORKER_SCRIPT),
+                        f"--video-id={video_id}",
+                        f"--mode={mode}",
+                        f"--url={target_url}",
+                        f"--device-mode={run_mode}",
+                        f"--max-duration-min={getattr(self, 'max_video_duration_min', 15)}",
+                        f"--cache-dir={self.cache_dir}",
+                        f"--status-file={status_file}",
+                    ]
 
-                env = os.environ.copy()
-                if effective_mode == "cpu":
-                    env["CUDA_VISIBLE_DEVICES"] = "-1"
+                    env = os.environ.copy()
+                    if run_mode == "cpu":
+                        env["CUDA_VISIBLE_DEVICES"] = "-1"
 
-                # BELOW_NORMAL_PRIORITY_CLASS guarantees zero lag for games/desktop even on CPU!
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(BASE_DIR),
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
-                )
-                with self._lock:
-                    self._active_procs[key] = proc
-
-                try:
-                    stderr_text = self._wait_worker_with_watchdog(proc, video_id, mode, effective_mode)
-                finally:
+                    # BELOW_NORMAL_PRIORITY_CLASS guarantees zero lag for games/desktop even on CPU!
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(BASE_DIR),
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                    )
                     with self._lock:
-                        self._active_procs.pop(key, None)
+                        self._active_procs[key] = proc
+
+                    try:
+                        stderr_text = self._wait_worker_with_watchdog(proc, video_id, mode, run_mode)
+                        break
+                    except RuntimeError as wd_err:
+                        if sep_try == 0 and effective_mode == "auto" and not self.pause_new_jobs:
+                            cur_snap = self._read_job_status(video_id, mode) or {}
+                            retry_mode = "cpu" if int(cur_snap.get("progress") or 0) < 42 else "auto"
+                            self.log.warning(
+                                "Separate",
+                                f"Retrying {video_id} ({mode}) in mode={retry_mode} after worker stall: {wd_err}",
+                            )
+                            run_mode = retry_mode
+                            _write_json_atomic(
+                                status_file,
+                                {
+                                    "video_id": video_id,
+                                    "mode": mode,
+                                    "status": "separating",
+                                    "progress": 8,
+                                    "stage_text": "偵測到系統忙碌，自動切換穩定模式重試中...",
+                                    "error": None,
+                                    "title": cur_snap.get("title", ""),
+                                    "duration": cur_snap.get("duration", 0),
+                                    "device_used": retry_mode.upper(),
+                                },
+                            )
+                            continue
+                        raise
+                    finally:
+                        with self._lock:
+                            self._active_procs.pop(key, None)
 
                 if proc.returncode != 0:
                     cur = self._read_job_status(video_id, mode) or {}
@@ -1840,21 +1871,72 @@ class KaraokeSeparatorManager:
 
                 dur_sec = float(meta.get("duration") or 0.0)
                 is_cpu_lyrics = (eff_mode == "cpu") or (not has_gpu) or (free_mb < 3200)
+                cpu_lyrics_timeout = max(600, min(5400, int(dur_sec * 3.5) + 150)) if dur_sec > 0 else 900
                 if is_cpu_lyrics:
-                    lyrics_timeout = max(600, min(5400, int(dur_sec * 3.5) + 150)) if dur_sec > 0 else 900
+                    lyrics_timeout = cpu_lyrics_timeout
                 elif free_mb < 6500:
                     # Contended GPU (shared with another app) may run 2-3x slower or fall back to CPU mid-worker
                     lyrics_timeout = max(540, min(1500, int(dur_sec * 2.8) + 150)) if dur_sec > 0 else 720
                 else:
                     lyrics_timeout = max(360, min(1200, int(dur_sec * 2.2) + 120)) if dur_sec > 0 else 600
+                stderr_text = ""
+                ly_chunks: list[str] = []
+                t_ly: Optional[threading.Thread] = None
                 try:
-                    stderr_text, _ = proc.communicate(timeout=lyrics_timeout)
-                except subprocess.TimeoutExpired:
+                    if not hasattr(proc, "wait") or getattr(proc, "stdout", None) is None:
+                        stderr_text, _ = proc.communicate(timeout=lyrics_timeout)
+                    else:
+                        def _drain_ly() -> None:
+                            try:
+                                for line in proc.stdout:
+                                    ly_chunks.append(line)
+                            except Exception:
+                                pass
+
+                        t_ly = threading.Thread(target=_drain_ly, daemon=True, name=f"lyrics-out-{video_id}")
+                        t_ly.start()
+                        ly_start = time.monotonic()
+                        while True:
+                            try:
+                                proc.wait(timeout=5.0)
+                                t_ly.join(timeout=5.0)
+                                stderr_text = "".join(ly_chunks)
+                                break
+                            except subprocess.TimeoutExpired:
+                                pass
+                            ly_elapsed = time.monotonic() - ly_start
+                            if ly_elapsed > cpu_lyrics_timeout:
+                                raise subprocess.TimeoutExpired(cmd, int(ly_elapsed))
+                            if ly_elapsed > lyrics_timeout:
+                                hb_fresh = False
+                                try:
+                                    if status_file.exists():
+                                        st_cur = json.loads(status_file.read_text(encoding="utf-8"))
+                                        st_upd = float(st_cur.get("updated_at") or 0.0)
+                                        hb_fresh = (time.time() - st_upd) <= 120.0
+                                except Exception:
+                                    hb_fresh = False
+                                if not hb_fresh:
+                                    raise subprocess.TimeoutExpired(cmd, int(ly_elapsed))
+                except subprocess.TimeoutExpired as ly_to:
                     proc.kill()
-                    stderr_text, _ = proc.communicate()
+                    if t_ly is not None:
+                        try:
+                            proc.wait(timeout=5.0)
+                        except Exception:
+                            pass
+                        t_ly.join(timeout=3.0)
+                        stderr_text = "".join(ly_chunks)
+                    else:
+                        try:
+                            tail_out, _ = proc.communicate(timeout=5)
+                        except Exception:
+                            tail_out = ""
+                        stderr_text = tail_out or ""
+                    actual_to = int(getattr(ly_to, "timeout", lyrics_timeout) or lyrics_timeout)
                     self.log.error(
                         "Lyrics",
-                        f"Worker timeout ({video_id}) after {lyrics_timeout}s | stderr: {summarize_worker_stderr(stderr_text or '', max_chars=1200)}",
+                        f"Worker timeout ({video_id}) after {actual_to}s | stderr: {summarize_worker_stderr(stderr_text or '', max_chars=1200)}",
                     )
                     raise RuntimeError("歌詞生成逾時")
                 finally:

@@ -5754,9 +5754,107 @@ def test_worker_heartbeat_checksum_cache_and_phase_watchdog() -> None:
             except RuntimeError:
                 raised_c = True
             assert raised_c and pc.killed, "Watchdog failed to kill stuck GPU chunking phase!"
+
+            # Case D: Initial chunk-0 / prepare_mix (progress=42, stage_text='去人聲中... 0%') with alive heartbeat survives stall_timeout
+            vid_d = "wd_init0_0004"
+            sf_d = sep.JOBS_DIR / f"{vid_d}__pure.json"
+            sf_d.write_text(json.dumps({
+                "status": "separating", "progress": 42, "stage_text": "去人聲中... 0%",
+                "device_used": "Dynamic (RTX 5060 Ti / CPU)", "updated_at": 1.0,
+            }), encoding="utf-8")
+
+            class _ProcInit0Alive:
+                def __init__(self) -> None:
+                    self.stderr = io.StringIO("")
+                    self.polls = 0
+                    self.killed = False
+                    self.returncode = 0
+
+                def wait(self, timeout=None):
+                    self.polls += 1
+                    if self.polls <= 5:
+                        sf_d.write_text(json.dumps({
+                            "status": "separating", "progress": 42, "stage_text": "去人聲中... 0%",
+                            "device_used": "Dynamic (RTX 5060 Ti / CPU)", "updated_at": 1.0 + self.polls,
+                        }), encoding="utf-8")
+                        time.sleep(0.05)
+                        raise subprocess.TimeoutExpired("w", timeout)
+                    return 0
+
+                def kill(self):
+                    self.killed = True
+
+            pd = _ProcInit0Alive()
+            fake_mgr._wait_worker_with_watchdog(pd, vid_d, "pure", "auto")
+            assert not pd.killed, "Watchdog killed worker during initial prepare_mix / chunk-0 with alive heartbeat!"
         finally:
             sep.JOBS_DIR = orig_jobs_dir
             sep.KaraokeSeparatorManager._compute_worker_timeouts = staticmethod(orig_timeouts)
+
+        # 4) Auto-retry in CPU-safe mode when auto-mode worker stalls during <42% load/init
+        wk_src = (BACKEND / "worker.py").read_text(encoding="utf-8")
+        sep_src = (BACKEND / "separator.py").read_text(encoding="utf-8")
+        assert "live_free_vram < cuda_enter_vram_mb" in wk_src, "worker.py must re-check live VRAM before loading 913MB RoFormer"
+        assert "cpu_lyrics_timeout" in sep_src and "hb_fresh" in sep_src, "separator.py lyrics watchdog must honor live heartbeat up to cpu_lyrics_timeout"
+
+        fake_retry_mgr = sep.KaraokeSeparatorManager.__new__(sep.KaraokeSeparatorManager)
+        fake_retry_mgr._lock = threading.RLock()
+        fake_retry_mgr._worker_lock = threading.Lock()
+        fake_retry_mgr._active_procs = {}
+        fake_retry_mgr._queued_keys = {"retryvid123__pure"}
+        fake_retry_mgr.device_mode = "auto"
+        fake_retry_mgr.storage_mode = "local"
+        fake_retry_mgr.pause_new_jobs = False
+        fake_retry_mgr.max_video_duration_min = 15
+        fake_retry_mgr.cache_dir = tdir / "cache"
+        (fake_retry_mgr.cache_dir / "retryvid123" / "pure").mkdir(parents=True, exist_ok=True)
+        (fake_retry_mgr.cache_dir / "retryvid123" / "pure" / "meta.json").write_text('{"title":"T"}', encoding="utf-8")
+        retry_logs: list[tuple[str, str]] = []
+        fake_retry_mgr.log = types.SimpleNamespace(
+            info=lambda c, m: retry_logs.append(("INFO", m)),
+            warning=lambda c, m: retry_logs.append(("WARNING", m)),
+            error=lambda c, m: retry_logs.append(("ERROR", m)),
+            trigger_sync_async=lambda: None,
+        )
+        fake_retry_mgr.enforce_cache_limit = lambda: None
+        fake_retry_mgr.start_lyrics_generation = lambda *a, **kw: None
+        seen_modes: list[str] = []
+
+        class _DummyProc:
+            def __init__(self, *a, **kw) -> None:
+                self.returncode = 0
+                self.stderr = io.StringIO("")
+                cmd_arg = a[0] if a else kw.get("args", [])
+                for item in cmd_arg:
+                    if isinstance(item, str) and item.startswith("--device-mode="):
+                        seen_modes.append(item.split("=", 1)[1])
+
+        def _fake_wd(proc, vid, mode, eff):
+            if len(seen_modes) == 1:
+                raise RuntimeError("處理程序長時間無回應，已自動中止保護系統資源。")
+            return ""
+
+        orig_popen_r = sep.subprocess.Popen
+        orig_gpu_r = sep.query_nvidia_gpu
+        orig_wd_r = fake_retry_mgr._wait_worker_with_watchdog
+        orig_jobs_r = sep.JOBS_DIR
+        try:
+            sep.JOBS_DIR = tdir / "jobs_retry"
+            sep.JOBS_DIR.mkdir(parents=True, exist_ok=True)
+            sf_r = sep.JOBS_DIR / "retryvid123__pure.json"
+            sf_r.write_text(json.dumps({"status": "separating", "progress": 34}), encoding="utf-8")
+            sep.subprocess.Popen = _DummyProc
+            sep.query_nvidia_gpu = lambda: (True, "RTX 5060 Ti", 8000.0, 16311.0)
+            fake_retry_mgr._wait_worker_with_watchdog = _fake_wd
+            fake_retry_mgr._run_worker_subprocess("retryvid123", "pure", "https://www.youtube.com/watch?v=retryvid123", sf_r)
+            assert seen_modes == ["auto", "cpu"], f"Expected auto->cpu fallback retry, got {seen_modes}"
+            final_r = json.loads(sf_r.read_text(encoding="utf-8"))
+            assert final_r["status"] == "ready", final_r
+        finally:
+            sep.subprocess.Popen = orig_popen_r
+            sep.query_nvidia_gpu = orig_gpu_r
+            fake_retry_mgr._wait_worker_with_watchdog = orig_wd_r
+            sep.JOBS_DIR = orig_jobs_r
 
     print("[PASS] Worker heartbeat, verified checksum cache, and phase-aware watchdog invariants")
 

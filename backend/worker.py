@@ -746,6 +746,20 @@ def main() -> int:
                 separator.torch_device = torch.device("cpu")
                 separator.onnx_execution_provider = ["CPUExecutionProvider"]
 
+            if (not args.force_hq) and (not use_cpu_fast_model) and device_mode == "auto" and cuda_ok:
+                live_free_vram = query_nvidia_free_vram_mb()
+                if live_free_vram < cuda_enter_vram_mb:
+                    print(
+                        f"[Worker] VRAM dipped before load ({live_free_vram:.0f}MB < {cuda_enter_vram_mb}MB) -> switching directly to {CPU_FAST_MODEL}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    use_cpu_fast_model = True
+                    model_filename = CPU_FAST_MODEL
+                    separator.use_autocast = False
+                    separator.torch_device = torch.device("cpu")
+                    separator.onnx_execution_provider = ["CPUExecutionProvider"]
+
             update(progress=34, stage_text="準備去人聲中...")
             _seed_verified_model_cache(separator, MODEL_DIR)
             separator.load_model(model_filename=model_filename)
