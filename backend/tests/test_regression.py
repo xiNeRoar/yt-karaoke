@@ -6605,6 +6605,98 @@ def test_play_stats_analytics_db_and_cross_node_sync() -> None:
     print("[PASS] Play Stats SQLite WAL Analytics DB, Coalescing, Charts, Related Songs & Idempotent Cross-Node Sync")
 
 
+def test_unified_fast_path_scaffold_verification_contract():
+    """Verify the Unified Fast-Path Scaffold Verification Contract shared across Tier-0 YRC, Layer-1 YT CC,
+    and Layer-2 LRC:
+      1) Signal-derived parse_lrc last-line duration (no hardcoded +6.0s tail pollution on 1-word rap endings).
+      2) Multi-peak signed FFT shift candidates recover MV silent intros AND preserve 0.0s on dense rap + spoken hype.
+      3) Spoken-intro-safe vocal coverage accepts <18s hype intros while rejecting missing Verse 1, tails, and mid-cuts.
+      4) Post-CTC geometric health gate catches crushed/stretched/ripped collapse even when median_ctc >= 0.07.
+      5) Source-level unification confirms Tier 0, Layer 1, and Layer 2 share the same verification functions.
+    """
+    import numpy as np
+    import lyrics_text as lt
+    import lyrics_worker as lw
+
+    # 1) Signal-derived LRC last-line duration (adaptive pace, no blind +6.0s tail on 1-word ending)
+    rap_lrc = (
+        "[00:10.00]霸氣開始我的flow\n"
+        "[00:11.00]繼續我的瘋狂show\n"
+        "[00:12.00]我的節奏摸不透\n"
+        "[00:13.00]Time\n"
+    )
+    parsed_rap = lt.parse_lrc(rap_lrc)
+    assert len(parsed_rap) == 4
+    last_dur_rap = parsed_rap[-1]["end"] - parsed_rap[-1]["start"]
+    assert 1.1 <= last_dur_rap <= 1.8, f"1-word rap last line over-padded: {last_dur_rap}s"
+
+    ballad_lrc = (
+        "[00:10.00]我們說好不分離要一直一直在一起\n"
+        "[00:16.00]就算與時間為敵就算與全世界背離\n"
+        "[00:22.00]風吹亮雪花吹白我們的頭髮\n"
+    )
+    parsed_ballad = lt.parse_lrc(ballad_lrc)
+    last_dur_ballad = parsed_ballad[-1]["end"] - parsed_ballad[-1]["start"]
+    assert 3.5 <= last_dur_ballad <= 6.0, f"Slow ballad last line duration unrealistic: {last_dur_ballad}s"
+
+    # 2) Multi-peak FFT shift candidates:
+    #    2A) +10.0s silent MV intro with inter-line pauses -> top candidate locks onto +10.0s!
+    db20_mv = np.full(int(60.0 / 0.02), -70.0, dtype=np.float32)
+    lrc_mv = [{"start": round(5.0 + i * 4.0, 2), "end": round(7.5 + i * 4.0, 2), "text": f"line {i}"} for i in range(10)]
+    for ln in lrc_mv:
+        db20_mv[int((ln["start"] + 10.0) / 0.02) : int((ln["end"] + 10.0) / 0.02)] = -14.0
+    cands_mv = lw._estimate_fft_vocal_shift_candidates(lrc_mv, 60.0, db20_mv, db20_mv > -40.0, max_shift_sec=15.0, use_words=False)
+    assert cands_mv and abs(cands_mv[0] - 10.0) <= 0.20, f"MV +10s intro shift missed: {cands_mv}"
+
+    #    2B) Dense wall-to-wall rap (11..140s) + 10s spoken hype intro (1..10.5s) -> MUST include 0.0s candidate!
+    db20_rap = np.full(int(143.0 / 0.02), -70.0, dtype=np.float32)
+    db20_rap[int(1.0 / 0.02) : int(139.5 / 0.02)] = -14.0  # spoken hype 1..10.5 + wall-to-wall rap 11..139.5
+    lrc_dense = [{"start": round(11.45 + i * 1.4, 2), "end": round(12.85 + i * 1.4, 2), "text": f"rap {i}"} for i in range(91)]
+    cands_rap = lw._estimate_fft_vocal_shift_candidates(
+        lrc_dense, 143.0, db20_rap, db20_rap > -40.0, max_shift_sec=12.0, use_words=False, first_onset=1.2
+    )
+    assert any(abs(c) <= 0.45 for c in cands_rap), f"Dense rap + hype intro dropped 0.0s hypothesis: {cands_rap}"
+
+    # 3) Spoken-intro-safe vocal coverage invariant:
+    db100_rap = np.full(1430, -70.0, dtype=np.float32)  # 143s @ 0.1s
+    # Realistic vocal dynamic range (-26..-10 dB) across 1.0s..139.5s (10s spoken intro + 128.5s rap)
+    t_act = np.arange(1385, dtype=np.float32)
+    db100_rap[10:1395] = (-16.0 + 6.0 * np.sin(t_act * 0.7)).astype(np.float32)
+    db100_rap[10:1395:7] = -38.0  # brief natural breaths/consonants
+    ok_hype, hit_hype = lw._check_synced_scaffold_vocal_coverage(lrc_dense, 0.0, 143.0, db100_rap, 0.1, min_active_sec=15.0)
+    assert ok_hype and hit_hype >= 0.90, f"10s spoken hype intro falsely rejected at shift=0: ok={ok_hype}, hit={hit_hype}"
+
+    #    3B) Missing Verse 1 (>= 18s uncovered head) MUST be rejected!
+    lrc_miss_v1 = [ln for ln in lrc_dense if ln["start"] >= 26.0]
+    ok_v1, _ = lw._check_synced_scaffold_vocal_coverage(lrc_miss_v1, 0.0, 143.0, db100_rap, 0.1, min_active_sec=15.0)
+    assert not ok_v1, "Scaffold missing >=18s Verse 1 MUST be rejected!"
+
+    #    3C) Missing ending chorus (>= 10s uncovered tail) MUST be rejected!
+    lrc_miss_tail = [ln for ln in lrc_dense if ln["end"] <= 122.0]
+    ok_tail, _ = lw._check_synced_scaffold_vocal_coverage(lrc_miss_tail, 0.0, 143.0, db100_rap, 0.1, min_active_sec=15.0)
+    assert not ok_tail, "Scaffold missing >=10s ending chorus MUST be rejected!"
+
+    # 4) Unified Post-CTC Fast-Path Health Gate catches geometric collapse even when median_ctc >= 0.07!
+    scaf_10 = [{"start": round(10.0 + i * 2.0, 2), "end": round(11.8 + i * 2.0, 2), "text": "霸氣開始我的flow"} for i in range(10)]
+    healthy_10 = [{**ln, "_ctc_conf": 0.22} for ln in scaf_10]
+    h_ok, h_st = lw._check_post_ctc_fast_path_health(healthy_10, scaf_10, min_median_ctc=0.07)
+    assert h_ok, f"Healthy aligned lines falsely rejected: {h_st}"
+
+    broken_10 = [dict(ln, _ctc_conf=0.14) for ln in scaf_10]
+    broken_10[1]["end"] = broken_10[1]["start"] + 0.15  # crushed 7-syl line into 0.15s
+    broken_10[2]["end"] = broken_10[2]["start"] + 7.20  # stretched 4x into garbage
+    broken_10[3]["start"] = broken_10[3]["start"] - 4.5  # ripped >3.2s off scaffold
+    b_ok, b_st = lw._check_post_ctc_fast_path_health(broken_10, scaf_10, min_median_ctc=0.07)
+    assert not b_ok, f"Geometrically collapsed CTC alignment slipped past health gate: {b_st}"
+
+    # 5) Source-level unification across Tier 0, Layer 1, and Layer 2
+    lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert lw_src.count("_select_and_verify_scaffold_shift(") >= 3, "Tier 0 & Layer 2 must both call _select_and_verify_scaffold_shift"
+    assert lw_src.count("_check_post_ctc_fast_path_health(") >= 3, "Layer 1 & Layer 2 must both call _check_post_ctc_fast_path_health"
+
+    print("[PASS] Unified Fast-Path Scaffold Verification Contract (Tier 0 + Layer 1 + Layer 2)")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -6648,6 +6740,7 @@ def main() -> int:
     test_live_concert_studio_canon_and_multi_encore_invariants()
     test_first_principles_bandaid_eradication_invariants()
     test_play_stats_analytics_db_and_cross_node_sync()
+    test_unified_fast_path_scaffold_verification_contract()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

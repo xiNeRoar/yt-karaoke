@@ -1223,22 +1223,29 @@ def _is_pure_instrumental_audio(
     }
 
 
-def _estimate_fft_vocal_shift(
+def _estimate_fft_vocal_shift_candidates(
     synced_lines: list[dict],
     audio_dur: float,
     db20: np.ndarray,
     active20: np.ndarray,
     max_shift_sec: float = 25.0,
     use_words: bool = True,
-) -> Optional[float]:
-    """Vectorized 20ms FFT vocal-mask cross-correlation shift estimator shared by Tier-0 YRC & Layer-2 LRC.
-    Immune to spoken intros, count-ins, and breath blips that break single-point `first_onset - lrc[0].start`!
+    first_onset: Optional[float] = None,
+    max_candidates: int = 4,
+) -> list[float]:
+    """Vectorized 20ms FFT vocal-mask cross-correlation multi-peak shift candidate generator.
+    Uses signed inside-span correlation (+1 active / -0.5 silence) so pauses align with instrumental breaks
+    and lyrics are penalized when placed over silence, while pre-song spoken intros outside [first_s, last_e]
+    have zero weight instead of pulling dense wall-to-wall vocals (e.g. rap / live hype) off by -8..-10s.
+    Always returns up to `max_candidates` distinct shift hypotheses (including 0.0 when in-bounds) for
+    phonetic verification by `_select_and_verify_scaffold_shift`.
     """
     n_db20 = len(db20)
     if not synced_lines or n_db20 < 250 or int(np.sum(active20)) < int(8.0 / 0.02):
-        return None
-    max_end = max(float(ln["end"]) for ln in synced_lines)
-    n_mask = max(1, int(np.ceil(max_end / 0.02)) + 2)
+        return []
+    first_s = float(synced_lines[0]["start"])
+    last_e = max(float(ln["end"]) for ln in synced_lines)
+    n_mask = max(1, int(np.ceil(last_e / 0.02)) + 2)
     lyr_mask = np.zeros(n_mask, dtype=np.float32)
     for ln in synced_lines:
         ws = (ln.get("words") or []) if use_words else []
@@ -1252,18 +1259,25 @@ def _estimate_fft_vocal_shift(
             f1 = min(n_mask, max(f0 + 1, int(np.ceil(float(ln["end"]) / 0.02))))
             lyr_mask[f0:f1] = 1.0
     if float(np.sum(lyr_mask)) < int(6.0 / 0.02):
-        return None
+        return []
+
+    first_f = max(0, min(n_mask - 1, int(first_s / 0.02)))
+    last_f = max(first_f + 1, min(n_mask, int(np.ceil(last_e / 0.02))))
+    lyr_signed = np.zeros(n_mask, dtype=np.float32)
+    lyr_signed[first_f:last_f] = np.where(lyr_mask[first_f:last_f] > 0.5, 1.0, -0.5)
+    act_signed = np.where(active20, 1.0, -0.5).astype(np.float32)
+
     max_shift_frames = int(round(max_shift_sec / 0.02))
     n_fft = 1 << int(np.ceil(np.log2(n_db20 + n_mask + 1)))
-    fa = np.fft.rfft(active20.astype(np.float32), n=n_fft)
-    fy = np.fft.rfft(lyr_mask, n=n_fft)
+    fa = np.fft.rfft(act_signed, n=n_fft)
+    fy = np.fft.rfft(lyr_signed, n=n_fft)
     corr = np.fft.irfft(fa * np.conj(fy), n=n_fft)
-    first_s = float(synced_lines[0]["start"])
-    last_e = float(synced_lines[-1]["end"])
+
     k_lo = max(-max_shift_frames, int(np.floor((-first_s - 0.5) / 0.02)))
     k_hi = min(max_shift_frames, int(np.ceil((audio_dur - last_e + 1.5) / 0.02)))
     if k_lo > k_hi:
-        return None
+        return []
+
     ks = np.arange(k_lo, k_hi + 1, dtype=np.int64)
     hits = corr[ks % n_fft]
     best_idx = int(np.argmax(hits))
@@ -1273,7 +1287,45 @@ def _estimate_fft_vocal_shift(
         hit_zero = float(corr[0])
         if hit_zero >= best_hit * 0.985:
             best_k = 0
-    return round(best_k * 0.02, 3)
+
+    candidates: list[float] = [round(best_k * 0.02, 3)]
+    min_sep_sec = 2.0
+
+    # Extract additional distinct local maxima (handles multi-modal / flat-plateau dense vocals!)
+    order = np.argsort(hits)[::-1]
+    for idx_o in order:
+        if len(candidates) >= max(1, max_candidates - 1):
+            break
+        s_val = round(int(ks[int(idx_o)]) * 0.02, 3)
+        if all(abs(s_val - c) >= min_sep_sec for c in candidates):
+            candidates.append(s_val)
+
+    # Always include unshifted 0.0s when in-bounds so dense tracks with spoken intros can prove 0.0s phonetically
+    if k_lo <= 0 <= k_hi and all(abs(0.0 - c) >= 0.45 for c in candidates):
+        candidates.append(0.0)
+
+    # Optional onset-based hypothesis if distinct and within bounds
+    if first_onset is not None:
+        onset_s = round(float(first_onset) - first_s, 3)
+        if (k_lo * 0.02) <= onset_s <= (k_hi * 0.02) and all(abs(onset_s - c) >= min_sep_sec for c in candidates):
+            candidates.append(onset_s)
+
+    return candidates[: max(max_candidates, 2)]
+
+
+def _estimate_fft_vocal_shift(
+    synced_lines: list[dict],
+    audio_dur: float,
+    db20: np.ndarray,
+    active20: np.ndarray,
+    max_shift_sec: float = 25.0,
+    use_words: bool = True,
+) -> Optional[float]:
+    """Return top-1 FFT vocal-mask shift candidate (backward-compatible wrapper around multi-peak generator)."""
+    cands = _estimate_fft_vocal_shift_candidates(
+        synced_lines, audio_dur, db20, active20, max_shift_sec=max_shift_sec, use_words=use_words
+    )
+    return cands[0] if cands else None
 
 
 def _load_mms_fa_model(device_mode: str = "auto"):
@@ -1354,50 +1406,54 @@ def _score_text_with_mms_ctc(
         _release_torch_vram()
 
 
-def _verify_yrc_phonetic_and_drift(
-    yrc_lines: list[dict],
-    best_shift: float,
+def _select_and_verify_scaffold_shift(
+    synced_lines: list[dict],
+    candidate_shifts: list[float],
     audio_16k: np.ndarray,
     device_mode: str = "auto",
-) -> tuple[bool, dict]:
-    """Lightweight 2-slice (~0.25s) MMS_FA phoneme & tempo-drift sanity check for Tier-0 NetEase YRC.
-    Catches wrong-language siblings, unmarked parodies, censored mismatches, and 2-3% sped-up copyright-evasion
-    uploads that fool purely RMS-envelope gates! Gracefully skips (fails open) only if MMS_FA is unavailable.
+    max_drift_sec: float = 1.35,
+    min_mean_ctc: float = 0.06,
+    allow_fine_refine: bool = False,
+) -> tuple[Optional[float], bool, dict]:
+    """Unified Multi-Candidate Phonetic & Tempo-Drift Scaffold Contract shared by Tier-0 YRC and Layer-2 LRC.
+    Loads MMS_FA ONCE (~0.25-0.40s), evaluates up to 4 candidate shifts on 2 temporally separated slices (~15% & ~62%),
+    and selects the phonetically verified shift while rejecting wrong-language siblings, parodies, 2-3% sped-up uploads,
+    and dense-vocal spoken-intro mis-shifts (e.g. rap hype intros that fool pure energy-envelope FFT correlation!).
     """
-    if len(yrc_lines) < 10 or len(audio_16k) < 16000 * 20:
-        return True, {"reason": "short_skip"}
+    dedup_cands: list[float] = []
+    for c_s in (candidate_shifts or []):
+        if all(abs(float(c_s) - x) >= 0.20 for x in dedup_cands):
+            dedup_cands.append(round(float(c_s), 3))
+    if not dedup_cands:
+        return None, False, {"reason": "no_candidates"}
+    if len(synced_lines) < 10 or len(audio_16k) < 16000 * 20:
+        return dedup_cands[0], True, {"reason": "short_skip"}
+
     model = None
     try:
         import torch
         import torchaudio.functional as F_ta
         model, dictionary, _labels, dev = _load_mms_fa_model(device_mode)
     except Exception:
-        return True, {"reason": "mms_unavailable"}
+        return dedup_cands[0], True, {"reason": "mms_unavailable"}
 
     try:
         audio_dur = len(audio_16k) / 16000.0
         valid_chars = set(dictionary.keys()) - {"-", "|", "*"}
         star_id = dictionary.get("*", 0)
-        lang_h_y = detect_lyrics_language([ln.get("text", "") for ln in yrc_lines])
+        lang_h_y = detect_lyrics_language([ln.get("text", "") for ln in synced_lines])
         is_ja_y = (lang_h_y == "ja")
-        song_spk_keys = _collect_song_speaker_keys(yrc_lines)
+        song_spk_keys = _collect_song_speaker_keys(synced_lines)
 
-        n_y = len(yrc_lines)
-        slices = [
-            yrc_lines[max(1, int(n_y * 0.15)) : min(n_y, max(4, int(n_y * 0.15) + 4))],
-            yrc_lines[max(1, int(n_y * 0.62)) : min(n_y, max(4, int(n_y * 0.62) + 4))],
+        n_y = len(synced_lines)
+        raw_slices = [
+            synced_lines[max(1, int(n_y * 0.15)) : min(n_y, max(4, int(n_y * 0.15) + 4))],
+            synced_lines[max(1, int(n_y * 0.62)) : min(n_y, max(4, int(n_y * 0.62) + 4))],
         ]
-        slice_scores: list[float] = []
-        slice_drifts: list[float] = []
-        for sl_lns in slices:
+        # Pre-tokenize slices once so evaluating 2-4 shift candidates is nearly free
+        prep_slices: list[tuple[float, float, list[int]]] = []
+        for sl_lns in raw_slices:
             if len(sl_lns) < 2:
-                continue
-            s_t = max(0.0, float(sl_lns[0]["start"]) + best_shift - 1.5)
-            e_t = min(audio_dur, float(sl_lns[-1]["end"]) + best_shift + 1.5)
-            if e_t - s_t < 2.0 or e_t - s_t > 28.0:
-                continue
-            pcm = np.ascontiguousarray(audio_16k[int(s_t * 16000) : int(e_t * 16000)], dtype=np.float32)
-            if len(pcm) < 16000:
                 continue
             tok_ids: list[int] = []
             for ln in sl_lns:
@@ -1407,42 +1463,199 @@ def _verify_yrc_phonetic_and_drift(
                 for _disp, rom in pairs:
                     ids = [dictionary.get(ch, star_id) for ch in rom if ch in dictionary] or [star_id]
                     tok_ids.extend(ids)
-            if len(tok_ids) < 8:
-                continue
-            try:
-                wf = torch.from_numpy(pcm).unsqueeze(0).to(dev)
-                with torch.inference_mode():
-                    em, _ = model(wf)
-                    logp = torch.log_softmax(em, dim=-1)
-                if logp.shape[1] < len(tok_ids) + 4:
-                    continue
-                targets = torch.tensor([tok_ids], dtype=torch.int32, device=dev)
-                aln_path, aln_scores = F_ta.forced_align(logp, targets, blank=0)
-                spans = F_ta.merge_tokens(aln_path[0].cpu(), aln_scores[0].exp().cpu())
-                if len(spans) != len(tok_ids):
-                    continue
-                sc_m = float(np.mean([float(sp.score) for sp in spans]))
-                slice_scores.append(sc_m)
-                frame_dur = (len(pcm) / 16000.0) / float(logp.shape[1])
-                ctc_first_s = s_t + float(spans[0].start) * frame_dur
-                yrc_first_s = float(sl_lns[0]["start"]) + best_shift
-                slice_drifts.append(ctc_first_s - yrc_first_s)
-            except Exception:
-                continue
+            if len(tok_ids) >= 8:
+                prep_slices.append((float(sl_lns[0]["start"]), float(sl_lns[-1]["end"]), tok_ids))
+        if not prep_slices:
+            return dedup_cands[0], True, {"reason": "no_slice_eval"}
 
-        if not slice_scores:
-            return True, {"reason": "no_slice_eval"}
-        mean_sc = float(np.mean(slice_scores))
-        drift_delta = abs(slice_drifts[1] - slice_drifts[0]) if len(slice_drifts) >= 2 else 0.0
-        if mean_sc < 0.06:
-            return False, {"reason": "yrc_phonetic_mismatch", "mean_ctc": round(mean_sc, 4), "drift_delta": round(drift_delta, 3)}
-        if len(slice_drifts) >= 2 and drift_delta > 1.35:
-            return False, {"reason": "yrc_tempo_drift", "mean_ctc": round(mean_sc, 4), "drift_delta": round(drift_delta, 3)}
-        return True, {"reason": "ok", "mean_ctc": round(mean_sc, 4), "drift_delta": round(drift_delta, 3)}
+        pad_sec = 1.6
+        eval_results: list[dict] = []
+        for cand_s in dedup_cands[:4]:
+            slice_scores: list[float] = []
+            slice_offsets: list[float] = []
+            wall_hits = 0
+            for sl_start, sl_end, tok_ids in prep_slices:
+                s_t = max(0.0, sl_start + cand_s - pad_sec)
+                e_t = min(audio_dur, sl_end + cand_s + pad_sec)
+                if e_t - s_t < 2.0 or e_t - s_t > 28.0:
+                    continue
+                pcm = np.ascontiguousarray(audio_16k[int(s_t * 16000) : int(e_t * 16000)], dtype=np.float32)
+                if len(pcm) < 16000 or float(np.max(np.abs(pcm))) < 1e-4:
+                    continue
+                try:
+                    wf = torch.from_numpy(pcm).unsqueeze(0).to(dev)
+                    with torch.inference_mode():
+                        em, _ = model(wf)
+                        logp = torch.log_softmax(em, dim=-1)
+                    if logp.shape[1] < len(tok_ids) + 4:
+                        continue
+                    targets = torch.tensor([tok_ids], dtype=torch.int32, device=dev)
+                    aln_path, aln_scores = F_ta.forced_align(logp, targets, blank=0)
+                    spans = F_ta.merge_tokens(aln_path[0].cpu(), aln_scores[0].exp().cpu())
+                    if len(spans) != len(tok_ids):
+                        continue
+                    sc_m = float(np.mean([float(sp.score) for sp in spans]))
+                    slice_scores.append(sc_m)
+                    frame_dur = (len(pcm) / 16000.0) / float(logp.shape[1])
+                    ctc_first_s = s_t + float(spans[0].start) * frame_dur
+                    expected_first_s = sl_start + cand_s
+                    off_i = ctc_first_s - expected_first_s
+                    slice_offsets.append(off_i)
+                    if abs(off_i) >= (pad_sec - 0.12):
+                        wall_hits += 1
+                except Exception:
+                    continue
+
+            if not slice_scores:
+                continue
+            mean_sc = float(np.mean(slice_scores))
+            min_sc = float(np.min(slice_scores))
+            drift_delta = abs(slice_offsets[1] - slice_offsets[0]) if len(slice_offsets) >= 2 else 0.0
+            med_off = float(np.median(slice_offsets)) if slice_offsets else 0.0
+            # Composite rank: phonetic match dominates; penalize tempo drift, boundary clamping, and huge unnecessary shift
+            rank_sc = mean_sc
+            if len(slice_offsets) >= 2 and drift_delta > max_drift_sec:
+                rank_sc -= 0.05
+            rank_sc -= 0.025 * wall_hits
+            if abs(cand_s) <= 0.40:
+                rank_sc += 0.008  # Gentle zero-shift tie-breaker when candidates are statistically indistinguishable
+            eval_results.append({
+                "shift": cand_s,
+                "mean_ctc": mean_sc,
+                "min_ctc": min_sc,
+                "drift_delta": drift_delta,
+                "med_offset": med_off,
+                "offsets": slice_offsets,
+                "wall_hits": wall_hits,
+                "n_slices": len(slice_scores),
+                "rank_sc": rank_sc,
+            })
+
+        if not eval_results:
+            return dedup_cands[0], True, {"reason": "no_slice_eval"}
+
+        eval_results.sort(key=lambda r: r["rank_sc"], reverse=True)
+        best = eval_results[0]
+        chosen_shift = float(best["shift"])
+        mean_sc = float(best["mean_ctc"])
+        min_sc = float(best["min_ctc"])
+        drift_delta = float(best["drift_delta"])
+        stats = {
+            "reason": "ok",
+            "shift": chosen_shift,
+            "mean_ctc": round(mean_sc, 4),
+            "min_ctc": round(min_sc, 4),
+            "drift_delta": round(drift_delta, 3),
+            "med_offset": round(float(best["med_offset"]), 3),
+            "wall_hits": int(best["wall_hits"]),
+            "tested_cands": len(eval_results),
+        }
+
+        if mean_sc < min_mean_ctc:
+            stats["reason"] = "phonetic_mismatch"
+            return chosen_shift, False, stats
+        if best["n_slices"] >= 2 and min_sc < (min_mean_ctc * 0.55):
+            stats["reason"] = "half_song_phonetic_mismatch"
+            return chosen_shift, False, stats
+        if best["n_slices"] >= 2 and drift_delta > max_drift_sec:
+            stats["reason"] = "tempo_drift"
+            return chosen_shift, False, stats
+        if (
+            best["n_slices"] >= 2
+            and best["wall_hits"] >= 2
+            and (best["offsets"][0] * best["offsets"][1] > 0.0)
+        ):
+            stats["reason"] = "shift_wall_clamped"
+            return chosen_shift, False, stats
+
+        if allow_fine_refine and best["wall_hits"] == 0 and drift_delta <= 1.20:
+            fine_adj = max(-1.25, min(1.25, float(best["med_offset"])))
+            if abs(fine_adj) >= 0.25:
+                chosen_shift = round(chosen_shift + fine_adj, 3)
+                stats["refined_shift"] = chosen_shift
+        return chosen_shift, True, stats
     finally:
         if model is not None:
             del model
         _release_torch_vram()
+
+
+def _verify_yrc_phonetic_and_drift(
+    yrc_lines: list[dict],
+    best_shift: float,
+    audio_16k: np.ndarray,
+    device_mode: str = "auto",
+) -> tuple[bool, dict]:
+    """Single-candidate compatibility wrapper around unified `_select_and_verify_scaffold_shift`."""
+    _s, ok, st = _select_and_verify_scaffold_shift(
+        yrc_lines,
+        [best_shift],
+        audio_16k,
+        device_mode=device_mode,
+        max_drift_sec=1.35,
+        min_mean_ctc=0.06,
+        allow_fine_refine=False,
+    )
+    return ok, st
+
+
+def _check_post_ctc_fast_path_health(
+    aligned_lines: list[dict],
+    scaffold_lines: list[dict],
+    min_median_ctc: float = 0.06,
+) -> tuple[bool, dict]:
+    """Unified Post-CTC Fast-Path Health Gate shared by Layer-1 YouTube CC and Layer-2 LRC fast-paths.
+    Blocks both phonetic collapse (low median CTC) AND severe forced-alignment geometric distortion
+    (lines crushed to <0.25s, stretched >2.5x into empty/wrong windows, or ripped >3.2s off scaffold).
+    """
+    if not aligned_lines:
+        return False, {"reason": "empty"}
+    ctc_vals = [float(ln.get("_ctc_conf") or 0.0) for ln in aligned_lines if ln.get("_ctc_conf") is not None]
+    med_ctc = float(np.median(ctc_vals)) if ctc_vals else 1.0
+    p25_ctc = float(np.percentile(ctc_vals, 25)) if ctc_vals else 1.0
+    if ctc_vals and med_ctc < min_median_ctc:
+        return False, {"reason": "low_median_ctc", "median_ctc": round(med_ctc, 4), "p25_ctc": round(p25_ctc, 4)}
+
+    same_len = (len(aligned_lines) == len(scaffold_lines))
+    crushed = 0
+    stretched = 0
+    ripped = 0
+    for idx_a, ln in enumerate(aligned_lines):
+        dur = max(0.0, float(ln["end"]) - float(ln["start"]))
+        syl = max(1.0, estimate_syllable_units(ln.get("text", "")))
+        if syl >= 4.0 and dur < 0.25:
+            crushed += 1
+        scaf_dur = (
+            max(0.25, float(scaffold_lines[idx_a]["end"]) - float(scaffold_lines[idx_a]["start"]))
+            if same_len
+            else None
+        )
+        if scaf_dur is not None:
+            if dur >= max(4.5, scaf_dur * 2.8) and (dur / syl) >= 0.75:
+                stretched += 1
+        elif dur > max(6.5, syl * 1.15 + 1.8):
+            stretched += 1
+        if same_len and abs(float(ln["start"]) - float(scaffold_lines[idx_a]["start"])) > 3.2:
+            ripped += 1
+
+    distorted = crushed + stretched + ripped
+    n_aln = len(aligned_lines)
+    stats = {
+        "reason": "ok",
+        "median_ctc": round(med_ctc, 4),
+        "p25_ctc": round(p25_ctc, 4),
+        "crushed": crushed,
+        "stretched": stretched,
+        "ripped": ripped,
+        "n_lines": n_aln,
+    }
+    if n_aln >= 8 and distorted >= max(3, int(n_aln * 0.16)):
+        stats["reason"] = "geometric_collapse"
+        return False, stats
+    if ctc_vals and p25_ctc < 0.035 and distorted >= 2:
+        stats["reason"] = "p25_ctc_and_distortion"
+        return False, stats
+    return True, stats
 
 
 def _check_synced_scaffold_vocal_coverage(
@@ -1453,10 +1666,12 @@ def _check_synced_scaffold_vocal_coverage(
     step_sec: float,
     min_active_sec: float = 15.0,
 ) -> tuple[bool, float]:
-    """Symmetric 3-gate acoustic coverage verifier shared by Tier-0 YRC and Layer-2 LRC fast-paths:
-    1) Uncovered active singing tail after scaffold end < 10.0s.
-    2) Sustained-vocal tail symmetry (>=4/6 active-frame head & tail filter) matches scaffold span within 5.0s.
-    3) Active vocal hit ratio >= 0.85 across the whole song (when >= min_active_sec of singing exists).
+    """Symmetric acoustic coverage verifier shared by Tier-0 YRC and Layer-2 LRC fast-paths:
+    1) Uncovered active singing tail after scaffold end < 10.0s (blocks missing final chorus / encore).
+    2) Pre-song uncovered active head < 18.0s (allows 5-15s spoken MV intros / live hype count-ins while
+       blocking scaffolds that skip Verse 1; phoneme+drift gate independently proves the start point!).
+    3) Sustained-vocal tail symmetry (>=4/6 active-frame head & tail filter) matches scaffold span within [-6.0s, +6.0s].
+    4) Active vocal hit ratio inside [scaffold_start, track_end] >= 0.85 (blocks mid-song cuts / skipped verses).
     Returns `(passed, active_vocal_hit_ratio)`.
     """
     if not synced_lines or len(db_profile) == 0 or step_sec <= 0.0:
@@ -1469,11 +1684,21 @@ def _check_synced_scaffold_vocal_coverage(
 
     scaf_first_s = float(synced_lines[0]["start"])
     scaf_last_e = float(synced_lines[-1]["end"])
+    head_start = scaf_first_s + shift
     tail_end = scaf_last_e + shift
+
+    # Gate A: Tail uncovered active singing < 10.0s
     t_idx = int((tail_end + 4.0) / step_sec)
     if t_idx < len(db_profile):
         uncov_tail = float(np.sum(active_mask[t_idx:])) * step_sec
         if uncov_tail >= 10.0:
+            return False, 0.0
+
+    # Gate B: Pre-song uncovered active head < 18.0s (tolerates spoken hype/MV intros, rejects missing Verse 1)
+    h_idx = max(0, min(len(db_profile), int((head_start - 2.0) / step_sec)))
+    if h_idx > 0:
+        uncov_head = float(np.sum(active_mask[:h_idx])) * step_sec
+        if uncov_head >= 18.0:
             return False, 0.0
 
     first_active_idx = int(active_idxs[0])
@@ -1488,18 +1713,32 @@ def _check_synced_scaffold_vocal_coverage(
         if active_mask[cand_i] and int(np.sum(active_mask[w0 : cand_i + 1])) >= 4:
             last_active_idx = cand_i
             break
-    audio_vocal_span = max(0.0, float(last_active_idx - first_active_idx) * step_sec)
+    first_active_t = float(first_active_idx) * step_sec
+    last_active_t = float(last_active_idx) * step_sec
+    audio_vocal_span = max(0.0, last_active_t - first_active_t)
     scaf_span = max(0.0, scaf_last_e - scaf_first_s)
-    if abs(audio_vocal_span - scaf_span) > 5.0:
+    # Reject scaffolds longer than the whole audio vocal span (wrong-song longer sheet)
+    if scaf_span - audio_vocal_span > 6.0:
+        return False, 0.0
+    # Measure active singing span FROM scaffold start through track end (immune to pre-song spoken hype!)
+    eff_start_t = max(first_active_t, head_start - 1.5)
+    audio_span_from_scaf = max(0.0, last_active_t - eff_start_t)
+    if audio_span_from_scaf - scaf_span > 6.0:
         return False, 0.0
 
-    if len(active_idxs) >= int(min_active_sec / step_sec):
+    # Gate C: Active vocal coverage inside [head_start - 1.2s, track_end] >= 0.85
+    in_win_start_idx = max(0, min(len(db_profile), int((head_start - 1.2) / step_sec)))
+    in_win_active = active_mask.copy()
+    if in_win_start_idx > 0:
+        in_win_active[:in_win_start_idx] = False
+    tot_in_win = int(np.sum(in_win_active))
+    if tot_in_win >= int(min_active_sec / step_sec):
         covered_mask = np.zeros(len(db_profile), dtype=bool)
         for ln in synced_lines:
             ns_m = max(0.0, float(ln["start"]) + shift - 1.2)
             ne_m = min(audio_dur, float(ln["end"]) + shift + 1.2)
             covered_mask[int(ns_m / step_sec) : int(ne_m / step_sec) + 1] = True
-        hit_ratio = float(np.sum(active_mask & covered_mask)) / max(1, int(np.sum(active_mask)))
+        hit_ratio = float(np.sum(in_win_active & covered_mask)) / max(1, tot_in_win)
         if hit_ratio < 0.85:
             return False, hit_ratio
         return True, hit_ratio
@@ -1515,8 +1754,10 @@ def _verify_and_shift_yrc_against_vocals(
     device_mode: str = "auto",
 ) -> Optional[list[dict]]:
     """Tier 0 Acoustic Gate for Commercial Word-Level NetEase YRC:
-    1. Estimates optimal global MV intro shift across [-25s, +25s] at 20ms resolution via FFT vocal-mask correlation.
-    2. Enforces 5 strict acoustic version gates + lightweight 2-slice MMS_FA phoneme & tempo-drift sanity check!
+    1. Generates multi-peak 20ms FFT shift candidates across [-25s, +25s] (plus 0.0s & onset hypothesis).
+    2. Runs Unified Phonetic & Tempo-Drift Contract (`_select_and_verify_scaffold_shift`) to pick the
+       phonetically verified shift and reject wrong-language/parody/sped-up uploads.
+    3. Enforces symmetric vocal-coverage, half-song word-hit, and Gate-5 internal word-timing quality!
     Returns shifted word-timed lines ONLY if all gates pass; otherwise returns None to fall back cleanly to CTC.
     """
     if not yrc_lines or len(yrc_lines) < 6 or len(audio_16k) < 16000 * 5:
@@ -1530,19 +1771,33 @@ def _verify_and_shift_yrc_against_vocals(
     if n_db20 < 250:
         return None
 
-    # Build 20ms active-vocal mask & estimate exact global FFT shift
+    # Build 20ms active-vocal mask & generate multi-peak FFT shift candidates
     thr20 = _adaptive_vocal_threshold_db(db20, margin_db=0.0)
     active20 = db20 > thr20
-    best_shift = _estimate_fft_vocal_shift(yrc_lines, audio_dur, db20, active20, max_shift_sec=25.0, use_words=True)
-    if best_shift is None:
+    cand_shifts = _estimate_fft_vocal_shift_candidates(
+        yrc_lines, audio_dur, db20, active20, max_shift_sec=25.0, use_words=True, first_onset=first_onset
+    )
+    if not cand_shifts:
         return None
-    yrc_first_s = float(yrc_lines[0]["start"])
-    yrc_last_e = float(yrc_lines[-1]["end"])
+
+    # Unified Phonetic & Tempo-Drift Shift Selector (replaces blind top-1 FFT shift!)
+    best_shift, ph_ok, ph_st = _select_and_verify_scaffold_shift(
+        yrc_lines, cand_shifts, audio_16k, device_mode=device_mode,
+        max_drift_sec=1.35, min_mean_ctc=0.06, allow_fine_refine=False,
+    )
+    if best_shift is None or not ph_ok:
+        print(
+            f"[Lyrics] NetEase YRC rejected by unified phonetic/tempo gate (cands={cand_shifts}, stats={ph_st})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
     # Gate 1: Shift bound
     if abs(best_shift) > 25.0:
         return None
 
-    # Gate 2, Gate 3 & Gate 4A: Unified symmetric vocal-coverage check (tail < 10s, sustained span <= 5s, hit >= 0.85)
+    # Gate 2, Gate 3 & Gate 4A: Unified symmetric vocal-coverage check (tail < 10s, head < 18s, span <= 6s, hit >= 0.85)
     if len(db_profile) == 0 or step_sec <= 0:
         return None
     cov_ok_yrc, active_vocal_hit_ratio = _check_synced_scaffold_vocal_coverage(
@@ -1596,17 +1851,6 @@ def _verify_and_shift_yrc_against_vocals(
             f"unif={g5_stats['unif']}, dead_gaps={g5_stats['dead_gaps']}, "
             f"silent_heads={g5_stats['silent_heads']}, late_heads={g5_stats['late_heads']}[sev={g5_stats['severe_late_heads']}], "
             f"duets={g5_stats['duets']})",
-            file=sys.stderr,
-            flush=True,
-        )
-        return None
-
-    # Gate 6: Lightweight 2-slice MMS_FA phoneme & tempo-drift sanity check (blocks wrong-language siblings,
-    # unmarked parodies, and 2-3% sped-up copyright-evasion uploads that fool pure RMS-envelope gates!)
-    ph_ok, ph_st = _verify_yrc_phonetic_and_drift(yrc_lines, best_shift, audio_16k, device_mode=device_mode)
-    if not ph_ok:
-        print(
-            f"[Lyrics] NetEase YRC rejected by Gate 6 phonetic/tempo check (shift={best_shift:+.2f}s, stats={ph_st})",
             file=sys.stderr,
             flush=True,
         )
@@ -12578,11 +12822,11 @@ def main() -> int:
                                     if in_off_h:
                                         break
                                     yt_ref = yt_ref[1:]
-                    # Fast-path phonetic confidence floor: if CTC collapsed across the human CC scaffold
-                    # (e.g. heavily shifted >2.5s CC or wrong-language CC), fall through to Stage-1 + Stage-2!
-                    yt_ctc_vals = [float(ln.get("_ctc_conf") or 0.0) for ln in yt_ref if ln.get("_ctc_conf") is not None]
-                    yt_ctc_ok = (not yt_ctc_vals) or (float(np.median(yt_ctc_vals)) >= 0.06)
-                    if yt_ctc_ok:
+                    # Unified Post-CTC Fast-Path Health Gate (blocks both phonetic collapse & severe geometric distortion!)
+                    yt_health_ok, yt_health_st = _check_post_ctc_fast_path_health(
+                        yt_ref, yt_lines, min_median_ctc=0.06
+                    )
+                    if yt_health_ok:
                         return _emit_lyrics_result(
                             "youtube_sub_ctc" if yt_eng == "ctc" else "youtube_sub_qwen3",
                             "同步字幕",
@@ -12592,7 +12836,7 @@ def main() -> int:
                             step_ref=step_yt,
                         )
                     print(
-                        f"[Lyrics] Layer 1 youtube_sub_ctc median_ctc={float(np.median(yt_ctc_vals)):.3f} < 0.06; "
+                        f"[Lyrics] Layer 1 youtube_sub_ctc rejected by unified health gate (stats={yt_health_st}); "
                         "falling through to full Stage-1 + Stage-2 alignment.",
                         file=sys.stderr,
                         flush=True,
@@ -12874,53 +13118,73 @@ def main() -> int:
                         audio_ref=audio_16k, db_ref=db_profile, step_ref=step_sec,
                     )
 
-        # Fast-path acoustic alignment when we have studio LRC scaffold (~2.0s total with 20ms CTC!):
-        # Uses vectorized 20ms FFT vocal-mask cross-correlation (immune to spoken MV intros/count-ins!)
-        # AND enforces 3 acoustic gates + post-CTC phoneme confidence floor!
+        # Fast-path acoustic alignment when we have studio/live LRC scaffold (~2.0s total with 20ms CTC!):
+        # Uses the SAME Unified Scaffold Verification Contract as Tier-0 YRC:
+        #   1) Multi-peak signed FFT shift candidates (+ 0.0s & onset)
+        #   2) 2-slice MMS_FA phonetic + tempo-drift shift selection & fine refinement
+        #   3) Symmetric vocal coverage check (spoken-intro safe!)
+        #   4) Post-CTC phonetic + geometric health gate (blocks crushed/stretched/ripped collapse!)
         if lrc_synced and not force_ai and len(lrc_synced) >= 4 and len(audio_16k) > 0:
             audio_dur = len(audio_16k) / 16000.0
             db20_lrc = _compute_db_profile_20ms(audio_16k, 0.02)
             thr20_lrc = _adaptive_vocal_threshold_db(db20_lrc, margin_db=0.0) if len(db20_lrc) > 0 else -40.0
-            fft_shift_lrc = _estimate_fft_vocal_shift(
-                lrc_synced, audio_dur, db20_lrc, (db20_lrc > thr20_lrc), max_shift_sec=12.0, use_words=False
-            ) if len(db20_lrc) >= 250 else None
-            shift = fft_shift_lrc if fft_shift_lrc is not None else (first_onset - float(lrc_synced[0]["start"]))
-            eff_shift = shift if abs(shift) > 0.35 else 0.0
-            lrc_covers_audio, _ = _check_synced_scaffold_vocal_coverage(
-                lrc_synced, eff_shift, audio_dur, db_profile, step_sec, min_active_sec=15.0
-            )
-            if abs(shift) <= 12.0 and lrc_covers_audio:
-                shifted_lrc = []
-                for ln in lrc_synced:
-                    ns = max(0.0, round(float(ln["start"]) + eff_shift, 2))
-                    ne = min(audio_dur, max(ns + 0.5, round(float(ln["end"]) + eff_shift, 2)))
-                    shifted_lrc.append({"start": ns, "end": ne, "text": ln["text"], "words": []})
-                update("running", 65, "精修歌詞時間軸...")
-                s2_lines, s2_eng = _refine_stage2_words(
-                    shifted_lrc, audio_16k, db_profile, step_sec, args.device_mode, first_onset,
-                    max_pad_sec=2.5, require_all_windows=True,
-                    sub_lang=yt_lang, meta_lang=yt_video_lang,
-                    progress_cb=lambda cur_w, tot_w: update("running", 65 + int(28 * cur_w / max(1, tot_w)), f"精修歌詞時間軸 ({cur_w}/{tot_w})..."),
-                    title_hint=full_title_hint,
+            cand_shifts_lrc = (
+                _estimate_fft_vocal_shift_candidates(
+                    lrc_synced, audio_dur, db20_lrc, (db20_lrc > thr20_lrc),
+                    max_shift_sec=12.0, use_words=False, first_onset=first_onset,
                 )
-                if s2_eng and len(s2_lines) >= 4:
-                    lrc_ctc_vals = [float(ln.get("_ctc_conf") or 0.0) for ln in s2_lines if ln.get("_ctc_conf") is not None]
-                    lrc_ctc_ok = (not lrc_ctc_vals) or (float(np.median(lrc_ctc_vals)) >= 0.07)
-                    if lrc_ctc_ok:
-                        return _emit_lyrics_result(
-                            "lrclib_ctc_align" if s2_eng == "ctc" else "lrclib_qwen3_align",
-                            "同步歌詞",
-                            s2_lines,
-                            audio_ref=audio_16k,
-                            db_ref=db_profile,
-                            step_ref=step_sec,
-                        )
-                    print(
-                        f"[Lyrics] Layer 2 lrclib_ctc_align median_ctc={float(np.median(lrc_ctc_vals)):.3f} < 0.07; "
-                        "falling through to full Stage-1 + Stage-2 alignment.",
-                        file=sys.stderr,
-                        flush=True,
+                if len(db20_lrc) >= 250
+                else [round(first_onset - float(lrc_synced[0]["start"]), 3), 0.0]
+            )
+            best_shift_lrc, lrc_ph_ok, lrc_ph_st = _select_and_verify_scaffold_shift(
+                lrc_synced, cand_shifts_lrc, audio_16k, device_mode=args.device_mode,
+                max_drift_sec=1.60, min_mean_ctc=0.055, allow_fine_refine=True,
+            )
+            if not lrc_ph_ok or best_shift_lrc is None:
+                print(
+                    f"[Lyrics] Layer 2 LRC rejected by unified phonetic/drift gate (cands={cand_shifts_lrc}, stats={lrc_ph_st}); "
+                    "falling through to full Stage-1 + Stage-2 alignment.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                eff_shift = best_shift_lrc if abs(best_shift_lrc) > 0.25 else 0.0
+                lrc_covers_audio, _ = _check_synced_scaffold_vocal_coverage(
+                    lrc_synced, eff_shift, audio_dur, db_profile, step_sec, min_active_sec=15.0
+                )
+                if abs(best_shift_lrc) <= 12.0 and lrc_covers_audio:
+                    shifted_lrc = []
+                    for ln in lrc_synced:
+                        ns = max(0.0, round(float(ln["start"]) + eff_shift, 2))
+                        ne = min(audio_dur, max(ns + 0.5, round(float(ln["end"]) + eff_shift, 2)))
+                        shifted_lrc.append({"start": ns, "end": ne, "text": ln["text"], "words": []})
+                    update("running", 65, "精修歌詞時間軸...")
+                    s2_lines, s2_eng = _refine_stage2_words(
+                        shifted_lrc, audio_16k, db_profile, step_sec, args.device_mode, first_onset,
+                        max_pad_sec=2.5, require_all_windows=True,
+                        sub_lang=yt_lang, meta_lang=yt_video_lang,
+                        progress_cb=lambda cur_w, tot_w: update("running", 65 + int(28 * cur_w / max(1, tot_w)), f"精修歌詞時間軸 ({cur_w}/{tot_w})..."),
+                        title_hint=full_title_hint,
                     )
+                    if s2_eng and len(s2_lines) >= 4:
+                        lrc_health_ok, lrc_health_st = _check_post_ctc_fast_path_health(
+                            s2_lines, shifted_lrc, min_median_ctc=0.07
+                        )
+                        if lrc_health_ok:
+                            return _emit_lyrics_result(
+                                "lrclib_ctc_align" if s2_eng == "ctc" else "lrclib_qwen3_align",
+                                "同步歌詞",
+                                s2_lines,
+                                audio_ref=audio_16k,
+                                db_ref=db_profile,
+                                step_ref=step_sec,
+                            )
+                        print(
+                            f"[Lyrics] Layer 2 lrclib_ctc_align rejected by unified health gate (stats={lrc_health_st}); "
+                            "falling through to full Stage-1 + Stage-2 alignment.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
         # Layer 2B: Automatic Shazam audio fingerprinting when title did NOT resolve >=2 multi-song pools or found nothing.
         # Merges deduplicated Shazam pools with any existing title pool instead of wiping out already-found lyrics!

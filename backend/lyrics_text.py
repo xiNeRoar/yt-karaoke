@@ -1077,11 +1077,21 @@ def parse_lrc(lrc_text: str) -> list[dict]:
             lines.append({"start": chosen["start"], "end": 0.0, "text": clean_text, "words": []})
         i_d = j_d
 
+    paces: list[float] = []
     for i, item in enumerate(lines):
         if i + 1 < len(lines):
-            item["end"] = round(min(item["start"] + 8.0, max(item["start"] + 0.35, lines[i + 1]["start"])), 2)
+            dur_i = min(8.0, max(0.35, lines[i + 1]["start"] - item["start"]))
+            item["end"] = round(item["start"] + dur_i, 2)
+            syl_i = estimate_syllable_units(item["text"])
+            if syl_i >= 2.0:
+                p_i = dur_i / syl_i
+                if 0.10 <= p_i <= 0.90:
+                    paces.append(p_i)
         else:
-            item["end"] = round(item["start"] + 6.0, 2)
+            pace = sorted(paces)[len(paces) // 2] if paces else 0.38
+            last_syl = max(1.0, estimate_syllable_units(item["text"]))
+            last_dur = min(6.0, max(1.2, last_syl * pace + 0.6))
+            item["end"] = round(item["start"] + last_dur, 2)
     return lines
 
 
