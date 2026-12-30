@@ -5795,14 +5795,65 @@ def test_worker_heartbeat_checksum_cache_and_phase_watchdog() -> None:
             pd = _ProcInit0Alive()
             fake_mgr._wait_worker_with_watchdog(pd, vid_d, "pure", "auto")
             assert not pd.killed, "Watchdog killed worker during initial prepare_mix / chunk-0 with alive heartbeat!"
+
+            # Case E: Active-progress grace extension protects workers finishing separation/encode after slow disk load
+            sep.KaraokeSeparatorManager._compute_worker_timeouts = staticmethod(lambda cur, eff: (0.20, 0.14))
+            vid_e = "wd_grace_0005"
+            sf_e = sep.JOBS_DIR / f"{vid_e}__pure.json"
+            sf_e.write_text(json.dumps({
+                "status": "separating", "progress": 34, "stage_text": "準備去人聲中...",
+                "device_used": "AUTO", "updated_at": 1.0,
+            }), encoding="utf-8")
+
+            class _ProcActiveGrace:
+                def __init__(self) -> None:
+                    self.stderr = io.StringIO("")
+                    self.polls = 0
+                    self.killed = False
+                    self.returncode = 0
+                    self._steps = [(46, "去人聲中... 10%"), (62, "去人聲中... 40%"), (80, "去人聲中... 80%"), (93, "最後整理中...")]
+
+                def wait(self, timeout=None):
+                    if self.polls < len(self._steps):
+                        pct, stxt = self._steps[self.polls]
+                        self.polls += 1
+                        sf_e.write_text(json.dumps({
+                            "status": "separating", "progress": pct, "stage_text": stxt,
+                            "device_used": "Dynamic GPU (RTX 5060 Ti)", "updated_at": 1.0 + self.polls,
+                        }), encoding="utf-8")
+                        time.sleep(0.06)
+                        raise subprocess.TimeoutExpired("w", timeout)
+                    return 0
+
+                def kill(self):
+                    self.killed = True
+
+            pe = _ProcActiveGrace()
+            fake_mgr._wait_worker_with_watchdog(pe, vid_e, "pure", "auto")
+            assert not pe.killed, "Watchdog killed actively-advancing worker during post-load grace window!"
         finally:
             sep.JOBS_DIR = orig_jobs_dir
             sep.KaraokeSeparatorManager._compute_worker_timeouts = staticmethod(orig_timeouts)
 
+        # 3b) Bounded sequential page-cache pre-warming helper + worker/lyrics integration
+        from atomic_io import prewarm_file_page_cache
+        assert prewarm_file_page_cache(tdir / "nonexistent.ckpt", min_bytes=16) == 0
+        small_f = tdir / "small.bin"
+        small_f.write_bytes(b"abc")
+        assert prewarm_file_page_cache(small_f, min_bytes=16) == 0
+        big_f = tdir / "big_model.ckpt"
+        big_payload = b"x" * 200_000
+        big_f.write_bytes(big_payload)
+        assert prewarm_file_page_cache(big_f, min_bytes=1024, chunk_bytes=65536) == len(big_payload)
+
         # 4) Auto-retry in CPU-safe mode when auto-mode worker stalls during <42% load/init
         wk_src = (BACKEND / "worker.py").read_text(encoding="utf-8")
         sep_src = (BACKEND / "separator.py").read_text(encoding="utf-8")
+        lw_src_chk = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
         assert "live_free_vram < cuda_enter_vram_mb" in wk_src, "worker.py must re-check live VRAM before loading 913MB RoFormer"
+        assert "prewarm_file_page_cache(" in wk_src, "worker.py must prewarm large checkpoint before load_model"
+        assert "_prewarm_whisper_model_dir()" in lw_src_chk, "lyrics_worker.py must prewarm cached Whisper weights before load"
+        assert "active_grace_pct" in sep_src, "separator.py watchdog must grant bounded active-progress grace after slow load"
         assert "_wait_lyrics_with_watchdog" in sep_src and "_compute_lyrics_timeouts" in sep_src, "separator.py lyrics watchdog must honor live heartbeat & CPU scaling"
 
         fake_retry_mgr = sep.KaraokeSeparatorManager.__new__(sep.KaraokeSeparatorManager)

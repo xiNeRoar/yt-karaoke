@@ -470,9 +470,30 @@ def _whisper_load_kwargs(dev: str, local_files_only: bool = False) -> dict:
     return kw
 
 
+_PREWARMED_WHISPER_ROOTS: set[str] = set()
+
+
+def _prewarm_whisper_model_dir(repo_dir_prefix: str = "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo") -> None:
+    """Warm cached Whisper weights into OS page cache before CTranslate2 mmap/load under disk contention."""
+    key = f"{MODEL_DIR}:{repo_dir_prefix}"
+    if key in _PREWARMED_WHISPER_ROOTS:
+        return
+    _PREWARMED_WHISPER_ROOTS.add(key)
+    repo_dir = MODEL_DIR / repo_dir_prefix
+    if not repo_dir.is_dir():
+        return
+    try:
+        from atomic_io import prewarm_file_page_cache
+        for wf in sorted(repo_dir.rglob("*.bin")):
+            prewarm_file_page_cache(wf)
+    except Exception:
+        pass
+
+
 def _load_faster_whisper_model(dev: str):
     """Try instant offline cache load first (0 HuggingFace HTTP round-trips), falling back to download."""
     from faster_whisper import WhisperModel
+    _prewarm_whisper_model_dir()
     try:
         return WhisperModel("large-v3-turbo", **_whisper_load_kwargs(dev, local_files_only=True))
     except Exception as exc:
@@ -484,6 +505,7 @@ def _load_faster_whisper_model(dev: str):
 def _load_stable_whisper_model(dev: str):
     """Try instant offline cache load first for stable-ts faster-whisper, falling back to download."""
     import stable_whisper
+    _prewarm_whisper_model_dir()
     try:
         return stable_whisper.load_faster_whisper("large-v3-turbo", **_whisper_load_kwargs(dev, local_files_only=True))
     except Exception as exc:

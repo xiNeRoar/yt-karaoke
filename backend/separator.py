@@ -1006,11 +1006,11 @@ class KaraokeSeparatorManager:
         is_cpu = (effective_mode == "cpu") or ("CPU Fast AI" in dev_used) or ("Dynamic CPU" in dev_used)
         if dur > 0:
             if is_cpu:
-                hard_timeout = max(900.0, min(7200.0, dur * 2.2 + 240.0))
+                hard_timeout = max(960.0, min(7200.0, dur * 2.2 + 300.0))
             else:
-                hard_timeout = max(600.0, min(5400.0, dur * 2.0 + 180.0))
+                hard_timeout = max(720.0, min(5400.0, dur * 2.0 + 300.0))
         else:
-            hard_timeout = 600.0
+            hard_timeout = 720.0
         return (hard_timeout, 300.0)
 
     @staticmethod
@@ -1024,11 +1024,11 @@ class KaraokeSeparatorManager:
         st_txt = str((cur_status or {}).get("stage_text") or "")
         is_cpu_lyrics = (eff_mode == "cpu") or (initial_free_mb < 3200) or ("CPU" in st_txt)
         if is_cpu_lyrics:
-            hard_timeout = float(max(600, min(5400, int(dur_sec * 3.5) + 180))) if dur_sec > 0 else 900.0
+            hard_timeout = float(max(720, min(5400, int(dur_sec * 3.5) + 240))) if dur_sec > 0 else 960.0
         elif initial_free_mb < 6500:
-            hard_timeout = float(max(540, min(1800, int(dur_sec * 2.8) + 150))) if dur_sec > 0 else 720.0
+            hard_timeout = float(max(600, min(2100, int(dur_sec * 2.8) + 240))) if dur_sec > 0 else 780.0
         else:
-            hard_timeout = float(max(420, min(1500, int(dur_sec * 2.4) + 150))) if dur_sec > 0 else 600.0
+            hard_timeout = float(max(480, min(1800, int(dur_sec * 2.4) + 240))) if dur_sec > 0 else 660.0
         return (hard_timeout, 300.0)
 
     def _wait_subprocess_with_watchdog(
@@ -1044,6 +1044,7 @@ class KaraokeSeparatorManager:
         fallback_timeout: float,
         stall_exc_fn,
         timeout_exc_fn,
+        active_grace_pct: Optional[int] = None,
     ) -> str:
         """Wait for a worker subprocess while draining its log stream and enforcing heartbeat + progress limits."""
         if not hasattr(proc, "wait") or stream is None:
@@ -1110,6 +1111,7 @@ class KaraokeSeparatorManager:
             hb_stalled_for = now_mono - last_heartbeat_mono
             progress_stalled_for = now_mono - last_progress_mono
             elapsed_total = now_mono - start_mono
+            cur_pct = int(cur.get("progress") or 0)
 
             if hb_stalled_for > stall_timeout or progress_stalled_for > progress_stall_limit:
                 proc.kill()
@@ -1119,7 +1121,6 @@ class KaraokeSeparatorManager:
                     pass
                 t_drain.join(timeout=5.0)
                 stderr_text = "".join(chunks)
-                cur_pct = int(cur.get("progress") or 0)
                 cur_stage = str(cur.get("stage_text") or "")
                 stage_tag = f" stage={cur_pct}%({cur_stage})" if cur_stage else ""
                 self.log.error(
@@ -1128,7 +1129,18 @@ class KaraokeSeparatorManager:
                 )
                 raise stall_exc_fn(cur, hb_stalled_for, progress_stalled_for)
 
-            if elapsed_total > hard_timeout:
+            active_advancing = (
+                active_grace_pct is not None
+                and cur_pct >= active_grace_pct
+                and hb_stalled_for <= stall_timeout
+                and progress_stalled_for <= min(stall_timeout * 0.5, 120.0)
+            )
+            effective_hard_timeout = (
+                min(5400.0, hard_timeout + min(360.0, hard_timeout * 0.5))
+                if active_advancing
+                else hard_timeout
+            )
+            if elapsed_total > effective_hard_timeout:
                 proc.kill()
                 try:
                     proc.wait(timeout=5.0)
@@ -1136,14 +1148,13 @@ class KaraokeSeparatorManager:
                     pass
                 t_drain.join(timeout=5.0)
                 stderr_text = "".join(chunks)
-                cur_pct = int(cur.get("progress") or 0)
                 cur_stage = str(cur.get("stage_text") or "")
                 stage_tag = f" stage={cur_pct}%({cur_stage})" if cur_stage else ""
                 self.log.error(
                     log_category,
                     f"Worker timeout ({label}) after {int(elapsed_total)}s{stage_tag} | stderr: {summarize_worker_stderr(stderr_text, max_chars=1200)}",
                 )
-                raise timeout_exc_fn(cur, hard_timeout, elapsed_total)
+                raise timeout_exc_fn(cur, effective_hard_timeout, elapsed_total)
 
     def _wait_worker_with_watchdog(
         self,
@@ -1163,11 +1174,11 @@ class KaraokeSeparatorManager:
             # VBR FFmpeg encoding (>=90%) can legitimately take >300s under host contention while heartbeat stays alive.
             in_heavy_phase = (cur_pct < 42) or (cur_pct == 42 and "0%" in cur_stage) or (cur_pct >= 90) or is_cpu
             heartbeat_alive = hb_stalled_for <= stall_timeout
-            progress_stall_limit = (
-                min(hard_timeout, max(stall_timeout, 540.0))
-                if (heartbeat_alive and in_heavy_phase)
-                else stall_timeout
-            )
+            if heartbeat_alive and in_heavy_phase:
+                cap_sec = 420.0 if (cur_pct < 42 and not is_cpu) else 540.0
+                progress_stall_limit = min(hard_timeout, max(stall_timeout, cap_sec))
+            else:
+                progress_stall_limit = stall_timeout
             return (hard_timeout, stall_timeout, progress_stall_limit)
 
         return self._wait_subprocess_with_watchdog(
@@ -1178,7 +1189,8 @@ class KaraokeSeparatorManager:
             log_category="Separate",
             label=f"{video_id}, {mode}",
             thread_name=f"worker-err-{video_id}",
-            fallback_timeout=600.0,
+            fallback_timeout=720.0,
+            active_grace_pct=42,
             stall_exc_fn=lambda cur, hb_i, pr_i: RuntimeError("處理程序長時間無回應，已自動中止保護系統資源。"),
             timeout_exc_fn=lambda cur, hard_t, el: RuntimeError(
                 f"處理逾時（超過 {max(1, int(round(hard_t / 60.0)))} 分鐘），已自動中止保護系統資源。"
@@ -1218,6 +1230,7 @@ class KaraokeSeparatorManager:
             label=video_id,
             thread_name=f"lyrics-out-{video_id}",
             fallback_timeout=init_hard,
+            active_grace_pct=25,
             stall_exc_fn=lambda cur, hb_i, pr_i: RuntimeError("歌詞生成逾時"),
             timeout_exc_fn=lambda cur, hard_t, el: RuntimeError("歌詞生成逾時"),
         )

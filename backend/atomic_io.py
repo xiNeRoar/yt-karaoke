@@ -55,3 +55,34 @@ def acquire_lock_with_heartbeat(
                     write_json_atomic(status_file, cur)
         except Exception:
             pass
+
+
+def prewarm_file_page_cache(
+    path: Path,
+    min_bytes: int = 64 * 1024 * 1024,
+    chunk_bytes: int = 8 * 1024 * 1024,
+) -> int:
+    """Sequentially warm a large model file into the OS page cache using a single bounded buffer.
+
+    Under heavy host disk contention, frameworks like PyTorch/CTranslate2 perform small QD=1
+    synchronous reads or mmap faults that get starved; large sequential readinto() triggers OS
+    read-ahead with only `chunk_bytes` (default 8 MB) of process RAM.
+    """
+    try:
+        if not path.is_file():
+            return 0
+        size = path.stat().st_size
+        if size < min_bytes:
+            return 0
+        buf = bytearray(min(max(65536, chunk_bytes), size))
+        mv = memoryview(buf)
+        total = 0
+        with path.open("rb") as fh:
+            while True:
+                n = fh.readinto(mv)
+                if not n:
+                    break
+                total += n
+        return total
+    except OSError:
+        return 0

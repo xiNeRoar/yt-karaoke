@@ -294,7 +294,7 @@ def friendly_error_message(exc: Exception) -> str:
     return classify_worker_error(exc)[1]
 
 
-from atomic_io import write_json_atomic
+from atomic_io import prewarm_file_page_cache, write_json_atomic
 
 
 def write_status(status_file: Path, payload: dict) -> None:
@@ -562,7 +562,7 @@ def main() -> int:
                 raise RuntimeError("下載音訊失敗，搵唔到音訊檔案。")
             wav_path = candidates[0]
 
-        update(title=title, duration=duration, status="separating", progress=28, stage_text="準備去人聲中...")
+        update(title=title, duration=duration, status="separating", progress=30, stage_text="載入 AI 引擎中...")
 
         # Step 2: Setup PyTorch, ONNXRuntime & audio-separator with strict CPU thread cap (prevents 100% CPU lockups!)
         cpu_cap = compute_cpu_thread_cap()
@@ -717,6 +717,7 @@ def main() -> int:
         except Exception:
             _has_soundfile = False
 
+        update(progress=32, stage_text="準備去人聲中...")
         output_files = []
         for _sep_attempt in range(2):
             separator = Separator(
@@ -762,6 +763,7 @@ def main() -> int:
 
             update(progress=34, stage_text="準備去人聲中...")
             _seed_verified_model_cache(separator, MODEL_DIR)
+            prewarm_file_page_cache(MODEL_DIR / model_filename)
             separator.load_model(model_filename=model_filename)
             _persist_verified_model_cache(separator, MODEL_DIR)
             if use_cpu_fast_model:
