@@ -42,6 +42,7 @@ def _bootstrap_gateway_assets() -> None:
         return
     needed = [
         "ktv_rooms.py",
+        "play_stats.py",
         "static/index.html",
         "static/app.css",
         "static/app.js",
@@ -70,11 +71,13 @@ from ktv_rooms import (
     ROOM_CODE_RE,
     build_safe_room_base_url,
     extract_client_ip,
+    extract_youtube_video_id,
     format_audio_ver,
     is_allowed_origin,
     is_private_or_loopback_ip,
     search_songs_unified,
 )
+from play_stats import PlayStatsStore, infer_surface
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -1052,6 +1055,103 @@ class GatewayState:
 
 
 gw = GatewayState()
+stats = PlayStatsStore(
+    DATA_DIR / "stats.db",
+    node_id="gateway",
+    source_origin="public",
+    meta_lookup_fn=lambda vid: gw.get_song_meta(vid, "pure"),
+)
+
+
+def _sync_stats_to_gpu_once() -> bool:
+    if not gw.gpu_online or not GPU_NODE_URL:
+        return False
+    batch = stats.export_unsynced(limit=200)
+    ps_ids = [r["session_id"] for r in batch["play_sessions"]]
+    sa_ids = [r["event_id"] for r in batch["song_actions"]]
+    se_ids = [r["event_id"] for r in batch["search_events"]]
+    if not ps_ids and not sa_ids and not se_ids:
+        return False
+    try:
+        r = gw._http.post(
+            f"{GPU_NODE_URL}/api/internal/stats-sync",
+            json=batch,
+            headers=gw._worker_headers(),
+            timeout=6.0,
+        )
+        if r.status_code == 200:
+            stats.mark_synced(ps_ids, sa_ids, se_ids, sync_ts=float(batch["exported_at"]))
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _pull_stats_snapshot_if_empty() -> bool:
+    if not stats.is_empty() or not _rclone_cfg_path.exists():
+        return False
+    try:
+        res = subprocess.run(
+            ["rclone", "cat", f"{RCLONE_REMOTE}:{RCLONE_FOLDER}/_stats_snapshot.json", "--drive-pacer-min-sleep", "200ms"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=25,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            doc = json.loads(res.stdout)
+            if isinstance(doc, dict):
+                merged = stats.merge_remote_batch(doc)
+                print(f"[Gateway] Restored stats snapshot from Google Drive: {merged}", flush=True)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _push_stats_snapshot_to_gdrive() -> bool:
+    if stats.is_empty() or not _rclone_cfg_path.exists():
+        return False
+    tmp = DATA_DIR / f"._stats_snapshot.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
+    try:
+        snap = stats.export_snapshot(max_rows_per_table=25000)
+        tmp.write_text(json.dumps(snap, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        res = subprocess.run(
+            [
+                "rclone", "copyto", str(tmp), f"{RCLONE_REMOTE}:{RCLONE_FOLDER}/_stats_snapshot.json",
+                "--retries", "3", "--retries-sleep", "5s", "--drive-pacer-min-sleep", "200ms", "--quiet",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+if os.environ.get("KARAOKE_TEST_MODE") != "1":
+    def _bg_stats_sync_loop() -> None:
+        _pull_stats_snapshot_if_empty()
+        last_cloud_push = 0.0
+        while True:
+            time.sleep(60)
+            try:
+                stats.flush_stale_sessions(idle_sec=90.0)
+                _sync_stats_to_gpu_once()
+                now = time.time()
+                if (now - last_cloud_push) >= 900.0:
+                    if _push_stats_snapshot_to_gdrive():
+                        last_cloud_push = now
+            except Exception:
+                pass
+
+    threading.Thread(target=_bg_stats_sync_loop, daemon=True, name="gw-stats-sync").start()
 
 
 def _gw_room_get_status(vid: str) -> dict:
@@ -1116,6 +1216,7 @@ rooms = PartyRoomManager(
     is_cached_fn=lambda vid: gw.has_song(vid, "pure"),
     get_song_meta_fn=lambda vid: gw.get_song_meta(vid, "pure"),
     is_gpu_available_fn=lambda: bool(gw.gpu_online and not gw.gpu_pause_new and GPU_NODE_URL),
+    on_stat_event=stats.record_room_event,
 )
 
 class SelectiveGZipMiddleware:
@@ -1183,7 +1284,11 @@ async def cors_and_security(request: Request, call_next):
             WORKER_SECRET
             and (request.headers.get("x-worker-secret") or "")
             and secrets.compare_digest(request.headers.get("x-worker-secret") or "", WORKER_SECRET)
-            and (path == "/api/rooms" or (path.startswith("/api/rooms/") and path.endswith("/close")))
+            and (
+                path == "/api/rooms"
+                or (path.startswith("/api/rooms/") and path.endswith("/close"))
+                or path.startswith("/api/stats/")
+            )
         ):
             request.state.auth_info = {"label": "gpu_host"}
         elif path not in ("/api/health", "/api/auth/activate", "/api/auth/verify", "/api/internal/sync-auth", "/api/rooms/join"):
@@ -1327,14 +1432,56 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
 @app.post("/api/heartbeat")
 def heartbeat(req: HeartbeatRequest, request: Request):
     ip = _client_ip(request)
+    surf = infer_surface(
+        client_id=req.client_id,
+        origin=request.headers.get("origin") or "",
+        user_agent=request.headers.get("user-agent") or "",
+    )
+    auth_info = getattr(request.state, "auth_info", None) or {}
+    inv_label = str(auth_info.get("label") or "")
     if req.leaving:
         gw.remove_client(req.client_id)
+        stats.record_heartbeat(req.client_id or ip, None, singing=False, leaving=True, surface=surf, invite_label=inv_label)
     else:
         vid = req.video_id if (req.video_id and VIDEO_ID_RE.match(req.video_id)) else None
         if not gw.touch_client(req.client_id, ip, video_id=vid, singing=req.singing):
             raise HTTPException(status_code=503, detail="目前已達最大在線人數上限，請稍後再試。")
+        rm_code, rm_peers = rooms.find_host_room_for_video(ip, vid or "") if (vid and req.singing) else ("", 1)
+        stats.record_heartbeat(
+            req.client_id or ip,
+            vid,
+            singing=bool(req.singing),
+            leaving=False,
+            surface=surf,
+            invite_label=inv_label,
+            room_code=rm_code,
+            party_size=rm_peers,
+        )
     ai_available = gw.gpu_online and not gw.gpu_pause_new
     return {"status": "ok", "gpu_online": ai_available, **gw.client_counts()}
+
+
+@app.get("/api/stats/summary")
+def get_stats_summary(days: int = 30):
+    return {"status": "ok", **stats.get_summary(days=days)}
+
+
+@app.get("/api/stats/charts")
+def get_stats_charts(kind: str = "hot", window: str = "7d", limit: int = 50, min_plays: int = 2):
+    return {"status": "ok", **stats.get_chart(kind=kind, window=window, limit=limit, min_plays=min_plays)}
+
+
+@app.get("/api/stats/related/{video_id}")
+def get_stats_related(video_id: str, limit: int = 10, days: int = 90):
+    _validate_vid(video_id)
+    items = stats.get_related_songs(video_id, limit=limit, window_days=days)
+    return {"status": "ok", "video_id": video_id, "count": len(items), "items": items}
+
+
+@app.get("/api/stats/song/{video_id}")
+def get_stats_song(video_id: str):
+    _validate_vid(video_id)
+    return {"status": "ok", **stats.get_song_stats(video_id)}
 
 
 @app.get("/api/cache")
@@ -1449,6 +1596,12 @@ def separate(req: SeparateRequest, request: Request):
                 except Exception:
                     detail = None
             raise HTTPException(status_code=r.status_code, detail=detail or OFFLINE_MSG)
+        surf = infer_surface(
+            client_id=request.headers.get("x-karaoke-client") or "",
+            origin=request.headers.get("origin") or "",
+            user_agent=request.headers.get("user-agent") or "",
+        )
+        stats.record_action("separate_new", video_id=req.video_id, actor_key=request.headers.get("x-karaoke-client") or client_ip, surface=surf)
         return r.json()
     except HTTPException:
         raise
@@ -1608,6 +1761,12 @@ def generate_lyrics(req: LyricsRequest, request: Request):
             gw._lyrics_ram.pop(req.video_id, None)
             gw._lyrics_missing.pop(req.video_id, None)
         gw._mark_lyrics_refreshing(req.video_id)
+        surf = infer_surface(
+            client_id=request.headers.get("x-karaoke-client") or "",
+            origin=request.headers.get("origin") or "",
+            user_agent=request.headers.get("user-agent") or "",
+        )
+        stats.record_action("lyrics_force_ai", video_id=req.video_id, actor_key=request.headers.get("x-karaoke-client") or client_ip, surface=surf)
 
     try:
         r = gw._http.post(
@@ -1723,6 +1882,20 @@ def search_songs(request: Request, q: str = "", youtube: int = 1, limit: int = 1
                         break
         except Exception:
             pass
+    if q_clean:
+        surf = infer_surface(
+            client_id=request.headers.get("x-karaoke-client") or "",
+            origin=request.headers.get("origin") or "",
+            user_agent=request.headers.get("user-agent") or "",
+        )
+        stats.record_search(
+            q_clean,
+            result_count=len(items),
+            cached_hits=sum(1 for it in items if it.get("cached")),
+            is_youtube_url=bool(extract_youtube_video_id(q_clean)),
+            actor_key=request.headers.get("x-karaoke-client") or _client_ip(request),
+            surface=surf,
+        )
     return {"query": q_clean, "count": len(items), "items": items}
 
 

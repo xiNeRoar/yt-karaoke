@@ -24,9 +24,11 @@ from ktv_rooms import (
     _fetch_youtube_oembed,
     build_safe_room_base_url,
     extract_client_ip,
+    extract_youtube_video_id,
     is_allowed_origin,
     search_songs_unified,
 )
+from play_stats import PlayStatsStore, infer_surface
 from separator import BASE_DIR, MODELS, RUNTIME_DIR, manager
 
 LISTEN_PORT = int(os.environ.get("KARAOKE_PORT", "18765"))
@@ -187,6 +189,22 @@ class ClientTracker:
 
 clients = ClientTracker()
 invites = InviteManager(RUNTIME_DIR, manager.gdrive, manager.log, worker_secret=WORKER_SECRET)
+stats = PlayStatsStore(
+    RUNTIME_DIR / "stats.db",
+    node_id="local",
+    source_origin="local",
+    meta_lookup_fn=lambda vid: manager.get_meta(vid, "pure") or {},
+)
+if os.environ.get("KARAOKE_TEST_MODE") != "1":
+    def _bg_stats_maintenance() -> None:
+        while True:
+            time.sleep(60)
+            try:
+                stats.flush_stale_sessions(idle_sec=90.0)
+            except Exception:
+                pass
+    threading.Thread(target=_bg_stats_maintenance, daemon=True, name="stats-flush").start()
+
 _rooms_limiter = BoundedRateLimiter(max_keys=4096)
 _join_limiter = BoundedRateLimiter(max_keys=4096)
 _search_limiter = BoundedRateLimiter(max_keys=4096)
@@ -197,6 +215,7 @@ rooms = PartyRoomManager(
     is_cached_fn=lambda vid: manager.get_status(vid, "pure").get("status") == "ready",
     get_song_meta_fn=lambda vid: manager.get_meta(vid, "pure") or {},
     is_gpu_available_fn=lambda: not manager.pause_new_jobs,
+    on_stat_event=stats.record_room_event,
 )
 class SelectiveGZipMiddleware:
     """Compress JSON/HTML/JS/CSS/SVG payloads while zero-copy bypassing binary /api/audio/ & WebSockets."""
@@ -502,6 +521,68 @@ def receive_gateway_telemetry(req: GatewayTelemetryRequest, request: Request):
     return {"status": "ok"}
 
 
+@app.post("/api/internal/stats-sync")
+def receive_gateway_stats_sync(payload: dict, request: Request):
+    """Idempotently merge anonymized play/search/action analytics pushed from the 24/7 NAS Gateway."""
+    peer = request.client.host if request.client else ""
+    if WORKER_SECRET:
+        provided = request.headers.get("x-worker-secret") or ""
+        if not provided or not secrets.compare_digest(provided, WORKER_SECRET):
+            raise HTTPException(status_code=403, detail="Unauthorized stats sync")
+    elif peer not in ("127.0.0.1", "::1", "testclient"):
+        raise HTTPException(status_code=403, detail="Localhost only when WORKER_SECRET is unset")
+    merged = stats.merge_remote_batch(payload if isinstance(payload, dict) else {})
+    return {"status": "ok", "merged": merged}
+
+
+@app.get("/api/stats/summary")
+def get_stats_summary(
+    request: Request,
+    days: int = 30,
+    x_admin_token: Optional[str] = Header(default=None),
+):
+    _require_local_or_admin(request, x_admin_token)
+    return {"status": "ok", **stats.get_summary(days=days)}
+
+
+@app.get("/api/stats/charts")
+def get_stats_charts(
+    request: Request,
+    kind: str = "hot",
+    window: str = "7d",
+    limit: int = 50,
+    min_plays: int = 2,
+    x_admin_token: Optional[str] = Header(default=None),
+):
+    _require_local_or_admin(request, x_admin_token)
+    return {"status": "ok", **stats.get_chart(kind=kind, window=window, limit=limit, min_plays=min_plays)}
+
+
+@app.get("/api/stats/related/{video_id}")
+def get_stats_related(
+    video_id: str,
+    request: Request,
+    limit: int = 10,
+    days: int = 90,
+    x_admin_token: Optional[str] = Header(default=None),
+):
+    _require_local_or_admin(request, x_admin_token)
+    _validate_video_id(video_id)
+    items = stats.get_related_songs(video_id, limit=limit, window_days=days)
+    return {"status": "ok", "video_id": video_id, "count": len(items), "items": items}
+
+
+@app.get("/api/stats/song/{video_id}")
+def get_stats_song(
+    video_id: str,
+    request: Request,
+    x_admin_token: Optional[str] = Header(default=None),
+):
+    _require_local_or_admin(request, x_admin_token)
+    _validate_video_id(video_id)
+    return {"status": "ok", **stats.get_song_stats(video_id)}
+
+
 @app.get("/api/auth/verify")
 def verify_auth_local():
     return {"status": "ok", "auth_required": False, "authenticated": True}
@@ -583,13 +664,29 @@ def health(request: Request, x_karaoke_client: Optional[str] = Header(default=No
 @app.post("/api/heartbeat")
 def heartbeat(req: HeartbeatRequest, request: Request):
     ip = request.client.host if request.client else "127.0.0.1"
+    surf = infer_surface(
+        client_id=req.client_id,
+        origin=request.headers.get("origin") or "",
+        user_agent=request.headers.get("user-agent") or "",
+    )
     if req.leaving:
         clients.remove(req.client_id)
+        stats.record_heartbeat(req.client_id or ip, None, singing=False, leaving=True, surface=surf)
     else:
         vid = req.video_id if (req.video_id and VIDEO_ID_RE.match(req.video_id)) else None
         allowed = clients.touch(req.client_id, ip, video_id=vid, singing=req.singing)
         if not allowed:
             raise HTTPException(status_code=503, detail="目前已達最大連線人數上限，請稍後再試。")
+        rm_code, rm_peers = rooms.find_host_room_for_video(ip, vid or "") if (vid and req.singing) else ("", 1)
+        stats.record_heartbeat(
+            req.client_id or ip,
+            vid,
+            singing=bool(req.singing),
+            leaving=False,
+            surface=surf,
+            room_code=rm_code,
+            party_size=rm_peers,
+        )
     return {"status": "ok", **clients.snapshot(), "extension_reload_nonce": _get_extension_reload_nonce()}
 
 
@@ -826,8 +923,17 @@ def separate(
     ip = _effective_client_ip(request)
     if x_karaoke_client:
         clients.touch(x_karaoke_client, ip, video_id=req.video_id)
+    was_ready = manager.get_status(req.video_id, req.mode).get("status") == "ready"
     try:
-        return manager.start_separation(req.video_id, req.mode, client_ip=ip)
+        res = manager.start_separation(req.video_id, req.mode, client_ip=ip)
+        if not was_ready and not (request.headers.get("x-worker-secret") or ""):
+            surf = infer_surface(
+                client_id=x_karaoke_client or "",
+                origin=request.headers.get("origin") or "",
+                user_agent=request.headers.get("user-agent") or "",
+            )
+            stats.record_action("separate_new", video_id=req.video_id, actor_key=x_karaoke_client or ip, surface=surf)
+        return res
     except PermissionError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except OverflowError as exc:
@@ -898,7 +1004,9 @@ def override_lyrics(
     _require_local_or_admin(request, x_admin_token)
     _validate_video_id(req.video_id)
     try:
-        return manager.override_lyrics_text(req.video_id, req.mode, req.text)
+        res = manager.override_lyrics_text(req.video_id, req.mode, req.text)
+        stats.record_action("lyrics_override", video_id=req.video_id, actor_key="admin", surface="admin")
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except FileNotFoundError as exc:
@@ -930,6 +1038,12 @@ def generate_lyrics(req: LyricsRequest, request: Request):
             status_code=429,
             detail="歌詞請求過於頻繁，請稍後再試。",
         )
+    if req.force_ai and not (request.headers.get("x-worker-secret") or ""):
+        surf = infer_surface(
+            origin=request.headers.get("origin") or "",
+            user_agent=request.headers.get("user-agent") or "",
+        )
+        stats.record_action("lyrics_force_ai", video_id=req.video_id, actor_key=ip, surface=surf)
     return manager.start_lyrics_generation(req.video_id, req.mode, force_ai=req.force_ai)
 
 
@@ -1046,6 +1160,19 @@ def search_songs(request: Request, q: str = "", youtube: int = 1, limit: int = 1
         limit=safe_limit,
         max_duration_min=getattr(manager, "max_video_duration_min", 20),
     )
+    if q_clean and not (request.headers.get("x-worker-secret") or ""):
+        surf = infer_surface(
+            origin=request.headers.get("origin") or "",
+            user_agent=request.headers.get("user-agent") or "",
+        )
+        stats.record_search(
+            q_clean,
+            result_count=len(items),
+            cached_hits=sum(1 for it in items if it.get("cached")),
+            is_youtube_url=bool(extract_youtube_video_id(q_clean)),
+            actor_key=ip,
+            surface=surf,
+        )
     return {"query": q_clean, "count": len(items), "items": items}
 
 

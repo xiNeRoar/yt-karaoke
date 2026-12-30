@@ -39,7 +39,7 @@ sys.path.insert(0, str(BACKEND))
 def test_python_compile_and_ast() -> None:
     import builtins
 
-    py_files = list(BACKEND.glob("*.py")) + [GATEWAY / "main.py", GATEWAY / "ktv_rooms.py"]
+    py_files = list(BACKEND.glob("*.py")) + [GATEWAY / "main.py", GATEWAY / "ktv_rooms.py", GATEWAY / "play_stats.py"]
     if WATCHER.exists():
         py_files.append(WATCHER)
     builtin_names = set(dir(builtins)) | {"__file__", "__name__", "__package__", "__doc__"}
@@ -6458,6 +6458,153 @@ def test_first_principles_bandaid_eradication_invariants() -> None:
     print("[PASS] First-Principles Band-Aid Eradication (Wave 1 + Wave 2 structural invariants)")
 
 
+def test_play_stats_analytics_db_and_cross_node_sync() -> None:
+    """Lock in first-principles SQLite WAL analytics DB, anti-spam session coalescing, Party Room deduplication,
+    search prefix coalescing, chart/recommendation/song queries, idempotent cross-node sync & single-source parity.
+    """
+    import sqlite3
+    from play_stats import PlayStatsStore, infer_surface
+
+    # 1) Single-source parity across backend & gateway + Dockerfile inclusion
+    be_ps = (BACKEND / "play_stats.py").read_text(encoding="utf-8")
+    gw_ps = (GATEWAY / "play_stats.py").read_text(encoding="utf-8")
+    assert be_ps == gw_ps, "backend/play_stats.py and gateway/play_stats.py diverged!"
+    be_kr = (BACKEND / "ktv_rooms.py").read_text(encoding="utf-8")
+    gw_kr = (GATEWAY / "ktv_rooms.py").read_text(encoding="utf-8")
+    assert be_kr == gw_kr, "backend/ktv_rooms.py and gateway/ktv_rooms.py diverged!"
+    gw_df = (GATEWAY / "Dockerfile").read_text(encoding="utf-8")
+    assert "play_stats.py" in gw_df, "gateway/Dockerfile missing play_stats.py!"
+
+    assert infer_surface("ext_abc123", "https://www.youtube.com", "") == "extension"
+    assert infer_surface("pwa_abc123", "https://karaoke.xinehub.com", "Mozilla/5.0 (iPhone)") == "pwa_mobile"
+    assert infer_surface("pwa_abc123", "https://karaoke.xinehub.com", "Mozilla/5.0 (Windows NT 10.0)") == "pwa_desktop"
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        base_t = 1760000000.0
+        vid_a = "dQw4w9WgXcQ"
+        vid_b = "AwOKTcelwCA"
+        vid_c = "uTXRKE5bjTk"
+        meta_map = {
+            vid_a: {"title": "富士山下", "artist": "陳奕迅", "duration": 260.0},
+            vid_b: {"title": "一千年以後", "artist": "林俊傑", "duration": 230.0},
+            vid_c: {"title": "Y2K", "artist": "頑童MJ116", "duration": 168.0},
+        }
+        gw_store = PlayStatsStore(
+            tdir / "gw_stats.db", node_id="gateway", source_origin="public",
+            meta_lookup_fn=lambda v: meta_map.get(v, {}),
+        )
+        pc_store = PlayStatsStore(
+            tdir / "pc_stats.db", node_id="local", source_origin="local",
+            meta_lookup_fn=lambda v: meta_map.get(v, {}),
+        )
+        try:
+            # 2) Anti-spam misclick filter (1 heartbeat = 5s -> qualified=0) vs real singing (>=20s -> qualified=1, completed=1)
+            gw_store.record_heartbeat("pwa_misclick_user", vid_c, singing=True, surface="pwa_mobile", now_ts=base_t)
+            gw_store.record_heartbeat("pwa_misclick_user", vid_c, singing=False, surface="pwa_mobile", now_ts=base_t + 3.0)
+
+            # Actor 1 sings vid_a for 210s across 15s heartbeats -> ONE single qualified+completed session!
+            for step in range(15):
+                gw_store.record_heartbeat("pwa_user_001", vid_a, singing=True, surface="pwa_mobile", now_ts=base_t + step * 15.0)
+            gw_store.record_heartbeat("pwa_user_001", vid_a, singing=False, surface="pwa_mobile", now_ts=base_t + 225.0)
+            # Actor 1 then sings vid_b 10 min later (co-sung pair A <-> B!)
+            for step in range(3):
+                gw_store.record_heartbeat("pwa_user_001", vid_b, singing=True, surface="pwa_mobile", now_ts=base_t + 600.0 + step * 15.0)
+            gw_store.record_heartbeat("pwa_user_001", vid_b, singing=False, surface="pwa_mobile", now_ts=base_t + 645.0)
+
+            # Actor 2 sings vid_a AND vid_b in a Party Room (host heartbeat deduplicates into SAME room session!)
+            gw_store.record_room_event(
+                "room_play_start", "123456", video_id=vid_a, title="富士山下", duration_sec=260.0,
+                party_size=4, actor_key="10.0.0.22", now_ts=base_t + 1000.0,
+            )
+            gw_store.record_heartbeat(
+                "pwa_host_002", vid_a, singing=True, surface="pwa_desktop",
+                room_code="123456", party_size=4, now_ts=base_t + 1015.0,
+            )
+            gw_store.record_room_event("room_key_change", "123456", video_id=vid_a, semitones=-2, party_size=4, now_ts=base_t + 1020.0)
+            gw_store.record_room_event("room_vocal_change", "123456", video_id=vid_a, vocal_volume=25, party_size=4, now_ts=base_t + 1025.0)
+            gw_store.record_room_event("room_song_ended", "123456", video_id=vid_a, party_size=4, now_ts=base_t + 1260.0)
+
+            # Actor 3 sings vid_a on Chrome Extension + clicks AI Align on vid_b
+            for step in range(4):
+                gw_store.record_heartbeat("ext_user_003", vid_a, singing=True, surface="extension", now_ts=base_t + 2000.0 + step * 15.0)
+            gw_store.record_heartbeat("ext_user_003", vid_a, singing=False, surface="extension", now_ts=base_t + 2060.0)
+            gw_store.record_action("lyrics_force_ai", video_id=vid_b, actor_key="ext_user_003", surface="extension", now_ts=base_t + 2100.0)
+            gw_store.record_action("separate_new", video_id=vid_c, actor_key="ext_user_003", surface="extension", now_ts=base_t + 2110.0)
+
+            # 3) Search keystroke prefix coalescing ("周杰" -> "周杰倫" -> 1 row, exact repeat within 30s deduplicated!)
+            gw_store.record_search("周杰", result_count=8, cached_hits=2, actor_key="pwa_user_001", surface="pwa_mobile", now_ts=base_t + 3000.0)
+            gw_store.record_search("周杰倫", result_count=12, cached_hits=4, actor_key="pwa_user_001", surface="pwa_mobile", now_ts=base_t + 3002.0)
+            gw_store.record_search("周杰倫", result_count=12, cached_hits=4, actor_key="pwa_user_001", surface="pwa_mobile", now_ts=base_t + 3010.0)
+            gw_store.record_search("冷門新歌", result_count=5, cached_hits=0, actor_key="pwa_user_001", surface="pwa_mobile", now_ts=base_t + 3050.0)
+
+            # Verify privacy: raw client_id & IP NEVER appear anywhere in SQLite DB
+            raw_con = sqlite3.connect(str(tdir / "gw_stats.db"))
+            try:
+                all_actors = [r[0] for r in raw_con.execute("SELECT DISTINCT actor_hash FROM play_sessions").fetchall()]
+                assert all("pwa_user_001" not in a and "10.0.0.22" not in a and len(a) == 16 for a in all_actors), all_actors
+            finally:
+                raw_con.close()
+
+            # 4) Verify all analytics query dimensions
+            summ = gw_store.get_summary(days=30, now_ts=base_t + 4000.0)
+            assert summ["qualified_plays"] == 4, f"Expected 4 qualified plays (3x A, 1x B; misclick C excluded): {summ}"
+            assert summ["raw_starts"] == 5, f"Expected 5 raw starts incl. misclick: {summ}"
+            assert summ["party_room_plays"] == 1 and summ["new_song_separations"] == 1, summ
+            assert summ["total_searches"] == 2 and summ["uncached_searches"] == 1, f"Search prefix coalescing failed: {summ}"
+
+            hot = gw_store.get_chart(kind="hot", window="7d", now_ts=base_t + 4000.0)
+            assert hot["items"][0]["video_id"] == vid_a and hot["items"][0]["plays"] == 3, hot
+            assert all(it["video_id"] != vid_c for it in hot["items"]), f"3s misclick leaked into Hot Chart: {hot}"
+
+            party = gw_store.get_chart(kind="party", window="7d", now_ts=base_t + 4000.0)
+            assert len(party["items"]) == 1 and party["items"][0]["video_id"] == vid_a and party["items"][0]["avg_party_size"] == 4.0, party
+
+            sr_top = gw_store.get_chart(kind="searches", window="7d", now_ts=base_t + 4000.0)
+            assert len(sr_top["items"]) == 2 and any(it["query"] == "周杰倫" and it["search_count"] == 1 for it in sr_top["items"]), sr_top
+            sr_unc = gw_store.get_chart(kind="uncached_searches", window="7d", now_ts=base_t + 4000.0)
+            assert len(sr_unc["items"]) == 1 and sr_unc["items"][0]["query"] == "冷門新歌", sr_unc
+
+            needs_ly = gw_store.get_chart(kind="needs_lyrics", window="7d", now_ts=base_t + 4000.0)
+            assert len(needs_ly["items"]) == 1 and needs_ly["items"][0]["video_id"] == vid_b, needs_ly
+
+            rel = gw_store.get_related_songs(vid_a, now_ts=base_t + 4000.0)
+            assert len(rel) == 1 and rel[0]["video_id"] == vid_b and rel[0]["co_singers"] == 1, rel
+
+            s_a = gw_store.get_song_stats(vid_a)
+            assert s_a["qualified_plays"] == 3 and s_a["avg_semitones"] == -2.0 and s_a["semitone_histogram"].get("-2") == 1, s_a
+            assert s_a["avg_vocal_volume"] == 25.0 and s_a["party_plays"] == 1, s_a
+
+            # 5) Idempotent Cross-Node Sync (Gateway -> PC): merging TWICE must NEVER double-count!
+            batch = gw_store.export_unsynced(limit=100)
+            assert len(batch["play_sessions"]) == 5 and len(batch["search_events"]) == 2, batch
+            m1 = pc_store.merge_remote_batch(batch)
+            m2 = pc_store.merge_remote_batch(batch)
+            assert m1["sessions"] == 5 and m2["sessions"] == 5
+            pc_hot = pc_store.get_chart(kind="hot", window="7d", now_ts=base_t + 4000.0)
+            assert pc_hot["items"][0]["video_id"] == vid_a and pc_hot["items"][0]["plays"] == 3, f"Sync double-counted: {pc_hot}"
+            gw_store.mark_synced(
+                [r["session_id"] for r in batch["play_sessions"]],
+                [r["event_id"] for r in batch["song_actions"]],
+                [r["event_id"] for r in batch["search_events"]],
+                sync_ts=float(batch["exported_at"]),
+            )
+            batch_after = gw_store.export_unsynced(limit=100)
+            assert not batch_after["play_sessions"] and not batch_after["song_actions"] and not batch_after["search_events"], batch_after
+        finally:
+            gw_store.close()
+            pc_store.close()
+
+    # 6) Verify FastAPI /api/stats/* & /api/internal/stats-sync endpoints exist in both backend & gateway
+    bmain_src = (BACKEND / "main.py").read_text(encoding="utf-8")
+    gmain_src = (GATEWAY / "main.py").read_text(encoding="utf-8")
+    for ep in ('"/api/stats/summary"', '"/api/stats/charts"', '"/api/stats/related/{video_id}"', '"/api/stats/song/{video_id}"'):
+        assert ep in bmain_src and ep in gmain_src, f"Missing stats endpoint {ep}"
+    assert '"/api/internal/stats-sync"' in bmain_src and "_sync_stats_to_gpu_once" in gmain_src
+
+    print("[PASS] Play Stats SQLite WAL Analytics DB, Coalescing, Charts, Related Songs & Idempotent Cross-Node Sync")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -6500,6 +6647,7 @@ def main() -> int:
     test_lyrics_watchdog_compute_lock_and_order_independent_isolation()
     test_live_concert_studio_canon_and_multi_encore_invariants()
     test_first_principles_bandaid_eradication_invariants()
+    test_play_stats_analytics_db_and_cross_node_sync()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

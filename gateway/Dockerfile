@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl unzip ca-c
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py ktv_rooms.py .
+COPY main.py ktv_rooms.py play_stats.py .
 COPY static ./static
 
 # Hardened non-root container runtime (Zero-Trust best practice)

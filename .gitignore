@@ -12,6 +12,7 @@ backend/config.json
 backend/gdrive_index.json
 backend/access_keys.json
 backend/device_bindings.json
+backend/stats.db*
 gateway/.env
 gateway/rclone.conf
 gateway/data/

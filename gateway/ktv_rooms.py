@@ -765,6 +765,7 @@ class PartyRoomManager:
         is_cached_fn: Callable[[str], bool],
         get_song_meta_fn: Callable[[str], dict],
         is_gpu_available_fn: Callable[[], bool],
+        on_stat_event: Optional[Callable[..., None]] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._rooms: dict[str, RoomState] = {}
@@ -774,7 +775,33 @@ class PartyRoomManager:
         self._is_cached = is_cached_fn
         self._get_song_meta = get_song_meta_fn
         self._is_gpu_available = is_gpu_available_fn
+        self._on_stat_event = on_stat_event
         self._presep_inflight: set[str] = set()
+
+    def _emit_stat(self, event_type: str, room_code: str, **kwargs) -> None:
+        cb = self._on_stat_event
+        if cb is None:
+            return
+        try:
+            cb(event_type, room_code, **kwargs)
+        except Exception:
+            pass
+
+    def find_host_room_for_video(self, client_ip: str, video_id: str) -> tuple[str, int]:
+        """Return `(room_code, peer_count)` if `client_ip` is currently hosting a room playing `video_id`."""
+        if not video_id or not VIDEO_ID_RE.match(video_id):
+            return "", 1
+        clean_ip = _parse_ip_str(client_ip) or (client_ip or "").strip()
+        with self._lock:
+            for rm in self._rooms.values():
+                cur = rm.current
+                if not cur or cur.get("video_id") != video_id:
+                    continue
+                if any(p.role == "host" and (not clean_ip or p.client_ip == clean_ip) for p in rm.peers.values()):
+                    return rm.code, max(1, len(rm.peers))
+                if clean_ip and rm.creator_ip == clean_ip and rm.has_host_online():
+                    return rm.code, max(1, len(rm.peers))
+        return "", 1
 
     def _call_trigger_separate(self, vid: str, client_ip: str) -> dict:
         try:
@@ -1373,6 +1400,18 @@ class PartyRoomManager:
                     else:
                         rm.queue.append(entry)
             if auto_started:
+                self._emit_stat(
+                    "room_queue", code,
+                    video_id=entry["video_id"], title=entry["title"], artist=entry.get("artist", ""),
+                    duration_sec=float(entry.get("duration") or 0), party_size=max(1, len(rm.peers)),
+                    actor_key=peer.client_ip or peer.peer_id,
+                )
+                self._emit_stat(
+                    "room_play_start", code,
+                    video_id=entry["video_id"], title=entry["title"], artist=entry.get("artist", ""),
+                    duration_sec=float(entry.get("duration") or 0), party_size=max(1, len(rm.peers)),
+                    actor_key=peer.client_ip or peer.peer_id,
+                )
                 await self.send_to_hosts(
                     code,
                     {
@@ -1387,6 +1426,12 @@ class PartyRoomManager:
                 )
                 await self.broadcast_state(code, toast=f"▶ {peer.name} 點唱《{entry['title']}》")
             else:
+                self._emit_stat(
+                    "room_queue", code,
+                    video_id=entry["video_id"], title=entry["title"], artist=entry.get("artist", ""),
+                    duration_sec=float(entry.get("duration") or 0), party_size=max(1, len(rm.peers)),
+                    actor_key=peer.client_ip or peer.peer_id, extra={"play_next": play_next},
+                )
                 toast = (
                     f"⬆️ {peer.name} 插播了《{entry['title']}》"
                     if play_next
@@ -1422,6 +1467,12 @@ class PartyRoomManager:
                         rm.player["loading_text"] = "準備伴奏..."
                         rm.player["autoplay_blocked"] = False
             if picked:
+                self._emit_stat(
+                    "room_play_start", code,
+                    video_id=picked["video_id"], title=picked["title"], artist=picked.get("artist", ""),
+                    duration_sec=float(picked.get("duration") or 0), party_size=max(1, len(rm.peers)),
+                    actor_key=peer.client_ip or peer.peer_id,
+                )
                 await self.send_to_hosts(
                     code,
                     {
@@ -1482,6 +1533,13 @@ class PartyRoomManager:
             val = int(round(_finite_float(msg.get("value"), 0.0, 100.0, 0.0)))
             with self._lock:
                 rm.player["vocal_volume"] = val
+                cur_v_info = dict(rm.current) if rm.current else {}
+                p_cnt = max(1, len(rm.peers))
+            self._emit_stat(
+                "room_vocal_change", code,
+                video_id=str(cur_v_info.get("video_id") or ""), title=str(cur_v_info.get("title") or ""),
+                vocal_volume=val, party_size=p_cnt, actor_key=peer.client_ip or peer.peer_id,
+            )
             lbl = "純伴奏 0%" if val == 0 else (f"導唱 {val}%" if val < 95 else "原唱 100%")
             await self.send_to_hosts(code, {"type": "cmd", "action": "set_vocal_volume", "value": val, "by": peer.name})
             await self.broadcast_state(code, toast=f"🎛️ {peer.name} 切換至：{lbl}")
@@ -1504,6 +1562,13 @@ class PartyRoomManager:
             val = int(round(_finite_float(msg.get("value"), -6.0, 6.0, 0.0)))
             with self._lock:
                 rm.player["semitones"] = val
+                cur_s_info = dict(rm.current) if rm.current else {}
+                p_cnt = max(1, len(rm.peers))
+            self._emit_stat(
+                "room_key_change", code,
+                video_id=str(cur_s_info.get("video_id") or ""), title=str(cur_s_info.get("title") or ""),
+                semitones=val, party_size=p_cnt, actor_key=peer.client_ip or peer.peer_id,
+            )
             lbl = "原調" if val == 0 else (f"+{val} Key" if val > 0 else f"{val} Key")
             await self.send_to_hosts(code, {"type": "cmd", "action": "set_semitones", "value": val, "by": peer.name})
             await self.broadcast_state(code, toast=f"🎹 {peer.name} 升降 Key：{lbl}")
@@ -1565,7 +1630,11 @@ class PartyRoomManager:
                 return
             fail_reason = sanitize_short_text(msg.get("reason"), 80) if mtype == "host_song_failed" else ""
             next_item = None
+            prev_cur = None
+            p_cnt_tr = 1
             with self._lock:
+                prev_cur = dict(rm.current) if rm.current else None
+                p_cnt_tr = max(1, len(rm.peers))
                 if rm.queue:
                     # Strictly honor queue order (including promoted / 插播 tracks at index 0!)
                     next_item = rm.queue.pop(0)
@@ -1583,7 +1652,18 @@ class PartyRoomManager:
                     rm.player["semitones"] = 0
                     rm.player["loading_text"] = "準備伴奏..."
                     rm.player["autoplay_blocked"] = False
+            if prev_cur and prev_cur.get("video_id"):
+                if mtype == "host_song_ended":
+                    self._emit_stat("room_song_ended", code, video_id=str(prev_cur["video_id"]), party_size=p_cnt_tr)
+                elif mtype == "skip_next":
+                    self._emit_stat("room_skip", code, video_id=str(prev_cur["video_id"]), party_size=p_cnt_tr)
             if next_item:
+                self._emit_stat(
+                    "room_play_start", code,
+                    video_id=next_item["video_id"], title=next_item["title"], artist=next_item.get("artist", ""),
+                    duration_sec=float(next_item.get("duration") or 0), party_size=p_cnt_tr,
+                    actor_key=peer.client_ip or peer.peer_id,
+                )
                 await self.send_to_hosts(
                     code,
                     {
@@ -1633,6 +1713,12 @@ class PartyRoomManager:
             peer.last_danmaku_at = now
             raw_col = sanitize_short_text(msg.get("color"), 16, default="#ffffff")
             safe_col = raw_col if re.match(r"^#[0-9a-fA-F]{3,6}$", raw_col) else "#ffffff"
+            cur_dm = dict(rm.current) if rm.current else {}
+            self._emit_stat(
+                "room_danmaku", code,
+                video_id=str(cur_dm.get("video_id") or ""), title=str(cur_dm.get("title") or ""),
+                party_size=max(1, len(rm.peers)), actor_key=peer.client_ip or peer.peer_id,
+            )
             await self.broadcast(
                 code,
                 {
@@ -1646,7 +1732,10 @@ class PartyRoomManager:
 
         if mtype == "host_sync" and peer.role == "host":
             vid = str(msg.get("video_id") or "")
+            new_sync_item = None
+            sync_peers = 1
             with self._lock:
+                sync_peers = max(1, len(rm.peers))
                 if vid and VIDEO_ID_RE.match(vid):
                     cur_v = (rm.current or {}).get("video_id")
                     if cur_v != vid:
@@ -1658,6 +1747,7 @@ class PartyRoomManager:
                             "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
                             "added_by": "房主",
                         }
+                        new_sync_item = dict(rm.current)
                     elif msg.get("title") and rm.current:
                         rm.current["title"] = sanitize_short_text(msg.get("title"), 120)
                 if "vocal_volume" in msg:
@@ -1684,6 +1774,13 @@ class PartyRoomManager:
                     rm.player["loading_text"] = sanitize_short_text(msg.get("loading_text"), 48)
                 if "autoplay_blocked" in msg:
                     rm.player["autoplay_blocked"] = bool(msg.get("autoplay_blocked"))
+            if new_sync_item:
+                self._emit_stat(
+                    "room_play_start", code,
+                    video_id=new_sync_item["video_id"], title=new_sync_item["title"],
+                    artist=new_sync_item.get("artist", ""), duration_sec=float(new_sync_item.get("duration") or 0),
+                    party_size=sync_peers, actor_key=peer.client_ip or peer.peer_id,
+                )
             await self.broadcast_state(code)
             return
 
