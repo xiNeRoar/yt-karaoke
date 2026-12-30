@@ -4539,7 +4539,7 @@ def test_full_stack_hardening_invariants() -> None:
     wf_css = (ROOT / "gateway" / "static" / "app.css").read_text(encoding="utf-8")
     wf_js = (ROOT / "gateway" / "static" / "app.js").read_text(encoding="utf-8")
     kr_py = (ROOT / "gateway" / "ktv_rooms.py").read_text(encoding="utf-8")
-    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=2.7.2" in wf_html
+    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=2.7.3" in wf_html
     # Root Scroll-Container Invariant: NEVER put overflow-x: hidden + overscroll-behavior-y: none on `html, body`
     # (turns `body` into a nested scroll container that blocks Chrome mouse-wheel chaining & breaks position:sticky!)
     gw_css = (GATEWAY / "static" / "app.css").read_text(encoding="utf-8")
@@ -4547,6 +4547,7 @@ def test_full_stack_hardening_invariants() -> None:
     assert gw_css == be_css, "gateway/static/app.css and backend/static/app.css diverged!"
     assert "html, body {" not in gw_css, "html and body must stay split so body never becomes a nested scroll trap!"
     assert "overflow-x: clip;" in gw_css, "html must use overflow-x: clip (not hidden) to preserve viewport scroll & sticky top-bar!"
+    assert "--topbar-h: 52px;" in gw_css and "top: calc(var(--topbar-h) + env(safe-area-inset-top, 0px));" in gw_css, "Sticky search-head must dock seamlessly below --topbar-h!"
     for tok in (".lyrics-waterfall", "mask-image:", ".wf-line.is-active", ".wf-word.w-cur", "body.stage-tab-active .app-shell", "body.tv-mode .lyrics-waterfall", ".yt-badge"):
         assert tok in wf_css, f"Missing waterfall/search CSS invariant: {tok}"
     for tok in ("buildWaterfallLyrics", "renderWaterfallFrame", "paintWaterfallWords", "scrollWaterfallToNode", "seekToLyricTime", "wfManualUntil", "searchSeq", "yt-badge"):
@@ -4995,7 +4996,7 @@ def test_web_acceleration_and_k_room_completeness_v270() -> None:
     bmain.rooms = test_rm
     try:
         client = TestClient(bmain.app, client=("127.0.0.1", 50000))
-        r_js = client.get("/static/app.js?v=2.7.2", headers={"Accept-Encoding": "gzip"})
+        r_js = client.get("/static/app.js?v=2.7.3", headers={"Accept-Encoding": "gzip"})
         assert r_js.status_code == 200
         assert r_js.headers.get("content-encoding") == "gzip", f"Expected gzip on /static/app.js, got {r_js.headers}"
         assert "immutable" in r_js.headers.get("cache-control", ""), f"Expected immutable Cache-Control: {r_js.headers}"
