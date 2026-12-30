@@ -22,7 +22,15 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-html, body {
+html {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  overflow-x: clip;
+  overscroll-behavior-y: none;
+}
+
+body {
   margin: 0;
   padding: 0;
   background: var(--bg);
@@ -30,9 +38,7 @@ html, body {
   font-family: -apple-system, BlinkMacSystemFont, "PingFang HK", "Noto Sans TC", "Segoe UI", Roboto, sans-serif;
   font-size: 14px;
   line-height: 1.4;
-  min-height: 100%;
-  overflow-x: hidden;
-  overscroll-behavior-y: none;
+  min-height: 100dvh;
 }
 
 [hidden] {
