@@ -5795,7 +5795,7 @@ def test_worker_heartbeat_checksum_cache_and_phase_watchdog() -> None:
         wk_src = (BACKEND / "worker.py").read_text(encoding="utf-8")
         sep_src = (BACKEND / "separator.py").read_text(encoding="utf-8")
         assert "live_free_vram < cuda_enter_vram_mb" in wk_src, "worker.py must re-check live VRAM before loading 913MB RoFormer"
-        assert "cpu_lyrics_timeout" in sep_src and "hb_fresh" in sep_src, "separator.py lyrics watchdog must honor live heartbeat up to cpu_lyrics_timeout"
+        assert "_wait_lyrics_with_watchdog" in sep_src and "_compute_lyrics_timeouts" in sep_src, "separator.py lyrics watchdog must honor live heartbeat & CPU scaling"
 
         fake_retry_mgr = sep.KaraokeSeparatorManager.__new__(sep.KaraokeSeparatorManager)
         fake_retry_mgr._lock = threading.RLock()
@@ -5859,6 +5859,152 @@ def test_worker_heartbeat_checksum_cache_and_phase_watchdog() -> None:
     print("[PASS] Worker heartbeat, verified checksum cache, and phase-aware watchdog invariants")
 
 
+def test_lyrics_watchdog_compute_lock_and_order_independent_isolation() -> None:
+    """Lock in shared GPU/compute serialization, heartbeat-aware lyrics watchdog, and order-independent Qwen3 isolation."""
+    import io
+    import types
+    import lyrics_worker as lw
+    import separator as sep
+
+    sep_src = (BACKEND / "separator.py").read_text(encoding="utf-8")
+    lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
+
+    # 1) Order-independent Qwen3/CTranslate2 subprocess isolation in main() & separator.py
+    assert 'os.environ.setdefault("KARAOKE_QWEN3_SUBPROC", "1")' in lw_src
+    assert 'iso_env.pop("KARAOKE_QWEN3_SUBPROC", None)' in lw_src
+    assert 'ly_env["KARAOKE_QWEN3_SUBPROC"] = "1"' in sep_src
+    assert "_gpu_compute_lock" in sep_src and "_acquire_compute_lock" in sep_src
+
+    old_sub_env = os.environ.pop("KARAOKE_QWEN3_SUBPROC", None)
+    orig_in_sub = lw._IN_QWEN3_SUBPROC
+    orig_ct2 = sys.modules.pop("ctranslate2", None)
+    orig_force = getattr(lw._QWEN3_ISOLATE_TLS, "force", False)
+    try:
+        lw._IN_QWEN3_SUBPROC = False
+        lw._QWEN3_ISOLATE_TLS.force = False
+        os.environ["KARAOKE_QWEN3_SUBPROC"] = "1"
+        # Even BEFORE ctranslate2 is ever imported, real worker mode isolates Qwen3!
+        assert lw._should_isolate_qwen3() is True
+        # Inside child --qwen3-job, recursion is always disabled
+        lw._IN_QWEN3_SUBPROC = True
+        assert lw._should_isolate_qwen3() is False
+    finally:
+        lw._IN_QWEN3_SUBPROC = orig_in_sub
+        lw._QWEN3_ISOLATE_TLS.force = orig_force
+        if old_sub_env is not None:
+            os.environ["KARAOKE_QWEN3_SUBPROC"] = old_sub_env
+        else:
+            os.environ.pop("KARAOKE_QWEN3_SUBPROC", None)
+        if orig_ct2 is not None:
+            sys.modules["ctranslate2"] = orig_ct2
+
+    # 2) _wait_lyrics_with_watchdog: alive heartbeat in heavy stage survives stall_timeout; frozen heartbeat is killed promptly
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        fake_mgr = sep.KaraokeSeparatorManager.__new__(sep.KaraokeSeparatorManager)
+        fake_mgr.log = types.SimpleNamespace(info=lambda *a: None, warning=lambda *a: None, error=lambda *a: None)
+        orig_jobs_dir = sep.JOBS_DIR
+        orig_ly_to = sep.KaraokeSeparatorManager._compute_lyrics_timeouts
+        try:
+            sep.JOBS_DIR = tdir / "jobs_ly"
+            sep.JOBS_DIR.mkdir(parents=True, exist_ok=True)
+            sep.KaraokeSeparatorManager._compute_lyrics_timeouts = staticmethod(
+                lambda dur, eff, free_mb, cur=None: (0.8, 0.14)
+            )
+
+            # Case A: Alive heartbeat at progress=50 (對齊歌詞中) survives > stall_timeout and completes
+            vid_a = "ly_wd_alive01"
+            sf_a = fake_mgr._lyrics_status_file(vid_a)
+            sf_a.write_text(json.dumps({
+                "video_id": vid_a, "status": "running", "progress": 50,
+                "stage_text": "對齊歌詞中...", "updated_at": 1.0,
+            }), encoding="utf-8")
+
+            class _LyAlive:
+                def __init__(self) -> None:
+                    self.stdout = io.StringIO("[Lyrics] Stage-1 align (cpu)\n")
+                    self.polls = 0
+                    self.killed = False
+                    self.returncode = 0
+
+                def wait(self, timeout=None):
+                    self.polls += 1
+                    if self.polls <= 5:
+                        sf_a.write_text(json.dumps({
+                            "video_id": vid_a, "status": "running", "progress": 50,
+                            "stage_text": "對齊歌詞中...", "updated_at": 1.0 + self.polls,
+                        }), encoding="utf-8")
+                        time.sleep(0.05)
+                        raise subprocess.TimeoutExpired("ly", timeout)
+                    return 0
+
+                def kill(self):
+                    self.killed = True
+
+            la = _LyAlive()
+            out_a = fake_mgr._wait_lyrics_with_watchdog(la, vid_a, 290.0, "auto", 9000.0)
+            assert not la.killed and "Stage-1 align" in out_a
+
+            # Case B: Dead/frozen heartbeat kills hung lyrics worker promptly after stall_timeout (not waiting full hard_timeout)
+            vid_b = "ly_wd_frozen2"
+            sf_b = fake_mgr._lyrics_status_file(vid_b)
+            sf_b.write_text(json.dumps({
+                "video_id": vid_b, "status": "running", "progress": 32,
+                "stage_text": "驗證歌詞人聲中...", "updated_at": 1.0,
+            }), encoding="utf-8")
+
+            class _LyFrozen:
+                def __init__(self) -> None:
+                    self.stdout = io.StringIO("[Lyrics] Sibling disambiguation switched\n")
+                    self.killed = False
+                    self.returncode = -9
+
+                def wait(self, timeout=None):
+                    if not self.killed:
+                        time.sleep(0.05)
+                        raise subprocess.TimeoutExpired("ly", timeout)
+                    return -9
+
+                def kill(self):
+                    self.killed = True
+
+            lb = _LyFrozen()
+            raised_b = False
+            try:
+                fake_mgr._wait_lyrics_with_watchdog(lb, vid_b, 290.0, "auto", 9000.0)
+            except RuntimeError:
+                raised_b = True
+            assert raised_b and lb.killed, "Lyrics watchdog failed to kill worker with frozen heartbeat!"
+        finally:
+            sep.JOBS_DIR = orig_jobs_dir
+            sep.KaraokeSeparatorManager._compute_lyrics_timeouts = staticmethod(orig_ly_to)
+
+        # 3) _gpu_compute_lock blocks concurrent acquisition until holder releases
+        mgr_lk = sep.KaraokeSeparatorManager.__new__(sep.KaraokeSeparatorManager)
+        mgr_lk._gpu_compute_lock = threading.Lock()
+        sf_lk = tdir / "lk_status.json"
+        sf_lk.write_text(json.dumps({"status": "queued", "progress": 4}), encoding="utf-8")
+        events: list[str] = []
+        lk1 = mgr_lk._acquire_compute_lock(sf_lk, "等候 GPU 資源中...")
+        assert lk1 is not None and mgr_lk._gpu_compute_lock.locked()
+
+        def _waiter() -> None:
+            lk2 = mgr_lk._acquire_compute_lock(sf_lk, "等候 GPU 資源中...")
+            events.append("acquired_2")
+            if lk2 is not None:
+                lk2.release()
+
+        th_w = threading.Thread(target=_waiter, daemon=True)
+        th_w.start()
+        time.sleep(0.08)
+        assert events == [], f"Second compute worker acquired _gpu_compute_lock while first held it: {events}"
+        lk1.release()
+        th_w.join(timeout=2.0)
+        assert events == ["acquired_2"], f"Second compute worker failed to wake up after release: {events}"
+
+    print("[PASS] Lyrics watchdog, shared GPU compute lock, and order-independent Qwen3 isolation")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -5898,6 +6044,7 @@ def main() -> int:
     test_qwen3_offline_loader_and_ctranslate2_process_isolation()
     test_full_pipeline_p0_p1_structural_contracts()
     test_worker_heartbeat_checksum_cache_and_phase_watchdog()
+    test_lyrics_watchdog_compute_lock_and_order_independent_isolation()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

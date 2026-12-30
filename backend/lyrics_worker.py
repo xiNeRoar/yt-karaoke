@@ -263,9 +263,12 @@ def _run_qwen3_isolated_job(
             str(Path(__file__).resolve()),
             f"--qwen3-job={req_path}",
         ]
+        iso_env = os.environ.copy()
+        iso_env.pop("KARAOKE_QWEN3_SUBPROC", None)
         proc = subprocess.Popen(
             cmd,
             cwd=str(BASE_DIR),
+            env=iso_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -9016,6 +9019,11 @@ def align_official_lyrics_with_stable_ts(
     audio_dur = (len(audio_16k) / 16000.0) if len(audio_16k) > 0 else 0.0
 
     used_dev = "cuda" if use_cuda else "cpu"
+    print(
+        f"[Lyrics] Stage-1 align ({used_dev}, lines={len(lead_official_lines)}, prefer_live={prefer_live}, free_vram={free_mb:.0f}MB)",
+        file=sys.stderr,
+        flush=True,
+    )
     model = None
     try:
         try:
@@ -10911,6 +10919,7 @@ def fallback_free_transcribe(
             _unload_whisper_model(m)
 
     used_dev = "cuda" if use_cuda else "cpu"
+    print(f"[Lyrics] Whisper free transcribe ({used_dev}, free_vram={free_mb:.0f}MB)", file=sys.stderr, flush=True)
     try:
         segments, info = _run(used_dev)
     except Exception:
@@ -11312,6 +11321,9 @@ def main() -> int:
 
     if args.qwen3_job:
         return _handle_qwen3_isolated_job(Path(args.qwen3_job))
+    # Enforce order-independent subprocess isolation for Qwen3/FireRed2 stages in real worker runs
+    # so PyTorch/Transformers CUDA and CTranslate2 never share the same Windows process in either order.
+    os.environ.setdefault("KARAOKE_QWEN3_SUBPROC", "1")
     if not (args.video_id and args.vocals_path and args.out_file and args.status_file):
         parser.error("--video-id, --vocals-path, --out-file, and --status-file are required")
 
@@ -11341,14 +11353,15 @@ def main() -> int:
             last_state.update({"status": status, "progress": progress, "stage_text": stage_text, "error": error})
             if status in ("ready", "error"):
                 hb_stop.set()
-            write_status(status_file, {
+            snap = {
                 "video_id": args.video_id,
                 "status": status,
                 "progress": progress,
                 "stage_text": stage_text,
                 "error": error,
                 "elapsed_sec": round(time.time() - started, 1),
-            })
+            }
+        write_status(status_file, snap)
 
     def _heartbeat_loop() -> None:
         """Keep updated_at fresh during long CPU alignments (e.g. 8-10 min medleys) so monitors never false-alarm."""
@@ -11356,14 +11369,18 @@ def main() -> int:
             with state_lock:
                 if hb_stop.is_set() or last_state["status"] != "running":
                     return
-                write_status(status_file, {
+                snap = {
                     "video_id": args.video_id,
                     "status": last_state["status"],
                     "progress": last_state["progress"],
                     "stage_text": last_state["stage_text"],
                     "error": last_state["error"],
                     "elapsed_sec": round(time.time() - started, 1),
-                })
+                }
+            try:
+                write_status(status_file, snap)
+            except Exception:
+                pass
 
     threading.Thread(target=_heartbeat_loop, daemon=True, name="lyrics-heartbeat").start()
 

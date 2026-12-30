@@ -910,6 +910,35 @@ wheels = [
 ]
 
 [[package]]
+name = "kaldi-native-fbank"
+version = "1.24.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a4/fe/92e19dd18550519d9b72bd44f51c016e6404d221aba441cc028ede6f04ba/kaldi_native_fbank-1.24.0.tar.gz", hash = "sha256:b804c9044b66e14541a9395f88417d4b4a4a9e6830784e98441ca894f98c334b", size = 198965, upload-time = "2026-12-15T07:09:35.443Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3d/65/13c39a2464510083068cb96245232a700bfdf687bcfa05382a4305f8eb98/kaldi_native_fbank-1.24.0-cp311-cp311-macosx_10_15_x86_64.whl", hash = "sha256:62c0d209569c663d5f50e24da0d63248cfd90f95b8a146073977226643d53113", size = 475817, upload-time = "2026-12-15T07:27:28.852Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/ba/0db774f72bb997b73df972c7435f8420804a5c925fce89ee10a3d68bae33/kaldi_native_fbank-1.24.0-cp311-cp311-macosx_10_9_universal2.whl", hash = "sha256:cdefb0d672de9ffcfd7eb383395427b50a7be05a99e65d98cfe5bb25cc713fb0", size = 839363, upload-time = "2026-12-15T07:09:07.163Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/ae/7b01bad5743a234dabf0714107fe37f855b45bec785b25b274d3ac4783c2/kaldi_native_fbank-1.24.0-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:10ee2b5385094a3332294bb4a72e8576182cbf7436c9ad04472a8bc47030eb50", size = 448610, upload-time = "2026-12-15T08:55:48.117Z" },
+    { url = "https://files.pythonhosted.org/packages/60/b4/6b8b2dc17afe51d9817fa0fae86ff7879983ebda779e10b643030be29113/kaldi_native_fbank-1.24.0-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:152786b9f8dcb5fac570ebd4c267504ed8771299eaa3432a246e03fc6ce94dc8", size = 509120, upload-time = "2026-12-15T07:10:20.969Z" },
+    { url = "https://files.pythonhosted.org/packages/52/32/902dd6f62b19e5ffa6b39988f747d33e46fc963a8fc08fa7370a9f056722/kaldi_native_fbank-1.24.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:c169046c93e5fc0ed8ce6fb0efc6728f2816c292a018f2bbbfa0a6148aa69bdb", size = 549432, upload-time = "2026-12-15T07:09:15.71Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/8e/aedaf15c21d852f8d121032e99337be7e856c749d96a80266cd72db3a15d/kaldi_native_fbank-1.24.0-cp311-cp311-manylinux_2_34_armv7l.manylinux_2_35_armv7l.whl", hash = "sha256:1c83c6eaa24566dbaa4a0274f53b6a8ff316de84ce56bf6d8ee788a3fa315d27", size = 423705, upload-time = "2026-12-15T07:54:57.626Z" },
+    { url = "https://files.pythonhosted.org/packages/68/21/f923749d6c967c3360d9d46164b46f0fd89a6c3d25b89d9ff0b38270972d/kaldi_native_fbank-1.24.0-cp311-cp311-win32.whl", hash = "sha256:ffa6b3368c9354da2c1009ec9b0e1e83cd4c790572426c4fea1285b1b61ed7d4", size = 392124, upload-time = "2026-12-15T07:09:49.906Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/bf/49f69459b307c0bab5cc62a16aba5c5301601b475d81772af9314fb9e0c7/kaldi_native_fbank-1.24.0-cp311-cp311-win_amd64.whl", hash = "sha256:4deab0af81e4a90f153366308ca0b14165e86fd1275ec4c42aad59f13eae1123", size = 418352, upload-time = "2026-12-15T07:05:52.829Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/7b/698e7094741c9e675c134066f5c9125cd19e77302df99bb59c391d47867a/kaldi_native_fbank-1.24.0-cp311-cp311-win_arm64.whl", hash = "sha256:11c77cb74c34a24c91c35ffeacacc137c9eaa3abe5b4569090ea9ea83e491748", size = 389032, upload-time = "2026-12-15T07:08:49.78Z" },
+]
+
+[[package]]
+name = "kaldiio"
+version = "2.18.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8d/85/92435e8e62eb3d43eded9f24643fc2a6dbce031cebceed11528147c7873f/kaldiio-2.18.1.tar.gz", hash = "sha256:0283d197fac6ac683f7a9e6af8d18aad9dbd2c4a997f22e45294f2ac1ee3c432", size = 35570, upload-time = "2025-03-06T15:57:52.375Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ae/e3/6c3b42233225f398f7a72988b524f654ae818cca0d441db847a2761203e9/kaldiio-2.18.1-py3-none-any.whl", hash = "sha256:397a4cd18977acaae7acabfba6807ee0a6978c620064381a266eac15b3c1a0a0", size = 29330, upload-time = "2025-03-06T15:57:50.82Z" },
+]
+
+[[package]]
 name = "lazy-loader"
 version = "0.6"
 source = { registry = "https://pypi.org/simple" }
@@ -1948,6 +1977,19 @@ wheels = [
 ]
 
 [[package]]
+name = "sentencepiece"
+version = "0.2.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/54/83/0664683546ffca8e36653d39d6217c361d931953f40ce28210b56927a9b6/sentencepiece-0.2.3.tar.gz", hash = "sha256:21618ad31f0453a1ebf5ec58defed99758d54af0b670546ecac639ddd8b86fbd", size = 3751846, upload-time = "2026-11-05T05:38:22.108Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/37/fa/02579970d01a0e92619967c7c2401839e3f3806fb1852d3bb8ae0e7013c2/sentencepiece-0.2.3-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:6b94ccd8554338970e1d73959a7e3ed4d110a60dab95d459990b30a508fa0998", size = 1426225, upload-time = "2026-11-05T05:35:44.624Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/4f/6db415ccb1d9508becda7e56092f63f24972dea0605fe94a8c1d9d4b5075/sentencepiece-0.2.3-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:855b047e02fb9c7aae2f673f5c1adbd42a4a0e8ce77e5090d14ff26f9282749d", size = 1626383, upload-time = "2026-11-05T05:35:50.398Z" },
+    { url = "https://files.pythonhosted.org/packages/0f/90/7a01161697ff2a6dc1968a735b7ea7fefd7eb09827d90242923ff76e33fd/sentencepiece-0.2.3-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:141dc0bef1e28a5cf7e41c8354ad6cc14525758278045286dcb5429b9906d39f", size = 1713961, upload-time = "2026-11-05T05:35:54.276Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/ed/8c25ed68a0e9380813f880b0bc3d986f232191e0989d035253c8deb8cfbf/sentencepiece-0.2.3-cp311-cp311-win_amd64.whl", hash = "sha256:a01e76cf49a0c1abc527c4e5fd6d3a87a3139a1d3ad2d5761567179a70805cce", size = 1653925, upload-time = "2026-11-05T05:35:59.379Z" },
+    { url = "https://files.pythonhosted.org/packages/c8/6b/939dca65c0eee57be23a01c35b0264656dddf3b2fa60b0af8051dd548464/sentencepiece-0.2.3-cp311-cp311-win_arm64.whl", hash = "sha256:ec5c6a53f9f7adfe6e7f62b12696280632c0da2352a696b436ae4152f72ff706", size = 1866592, upload-time = "2026-11-05T05:36:04.684Z" },
+]
+
+[[package]]
 name = "setuptools"
 version = "81.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2517,12 +2559,15 @@ dependencies = [
     { name = "faster-whisper" },
     { name = "hangul-romanize" },
     { name = "httpx" },
+    { name = "kaldi-native-fbank" },
+    { name = "kaldiio" },
     { name = "onnxruntime" },
     { name = "opencc-python-reimplemented" },
     { name = "pydantic" },
     { name = "pykakasi" },
     { name = "pypinyin" },
     { name = "qwen-asr" },
+    { name = "sentencepiece" },
     { name = "shazamio" },
     { name = "stable-ts" },
     { name = "torch" },
@@ -2539,12 +2584,15 @@ requires-dist = [
     { name = "faster-whisper", specifier = ">=1.1.0" },
     { name = "hangul-romanize", specifier = ">=0.1.0" },
     { name = "httpx", specifier = ">=0.27.0" },
+    { name = "kaldi-native-fbank", specifier = ">=1.24.0" },
+    { name = "kaldiio", specifier = ">=2.18.0" },
     { name = "onnxruntime", specifier = ">=1.19.0" },
     { name = "opencc-python-reimplemented", specifier = ">=0.1.7" },
     { name = "pydantic", specifier = ">=2.9.0" },
     { name = "pykakasi", specifier = ">=2.3.0" },
     { name = "pypinyin", specifier = ">=0.53.0" },
     { name = "qwen-asr", specifier = ">=0.0.6" },
+    { name = "sentencepiece", specifier = ">=0.2.0" },
     { name = "shazamio", specifier = ">=0.9.0" },
     { name = "stable-ts", specifier = ">=2.17.0" },
     { name = "torch", specifier = ">=2.7.0", index = "https://download.pytorch.org/whl/cu128" },
