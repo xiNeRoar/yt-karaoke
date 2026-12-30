@@ -1708,6 +1708,14 @@ class KaraokeSeparatorManager:
             self._lyrics_updated_map.popitem(last=False)
         return nxt
 
+    def _mark_lyrics_published(self, video_id: str) -> None:
+        """Record post-upload publication timestamp so NAS Gateway evicts stale _lyrics_ram AFTER GDrive converges."""
+        with self._lock:
+            self._lyrics_updated_map[video_id] = time.time()
+            self._lyrics_updated_map.move_to_end(video_id)
+            while len(self._lyrics_updated_map) > self._lyrics_updated_max:
+                self._lyrics_updated_map.popitem(last=False)
+
     def recent_lyrics_updates(self, window_sec: float = 900.0) -> dict[str, float]:
         """Return recently updated lyrics timestamps (for <=8s automatic NAS Gateway RAM cache eviction)."""
         cutoff = time.time() - window_sec
@@ -2071,6 +2079,7 @@ class KaraokeSeparatorManager:
                                         if _attempt < 2:
                                             time.sleep(3.0 * (2 ** _attempt))
                                     if uploaded_ok:
+                                        self._mark_lyrics_published(vid)
                                         try:
                                             if path.exists() and path.stat().st_mtime_ns == mtime_ns:
                                                 path.unlink()
@@ -2383,6 +2392,7 @@ class KaraokeSeparatorManager:
                     if _attempt < 2:
                         time.sleep(2.0 * (2 ** _attempt))
                 if uploaded_ok:
+                    self._mark_lyrics_published(vid)
                     try:
                         live_file.unlink(missing_ok=True)
                         parent = self.cache_dir / vid
@@ -2551,6 +2561,7 @@ class KaraokeSeparatorManager:
                         if _attempt < 2:
                             time.sleep(2.0 * (2 ** _attempt))
                     if uploaded_ok:
+                        self._mark_lyrics_published(video_id)
                         try:
                             out_file.unlink(missing_ok=True)
                             parent = self.cache_dir / video_id

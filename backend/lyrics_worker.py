@@ -1805,16 +1805,23 @@ def _track_matches_title(
     elif artist_lvl > 0.0:
         score += 0.30
 
-    # Penalize remix/live/cover/instrumental DB tracks UNLESS the YouTube title itself asks for that version
+    # Penalize remix/live/cover/instrumental DB tracks UNLESS the YouTube title itself asks for that version;
+    # for live concert DB tracks, ALWAYS prefer canonical studio lyrics over arbitrary foreign-concert '(Live)'
+    # tracks (which embed different concerts' MC banter/ad-libs!), and disable duration penalties on live videos
+    # (where intro MC talk & encores naturally make the concert video 2-4 min longer than the studio track!).
     cand_has_ver = bool(VERSION_TAG_RE.search(raw_track))
+    cand_is_live = bool(LIVE_RECORDING_TAG_RE.search(raw_track))
     yt_has_ver = bool(VERSION_TAG_RE.search(yt_title_clean or ""))
+    yt_is_live = bool(LIVE_RECORDING_TAG_RE.search(yt_title_clean or ""))
     if cand_has_ver and not yt_has_ver:
         score -= 0.35
+    elif cand_is_live:
+        score -= 0.22
     elif not cand_has_ver and re.sub(r"[\s\W_]+", "", to_simplified(raw_track)).lower() == re.sub(r"[\s\W_]+", "", to_simplified(t_base)).lower():
         score += 0.05
 
-    # Duration proximity bonus/penalty when single-song YouTube duration is known
-    if cand_dur > 0.0 and yt_dur > 0.0:
+    # Duration proximity bonus/penalty when single-song studio YouTube duration is known
+    if cand_dur > 0.0 and yt_dur > 0.0 and not yt_is_live:
         diff = abs(cand_dur - yt_dur)
         if diff <= 5.0:
             score += 0.15
@@ -2029,9 +2036,13 @@ def fetch_official_lyrics(
     best_score = 0.0
     best_artist_matched = False
     best_artist_lvl = 0.0
+    best_raw_corrupt_cnt = 0
     # Preserve high-scoring divergent sibling lyric pools (e.g. Cantonese vs Mandarin same-artist/same-title releases
     # like '陳奕迅 - K歌之王') so main() can disambiguate them against actual sung audio instead of guessing!
     candidate_pools: list[dict] = []
+
+    def _source_is_live_recording(src_name: str) -> bool:
+        return bool(LIVE_RECORDING_TAG_RE.search(src_name or ""))
 
     def _record_candidate_pool(
         sc_p: float,
@@ -2130,7 +2141,8 @@ def fetch_official_lyrics(
                     has_duet = 1 if _pool_duet_tag_count(cand_lines) >= 2 else 0
                     has_sync = 1 if sl else 0
                     unbal_pen = -min(4, _unbalanced_paren_count(cand_lines))
-                    sort_key = (round(match_sc, 4), has_duet, has_sync, unbal_pen, -int(lid or 0))
+                    corrupt_pen = -1 if ("\ufffc" in pl or "\ufffd" in pl or "\ufffc" in sl or "\ufffd" in sl) else 0
+                    sort_key = (round(match_sc, 4), has_duet, corrupt_pen, has_sync, unbal_pen, -int(lid or 0))
                     lrc_scored.append((sort_key, match_sc, cand_lines, it))
 
             lrc_scored.sort(key=lambda x: x[0], reverse=True)
@@ -2166,6 +2178,8 @@ def fetch_official_lyrics(
                     best_source = f"LRCLIB ({tr_name})"
                     best_artist_lvl = ar_lvl_lrc
                     best_artist_matched = (ar_lvl_lrc >= 0.99)
+                    _raw_pl_sl = (it.get("plainLyrics") or "") + (it.get("syncedLyrics") or "")
+                    best_raw_corrupt_cnt = _raw_pl_sl.count("\ufffc") + _raw_pl_sl.count("\ufffd")
                     if best_synced_score < best_score - 0.05 or (
                         lrc_duet_upgrade
                         and best_synced is not None
@@ -2326,13 +2340,19 @@ def fetch_official_lyrics(
                             ne_ar_lvl,
                         )
                     # Re-evaluate duet upgrade right here in case YRC above populated untagged best_lines!
+                    ne_src_name = f"NetEase ({s.get('name') or ''})"
+                    ne_is_live_src = _source_is_live_recording(ne_src_name)
+                    best_is_live_src = _source_is_live_recording(best_source)
+                    ne_raw_corrupt_cnt = (lrc or "").count("\ufffc") + (lrc or "").count("\ufffd")
                     can_upgrade_duet_now = (sc >= best_score - 0.15) and bool(best_lines) and (_pool_duet_tag_count(best_lines) < 2)
                     prefer_cleaner_tie = (
                         (lrc_eff_sc >= best_score - 0.02)
                         and bool(best_lines)
+                        and (not (ne_is_live_src and not best_is_live_src))
                         and (
                             _unbalanced_paren_count(best_lines) > _unbalanced_paren_count(ne_clean_lines)
                             or (best_censor_cnt >= 2 and lrc_censor_cnt == 0)
+                            or (best_raw_corrupt_cnt > 0 and ne_raw_corrupt_cnt == 0)
                         )
                     )
                     prefer_duet_upgrade = (
@@ -2346,9 +2366,12 @@ def fetch_official_lyrics(
                     lrc_would_lose_duet_tags = (not lrc_has_duet_tags) and (_pool_duet_tag_count(best_lines) >= 2)
                     lrc_would_censor = (lrc_censor_cnt >= 2) and bool(best_lines) and (best_censor_cnt == 0)
                     lrc_would_truncate = bool(best_lines) and _cand_truncates_same_song(best_lines, ne_clean_lines)
+                    # Studio-Canon Invariant: NEVER "upgrade" clean studio lyrics into a foreign-concert '(Live)' DB track
+                    # whose extra lines are another concert's MC banter / crowd talk!
                     prefer_complete_upgrade = (
                         (sc >= best_score - 0.15)
                         and bool(best_lines)
+                        and (not (ne_is_live_src and not best_is_live_src))
                         and _cand_truncates_same_song(ne_clean_lines, best_lines)
                     )
                     if not lrc_would_lose_duet_tags and not lrc_would_truncate and not lrc_would_censor and (
@@ -2356,9 +2379,10 @@ def fetch_official_lyrics(
                     ):
                         best_score = max(best_score, lrc_eff_sc)
                         best_lines = ne_clean_lines
-                        best_source = f"NetEase ({s.get('name') or ''})"
+                        best_source = ne_src_name
                         best_artist_lvl = ne_ar_lvl
                         best_artist_matched = (ne_ar_lvl >= 0.99)
+                        best_raw_corrupt_cnt = ne_raw_corrupt_cnt
                         if parsed is not None and not is_live_or_alt and dur_ok and (
                             not best_synced_is_yrc or prefer_duet_upgrade or (best_censor_cnt >= 2 and lrc_censor_cnt == 0)
                         ):
@@ -2560,8 +2584,11 @@ def fetch_official_lyrics(
     #    30-line lyric sheet (omitting repeated final choruses) to outscore a complete 45-line sheet of the EXACT
     #    SAME SONG already recorded in `candidate_pools`, upgrade `best_lines` to the complete sheet!
     if best_lines and candidate_pools:
+        best_is_live_s4 = _source_is_live_recording(best_source)
         for cp in sorted(candidate_pools, key=lambda x: x["score"], reverse=True):
             if cp["score"] < 0.90:
+                continue
+            if _source_is_live_recording(cp.get("source", "")) and not best_is_live_s4:
                 continue
             c_lns = cp["lines"]
             if _cand_truncates_same_song(c_lns, best_lines):
@@ -4280,125 +4307,156 @@ def _select_monotonic_run_anchors(run_items: list[dict], pool_lines: list[str]) 
     if not run_items or not pool_lines:
         return [run_items] if run_items else []
 
-    # Speaker-tag-invariant position map: lines differing only by a speaker prefix (e.g. '勉強得168.5' vs
-    # 'MC： 勉強得168.5') are the EXACT SAME sung lyric and MUST expose all occurrences to monotonic DP!
+    # Speaker-tag-invariant + near-identical refrain position map:
+    # 1) Lines differing only by a speaker prefix (e.g. '勉強得168.5' vs 'MC： 勉強得168.5') are identical.
+    # 2) Refrain/Pre-Chorus 2 variants differing only by a tiny vocal ornament (e.g. 'Woo 放任無奈 淹沒塵埃' vs
+    #    '放任無奈 淹沒塵埃', '所有一切你需要的愛' vs '所有一切你要的愛', sim >= 0.82) MUST ALSO expose each other's
+    #    pool positions to Viterbi DP so Pre-Chorus 2 advances monotonically instead of falsely restarting at Verse 1!
+    pool_norms: list[str] = []
     norm_pos: dict[str, list[int]] = {}
     for idx, txt in enumerate(pool_lines):
         nk = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", txt))
+        pool_norms.append(nk)
         if nk:
             norm_pos.setdefault(nk, []).append(idx)
 
+    fuzzy_pos_cache: dict[str, list[int]] = {}
     cands_per_item: list[list[int]] = []
     for item in run_items:
         nk = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", item["text"]))
-        cands_per_item.append(norm_pos.get(nk, []) if nk else [])
+        if not nk:
+            cands_per_item.append([])
+            continue
+        if nk not in fuzzy_pos_cache:
+            pos_list = list(norm_pos.get(nk, []))
+            if len(nk) >= 5:
+                pos_set = set(pos_list)
+                for idx_p, p_nk in enumerate(pool_norms):
+                    if idx_p in pos_set or not p_nk or len(p_nk) < 5:
+                        continue
+                    if min(len(nk), len(p_nk)) / max(len(nk), len(p_nk)) < 0.72:
+                        continue
+                    if _lyric_similarity(nk, p_nk) >= 0.82:
+                        pos_list.append(idx_p)
+                        pos_set.add(idx_p)
+                pos_list.sort()
+            fuzzy_pos_cache[nk] = pos_list
+        cands_per_item.append(fuzzy_pos_cache[nk])
 
-    def _dp_longest_monotonic(item_indices: list[int]) -> list[tuple[int, int]]:
-        nodes: list[tuple[int, int, float]] = []
-        for ii in item_indices:
-            sim_w = 1.0 + max(0.0, float(run_items[ii].get("sim") or 0.0))
-            for pos in cands_per_item[ii]:
-                nodes.append((ii, pos, sim_w))
-        if not nodes:
-            return []
-        m = len(nodes)
-        dp = [nd[2] for nd in nodes]
-        parent = [-1] * m
-        for j in range(m):
-            ij, pj, wj = nodes[j]
-            best_val = wj
-            best_p = -1
-            for i in range(j):
-                ii, pi, _ = nodes[i]
-                if ii < ij and pi < pj:
-                    diff = pj - pi
-                    # Gentle smoothness tie-breaker favors consecutive lyric progression over wild skips
-                    trans = 0.18 if diff <= 6 else (0.06 if diff <= 16 else 0.0)
-                    cand_v = dp[i] + wj + trans
-                    if cand_v > best_val:
-                        best_val = cand_v
-                        best_p = i
-            dp[j] = best_val
-            parent[j] = best_p
-        best_end = max(range(m), key=lambda k: dp[k])
-        chain: list[tuple[int, int]] = []
-        cur = best_end
-        while cur != -1:
-            chain.append((nodes[cur][0], nodes[cur][1]))
-            cur = parent[cur]
-        chain.reverse()
-        return chain
+    # Empirical song singing pace (sec/syllable) + O(1) prefix-sum syllable table for tempo-grounded encore splitting
+    pace_samples: list[float] = []
+    for it_p in run_items:
+        dur_p = float(it_p.get("end", 0.0)) - float(it_p.get("start", 0.0))
+        syl_p = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", it_p.get("text", "")))
+        if syl_p >= 4.0 and 0.08 <= (dur_p / syl_p) <= 1.20:
+            pace_samples.append(dur_p / syl_p)
+    song_sec_per_syl = float(np.median(pace_samples)) if len(pace_samples) >= 4 else 0.25
+
+    pool_syl_prefix: list[float] = [0.0]
+    for pl_ln in pool_lines:
+        pool_syl_prefix.append(pool_syl_prefix[-1] + max(1.0, estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", pl_ln))))
+
+    def _is_tempo_inconsistent_repeat_transition(ii: int, pi: int, ij: int, pj: int) -> bool:
+        """Two-sided temporal consistency for transitions targeting a recurring chorus/hook line
+        (`len(cands_per_item[ij]) >= 2`):
+        1. Impossibly fast: jumping >=4 skipped lines (>=20 syl) in far less time than this song's tempo
+           proves a repeated chorus/encore restarted rather than skipping an unsung verse/pre-chorus.
+        2. Impossibly slow: jumping >45s (and >2.5x expected skipped-line duration + 25s) to a recurring line
+           proves a later encore started rather than continuing the same chorus across a 2-minute gap!
+        """
+        if len(cands_per_item[ij]) < 2:
+            return False
+        diff_s = pj - pi
+        skipped_syl = pool_syl_prefix[pj] - pool_syl_prefix[pi + 1]
+        dt_s = max(0.0, float(run_items[ij]["start"]) - float(run_items[ii]["end"]))
+        if diff_s >= 4 and skipped_syl >= 20.0 and dt_s < max(3.0, 0.60 * skipped_syl * song_sec_per_syl):
+            return True
+        if (ij - ii) >= 2 and dt_s > max(45.0, 2.5 * skipped_syl * song_sec_per_syl + 25.0):
+            return True
+        return False
 
     all_idxs = [i for i in range(len(run_items)) if cands_per_item[i]]
     if not all_idxs:
         return []
 
-    primary_chain = _dp_longest_monotonic(all_idxs)
-    if not primary_chain:
+    # Globally-optimal Viterbi Multi-Run DP:
+    # Simultaneously aligns the main song AND every genuine live encore / mid-song repeated chorus in O(M^2):
+    # - Forward transition (pi < pj, tempo-consistent): stays in the same monotonic run with smoothness reward.
+    # - Restart transition (pi >= pj, or tempo-impossible chorus jump): starts a new run at fixed cost RESTART_COST=3.0.
+    # Because every single-line outlier has max reward 2.0 < 3.0, isolated out-of-order ASR blips (e.g. spoken MC
+    # intro mentioning the song title, or Verse-1 mismatch to Outro) can NEVER pay for a restart and are pruned
+    # automatically, while every genuine >=2-anchor encore/reprise (>=3.6 reward) is globally preserved WITHOUT
+    # sacrificing earlier sections (like Final Bridge/Outro) to greedily chase a later encore!
+    RESTART_COST = 3.0
+    nodes: list[tuple[int, int, float]] = []
+    for ii in all_idxs:
+        sim_w = 1.0 + max(0.0, float(run_items[ii].get("sim") or 0.0))
+        for pos in cands_per_item[ii]:
+            nodes.append((ii, pos, sim_w))
+    if not nodes:
         return []
 
-    used_items = {ii for ii, _ in primary_chain}
-    sub_runs: list[list[dict]] = [
-        [{**run_items[ii], "_idx": pos} for ii, pos in primary_chain]
-    ]
+    m = len(nodes)
+    dp = [nd[2] for nd in nodes]
+    parent = [-1] * m
+    is_restart_edge = [False] * m
 
-    # Iteratively preserve ALL genuine live encore / mid-song repeated-chorus blocks (>= 3 monotonically advancing
-    # unused anchors) while strictly enforcing 1D temporal disjointness: a secondary chain may NEVER interleave
-    # with an existing run's anchors (which would cause overlapping duplicate sections!). If it fits cleanly inside
-    # an unanchored temporal gap of an existing run, split that run around the gap so sub_runs stays strictly ordered.
-    unused = [i for i in all_idxs if i not in used_items]
-    if len(unused) >= 2:
-        gap_groups: list[list[int]] = []
-        for ui in unused:
-            if not gap_groups or (ui - gap_groups[-1][-1]) > 2:
-                gap_groups.append([ui])
+    for j in range(m):
+        ij, pj, wj = nodes[j]
+        best_val = wj
+        best_p = -1
+        best_rst = False
+        for i in range(j):
+            ii, pi, _ = nodes[i]
+            if ii >= ij:
+                continue
+            if pi < pj and not _is_tempo_inconsistent_repeat_transition(ii, pi, ij, pj):
+                diff = pj - pi
+                trans = 0.30 if diff == 1 else (0.18 if diff <= 3 else (0.08 if diff <= 6 else 0.0))
+                cand_v = dp[i] + wj + trans
+                cand_rst = False
             else:
-                gap_groups[-1].append(ui)
-        for grp in gap_groups:
-            if len(grp) < 2:
-                continue
-            repeat_chain = _dp_longest_monotonic(grp)
-            if len(repeat_chain) < 2:
-                continue
-            cand_run = [{**run_items[ii], "_idx": pos} for ii, pos in repeat_chain]
-            r_s = float(cand_run[0]["start"])
-            r_e = float(cand_run[-1]["end"])
-            # For 2-anchor repeated hooks/outros, require a substantial >=3.0s singing span to avoid stray 1s blips!
-            if len(repeat_chain) == 2 and (r_e - r_s) < 3.0:
-                continue
-            # Verify strict temporal disjointness against every existing sub_run (allowing clean gap-splitting)
-            new_sub_runs: list[list[dict]] = []
-            can_insert = True
-            for sr in sub_runs:
-                sr_s = float(sr[0]["start"])
-                sr_e = float(sr[-1]["end"])
-                if r_e <= sr_s + 0.05 or r_s >= sr_e - 0.05:
-                    new_sub_runs.append(sr)
-                    continue
-                # Check if [r_s, r_e] fits strictly inside a single gap between consecutive anchors of sr
-                split_k = -1
-                for k_s in range(len(sr) - 1):
-                    if float(sr[k_s]["end"]) - 0.05 <= r_s and r_e <= float(sr[k_s + 1]["start"]) + 0.05:
-                        split_k = k_s
-                        break
-                if split_k >= 0:
-                    new_sub_runs.append(sr[: split_k + 1])
-                    new_sub_runs.append(sr[split_k + 1 :])
-                else:
-                    can_insert = False
-                    break
-            if can_insert:
-                new_sub_runs.append(cand_run)
-                sub_runs = new_sub_runs
+                cand_v = dp[i] + wj - RESTART_COST
+                cand_rst = True
+            if cand_v > best_val + 1e-9:
+                best_val = cand_v
+                best_p = i
+                best_rst = cand_rst
+        dp[j] = best_val
+        parent[j] = best_p
+        is_restart_edge[j] = best_rst
 
-    sub_runs.sort(key=lambda r: float(r[0]["start"]))
-    merged_runs: list[list[dict]] = []
-    for sr in sub_runs:
-        if merged_runs and int(merged_runs[-1][-1]["_idx"]) < int(sr[0]["_idx"]):
-            merged_runs[-1].extend(sr)
+    best_end = max(range(m), key=lambda k: dp[k])
+    rev_path: list[tuple[int, int, bool]] = []
+    cur = best_end
+    while cur != -1:
+        rev_path.append((nodes[cur][0], nodes[cur][1], is_restart_edge[cur]))
+        cur = parent[cur]
+    rev_path.reverse()
+
+    raw_runs: list[list[dict]] = []
+    for ii, pos, rst in rev_path:
+        entry = {**run_items[ii], "_idx": pos}
+        if not raw_runs or rst:
+            raw_runs.append([entry])
         else:
-            merged_runs.append(sr)
-    return merged_runs
+            raw_runs[-1].append(entry)
+
+    # Filter tiny non-primary restart fragments (1-anchor blips or <3.0s 2-anchor blips) while always keeping the primary run
+    if len(raw_runs) >= 2:
+        primary_i = max(range(len(raw_runs)), key=lambda k: len(raw_runs[k]))
+        kept_runs: list[list[dict]] = []
+        for ri, sr in enumerate(raw_runs):
+            if ri != primary_i:
+                if len(sr) < 2:
+                    continue
+                if len(sr) == 2 and (float(sr[-1]["end"]) - float(sr[0]["start"])) < 3.0:
+                    continue
+            kept_runs.append(sr)
+        if kept_runs:
+            raw_runs = kept_runs
+
+    return raw_runs
 
 
 def _prune_superseded_song_pools(
@@ -4792,13 +4850,15 @@ def _recover_missing_lines_between_anchors(
     cur_idx: int,
     nxt_idx: int,
     gap_act_fn,
+    song_sec_per_syl: float = 0.0,
 ) -> tuple[list[dict], Optional[float], Optional[float]]:
     """Syllable-rate-aware gap recovery between two consecutive monotonic anchors `cur` and `nxt`.
 
     Prevents fast rock/rap/cantopop choruses from silently dropping 1-3 sung lines when Whisper's loose
     segment boundaries bleed slightly across line edges (small `nxt.start - cur.end` even though the full
     span `[cur.start, nxt.end]` has ample active vocal duration for all `missing_n + 2` lines!), while STILL
-    skipping genuine live verse cuts (e.g. 12 skipped lines in 4 seconds).
+    skipping genuine live verse cuts (e.g. 6-12 skipped ballad lines in 5 seconds, calibrated to THIS song's
+    empirical singing tempo `song_sec_per_syl`!).
 
     Returns:
       (recovered_mid_lines, optional_updated_cur_end, optional_updated_nxt_start)
@@ -4812,14 +4872,22 @@ def _recover_missing_lines_between_anchors(
     mid_weights = [max(1.0, estimate_syllable_units(t)) for t in mid_lines]
     mid_syl = sum(mid_weights)
 
+    # Song-tempo-adaptive minimum syllable rate: fast rap stays at 0.072s/syl while slow ballads cannot
+    # hallucinate an entire skipped 6-line pre-chorus into a 6-12s chorus/interlude transition!
+    if song_sec_per_syl > 0.0:
+        min_syl_rate = max(0.085, 0.68 * song_sec_per_syl) if missing_n >= 4 else max(0.072, 0.45 * song_sec_per_syl)
+        min_act_rate = max(0.075, 0.62 * song_sec_per_syl) if missing_n >= 4 else max(0.065, 0.38 * song_sec_per_syl)
+    else:
+        min_syl_rate = 0.072
+        min_act_rate = 0.065
+
     # Case 1: Clean distinct gap between cur.end and nxt.start -> preserve anchor timestamps & fill inside gap
-    # Support fast rap (~13.9 syl/s = 0.072s/syl) while still rejecting genuine cut-verse collapses!
-    if (gap_e - gap_s) >= max(0.60, 0.45 * missing_n, 0.072 * mid_syl):
+    if (gap_e - gap_s) >= max(0.60, 0.45 * missing_n, min_syl_rate * mid_syl):
         act_sec, v_first, v_last = gap_act_fn(gap_s, gap_e)
-        if act_sec >= max(0.40, 0.065 * mid_syl):
+        if act_sec >= max(0.40, min_act_rate * mid_syl):
             span_s = max(gap_s, v_first)
             span_e = min(gap_e, max(span_s + 0.35, v_last))
-            if (span_e - span_s) >= max(0.50, 0.072 * mid_syl):
+            if (span_e - span_s) >= max(0.50, min_syl_rate * mid_syl):
                 out: list[dict] = []
                 acc = 0.0
                 for txt, wt in zip(mid_lines, mid_weights):
@@ -4830,7 +4898,7 @@ def _recover_missing_lines_between_anchors(
                 return out, None, None
 
     # Case 2: Touching/bleeding Whisper boundaries (small dead gap) -> test TOTAL span [cur.start, nxt.end]
-    # for all (missing_n + 2) lines using syllable-rate physics (>=0.12s/syl total & >=0.10s/syl active vocal)!
+    # for all (missing_n + 2) lines using song-adaptive syllable-rate physics!
     if missing_n <= 6:
         span_s_all = float(cur["start"])
         span_e_all = float(nxt["end"])
@@ -4838,9 +4906,11 @@ def _recover_missing_lines_between_anchors(
         all_weights = [max(1.0, estimate_syllable_units(t)) for t in all_lines]
         total_syl = sum(all_weights)
         total_span = span_e_all - span_s_all
-        if total_span >= max(1.2, 0.12 * total_syl):
+        min_all_rate = max(0.12, 0.52 * song_sec_per_syl) if song_sec_per_syl > 0.0 else 0.12
+        min_all_act = max(0.10, 0.44 * song_sec_per_syl) if song_sec_per_syl > 0.0 else 0.10
+        if total_span >= max(1.2, min_all_rate * total_syl):
             act_all, v_first_all, v_last_all = gap_act_fn(span_s_all, span_e_all)
-            if act_all >= max(0.8, 0.10 * total_syl):
+            if act_all >= max(0.8, min_all_act * total_syl):
                 eff_s = max(span_s_all, v_first_all) if (v_first_all - span_s_all) > 1.0 else span_s_all
                 eff_e = min(span_e_all, v_last_all) if (span_e_all - v_last_all) > 1.0 else span_e_all
                 if eff_e > eff_s + 0.8:
@@ -5260,13 +5330,19 @@ def _live_section_anchored_align(
 
         has_cjk_seg = bool(re.search(r"[\u4e00-\u9fff]", raw_t)) and not bool(re.search(r"[\u3040-\u30ff\uac00-\ud7af]", raw_t))
         txt = to_hk_traditional(raw_t) if (lang in ("zh", "yue") or has_cjk_seg) else raw_t
-        if not txt or HALLUCINATION_RE.search(txt) or ASR_STANDALONE_HALLUCINATION_RE.match(txt) or GARBAGE_CHARS_RE.search(txt):
+        if (
+            not txt
+            or HALLUCINATION_RE.search(txt)
+            or ASR_STANDALONE_HALLUCINATION_RE.match(txt)
+            or GARBAGE_CHARS_RE.search(txt)
+            or is_asr_repetition_loop(txt)
+        ):
             continue
         if not segment_has_vocal_energy(db_profile, step_sec, s_real, e_real):
             continue
         for sub in _split_long_asr_segment(s_real, e_real, txt, words_mapped, lang):
             sub_t = (sub.get("text") or "").strip()
-            if not sub_t or HALLUCINATION_RE.search(sub_t) or GARBAGE_CHARS_RE.search(sub_t):
+            if not sub_t or HALLUCINATION_RE.search(sub_t) or GARBAGE_CHARS_RE.search(sub_t) or is_asr_repetition_loop(sub_t):
                 continue
             if segment_has_vocal_energy(db_profile, step_sec, sub["start"], sub["end"]):
                 asr_segs.append({"start": sub["start"], "end": sub["end"], "text": sub_t})
@@ -5988,6 +6064,30 @@ def _live_section_anchored_align(
                 print(f"[Lyrics] Macro-boundary per-song full alignment succeeded ({len(macro_slices)} songs, {len(macro_out)} lines)!", flush=True)
                 return refine_alignment_with_acoustics(macro_out, db_profile, step_sec, total_sec_est, first_onset)
 
+    # Per-pool empirical singing pace (sec/syllable) & recurring-line map (chorus/hook detection without magic rules!)
+    pool_med_pace: dict[int, float] = {}
+    pool_line_freq: dict[int, dict[str, int]] = {}
+    for pi_m, pl_m in enumerate(song_pools):
+        f_cnt: dict[str, int] = {}
+        for ln_m in pl_m:
+            nk_m = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", ln_m))
+            if nk_m:
+                f_cnt[nk_m] = f_cnt.get(nk_m, 0) + 1
+        pool_line_freq[pi_m] = f_cnt
+        paces_m: list[float] = []
+        for r_m in song_runs:
+            if not r_m or r_m[0].get("_pool", -1) != pi_m:
+                continue
+            for it_m in r_m:
+                if float(it_m.get("sim") or 0.0) <= 0.0:
+                    continue
+                d_m = float(it_m["end"]) - float(it_m["start"])
+                s_m = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", it_m.get("text", "")))
+                if s_m >= 4.0 and 0.08 <= (d_m / s_m) <= 1.20:
+                    paces_m.append(d_m / s_m)
+        pool_med_pace[pi_m] = float(np.median(paces_m)) if len(paces_m) >= 4 else 0.28
+
+    seen_pools_before: set[int] = set()
     filled: list[dict] = []
     for r_i, run in enumerate(song_runs):
         pi = run[0]["_pool"]
@@ -5995,41 +6095,111 @@ def _live_section_anchored_align(
             filled.extend({k2: v2 for k2, v2 in it.items() if not k2.startswith("_")} for it in run)
             continue
         pl = song_pools[pi]
+        is_reprise_run = pi in seen_pools_before
+        seen_pools_before.add(pi)
+        med_pace = pool_med_pace.get(pi, 0.28)
+        l_freq = pool_line_freq.get(pi, {})
+
+        def _is_recurring_line(idx_q: int) -> bool:
+            if not (0 <= idx_q < len(pl)):
+                return False
+            nk_q = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", pl[idx_q]))
+            return bool(nk_q and l_freq.get(nk_q, 0) >= 2)
+
         prev_bound = (song_runs[r_i - 1][-1]["end"] + 0.5) if r_i > 0 else first_onset
+        if filled:
+            prev_bound = max(prev_bound, float(filled[-1]["end"]) + 0.12)
         next_bound = (song_runs[r_i + 1][0]["start"] - 0.5) if (r_i + 1 < len(song_runs)) else total_sec_est
 
-        # 1) Leading lines recovery (0 .. first_idx - 1) walking BACKWARD across contiguous singing
+        # 1) Leading lines recovery:
+        #    - First occurrence of song pool: recover 0 .. first_idx - 1 across tight contiguous singing (max 3.5s/5.5s gap)
+        #    - Reprise / Encore run: NEVER hallucinate Verse 1 from line 0! Walk backward strictly within contiguous
+        #      singing (max 2.0s silent gap) & recurring-chorus boundary, choosing the exact prefix k whose tempo-expected
+        #      duration matches the contiguous vocal span!
         run_work = [dict(it) for it in run]
         first_item = run_work[0]
         first_idx = first_item["_idx"]
         lead_recovered = False
         if first_idx > 0 and first_item["start"] - prev_bound >= 1.2 and (first_idx <= 2 or len(run_work) >= 3):
-            lead_n = first_idx
-            lead_weights = [max(1.0, estimate_syllable_units(pl[m_i])) for m_i in range(lead_n)]
-            lead_syl = sum(lead_weights)
-            max_lead_window = min(first_item["start"] - prev_bound, max(12.0, lead_n * 5.2))
-            win_s = max(prev_bound, first_item["start"] - max_lead_window)
-            act_sec, v_first, _ = _contiguous_vocal_span(
-                db_profile, step_sec, gap_thr, win_s, first_item["start"], direction="backward", max_silent_gap=8.0
-            )
-            if act_sec >= max(0.7, 0.08 * lead_syl):
-                span_s = max(prev_bound, v_first)
-                span_e = first_item["start"]
-                if (span_e - span_s) >= max(0.60, 0.095 * lead_syl) and not _is_unaccompanied_spoken_banter_cluster(
-                    [{"start": span_s, "end": span_e}], ref_sing_items, db_profile, db_inst_prof, step_sec
-                ):
-                    acc = 0.0
-                    for m_i, wt in enumerate(lead_weights):
-                        s_m = span_s + (span_e - span_s) * (acc / lead_syl)
-                        acc += wt
-                        e_m = span_s + (span_e - span_s) * (acc / lead_syl)
-                        filled.append({
-                            "start": round(s_m, 2),
-                            "end": round(max(s_m + 0.25, e_m), 2),
-                            "text": pl[m_i],
-                            "sim": 0.0,
-                        })
-                    lead_recovered = True
+            if is_reprise_run:
+                max_k_rep = min(8, first_idx)
+                first_is_rec = _is_recurring_line(first_idx)
+                cand_ks: list[tuple[int, list[int], list[float], float]] = []
+                for k_back in range(1, max_k_rep + 1):
+                    cand_i = first_idx - k_back
+                    if first_is_rec and not _is_recurring_line(cand_i):
+                        break
+                    idxs_k = list(range(cand_i, first_idx))
+                    wts_k = [max(1.0, estimate_syllable_units(pl[j_k])) for j_k in idxs_k]
+                    cand_ks.append((k_back, idxs_k, wts_k, sum(wts_k)))
+                if cand_ks:
+                    max_rep_win = min(first_item["start"] - prev_bound, max(8.0, cand_ks[-1][3] * med_pace * 1.45))
+                    win_s = max(prev_bound, first_item["start"] - max_rep_win)
+                    act_sec, v_first, _ = _contiguous_vocal_span(
+                        db_profile, step_sec, gap_thr, win_s, first_item["start"], direction="backward", max_silent_gap=2.0
+                    )
+                    avail_rep = first_item["start"] - max(prev_bound, v_first)
+                    if act_sec >= 0.7 and avail_rep >= 0.8:
+                        best_rep = None
+                        best_rep_err = float("inf")
+                        for k_back, idxs_k, wts_k, syl_k in cand_ks:
+                            exp_d = syl_k * med_pace
+                            if exp_d <= 0.1:
+                                continue
+                            ratio_d = avail_rep / exp_d
+                            if 0.60 <= ratio_d <= 1.65 and act_sec >= max(0.6, 0.42 * exp_d):
+                                err_d = abs(ratio_d - 1.0)
+                                if err_d < best_rep_err:
+                                    best_rep_err = err_d
+                                    best_rep = (idxs_k, wts_k, syl_k, exp_d)
+                        if best_rep is not None:
+                            idxs_k, wts_k, syl_k, exp_d = best_rep
+                            span_e = float(first_item["start"])
+                            span_s = max(prev_bound, v_first, span_e - exp_d * 1.35)
+                            if (span_e - span_s) >= max(0.60, 0.45 * exp_d) and not _is_unaccompanied_spoken_banter_cluster(
+                                [{"start": span_s, "end": span_e}], ref_sing_items, db_profile, db_inst_prof, step_sec
+                            ):
+                                acc = 0.0
+                                for idx_m, wt in zip(idxs_k, wts_k):
+                                    s_m = span_s + (span_e - span_s) * (acc / syl_k)
+                                    acc += wt
+                                    e_m = span_s + (span_e - span_s) * (acc / syl_k)
+                                    filled.append({
+                                        "start": round(s_m, 2),
+                                        "end": round(max(s_m + 0.25, e_m), 2),
+                                        "text": pl[idx_m],
+                                        "sim": 0.0,
+                                    })
+                                lead_recovered = True
+            else:
+                lead_n = first_idx
+                lead_weights = [max(1.0, estimate_syllable_units(pl[m_i])) for m_i in range(lead_n)]
+                lead_syl = sum(lead_weights)
+                max_lead_window = min(first_item["start"] - prev_bound, max(12.0, lead_n * 5.2))
+                win_s = max(prev_bound, first_item["start"] - max_lead_window)
+                lead_gap_lim = 3.5 if lead_n <= 2 else 5.5
+                act_sec, v_first, _ = _contiguous_vocal_span(
+                    db_profile, step_sec, gap_thr, win_s, first_item["start"], direction="backward", max_silent_gap=lead_gap_lim
+                )
+                min_lead_rate = max(0.095, 0.42 * med_pace) if lead_n >= 3 else 0.095
+                if act_sec >= max(0.7, 0.08 * lead_syl, 0.35 * med_pace * lead_syl if lead_n >= 3 else 0.0):
+                    span_s = max(prev_bound, v_first)
+                    span_e = first_item["start"]
+                    if (span_e - span_s) >= max(0.60, min_lead_rate * lead_syl) and not _is_unaccompanied_spoken_banter_cluster(
+                        [{"start": span_s, "end": span_e}], ref_sing_items, db_profile, db_inst_prof, step_sec
+                    ):
+                        acc = 0.0
+                        for m_i, wt in enumerate(lead_weights):
+                            s_m = span_s + (span_e - span_s) * (acc / lead_syl)
+                            acc += wt
+                            e_m = span_s + (span_e - span_s) * (acc / lead_syl)
+                            filled.append({
+                                "start": round(s_m, 2),
+                                "end": round(max(s_m + 0.25, e_m), 2),
+                                "text": pl[m_i],
+                                "sim": 0.0,
+                            })
+                        lead_recovered = True
 
         # Case 1B (ASR-Verified Anchor-Absorbed Leading Line): if Whisper merged pl[0..first_idx] into first_item!
         if (not lead_recovered) and 1 <= first_idx <= 2:
@@ -6078,7 +6248,7 @@ def _live_section_anchored_align(
                 nxt = run_work[k + 1]
                 cur_idx, nxt_idx = cur["_idx"], nxt["_idx"]
                 mid_rec, new_cur_end, new_nxt_start = _recover_missing_lines_between_anchors(
-                    cur, nxt, pl, cur_idx, nxt_idx, _active_vocal_span
+                    cur, nxt, pl, cur_idx, nxt_idx, _active_vocal_span, song_sec_per_syl=med_pace
                 )
                 if mid_rec:
                     if new_cur_end is not None:
@@ -6090,38 +6260,111 @@ def _live_section_anchored_align(
                         nxt["sim"] = 0.0
                     filled.extend(mid_rec)
 
-        # 3) Trailing lines recovery (last_idx + 1 .. len(pl) - 1) walking FORWARD across contiguous singing
+        # 3) Trailing lines recovery:
+        #    - First occurrence: recover last_idx + 1 .. len(pl) - 1 across contiguous singing (tempo-validated)
+        #    - Reprise / Encore run: NEVER recover the entire rest of the song! Cap strictly within contiguous
+        #      singing (max 2.0s silent gap), recurring-chorus boundary, and tempo-expected span (preserving room
+        #      for the next encore's lead-in when another reprise of the same pool immediately follows!).
         last_item = run_work[-1]
         last_idx = last_item["_idx"]
         trail_n_chk = (len(pl) - 1 - last_idx) if 0 <= last_idx < len(pl) - 1 else 0
         trail_recovered = False
         if trail_n_chk > 0 and next_bound - last_item["end"] >= 1.2 and (trail_n_chk <= 2 or len(run_work) >= 3):
-            trail_n = trail_n_chk
-            trail_weights = [max(1.0, estimate_syllable_units(pl[last_idx + 1 + m_i])) for m_i in range(trail_n)]
-            trail_syl = sum(trail_weights)
-            max_trail_window = min(next_bound - last_item["end"], max(12.0, trail_n * 5.2))
-            win_e = min(next_bound, last_item["end"] + max_trail_window)
-            act_sec, _, v_last = _contiguous_vocal_span(
-                db_profile, step_sec, gap_thr, last_item["end"], win_e, direction="forward", max_silent_gap=8.0
-            )
-            if act_sec >= max(0.7, 0.08 * trail_syl):
-                span_s = last_item["end"]
-                span_e = min(next_bound, v_last)
-                if (span_e - span_s) >= max(0.60, 0.095 * trail_syl) and not _is_unaccompanied_spoken_banter_cluster(
-                    [{"start": span_s, "end": span_e}], ref_sing_items, db_profile, db_inst_prof, step_sec
-                ):
-                    acc = 0.0
-                    for m_i, wt in enumerate(trail_weights):
-                        s_m = span_s + (span_e - span_s) * (acc / trail_syl)
-                        acc += wt
-                        e_m = span_s + (span_e - span_s) * (acc / trail_syl)
-                        filled.append({
-                            "start": round(s_m, 2),
-                            "end": round(max(s_m + 0.25, e_m), 2),
-                            "text": pl[last_idx + 1 + m_i],
-                            "sim": 0.0,
-                        })
-                    trail_recovered = True
+            if is_reprise_run:
+                max_k_tr = min(4, trail_n_chk)
+                last_is_rec = _is_recurring_line(last_idx)
+                cand_trs: list[tuple[int, list[int], list[float], float]] = []
+                for k_fwd in range(1, max_k_tr + 1):
+                    cand_i = last_idx + k_fwd
+                    if last_is_rec and not _is_recurring_line(cand_i):
+                        break
+                    idxs_k = list(range(last_idx + 1, cand_i + 1))
+                    wts_k = [max(1.0, estimate_syllable_units(pl[j_k])) for j_k in idxs_k]
+                    cand_trs.append((k_fwd, idxs_k, wts_k, sum(wts_k)))
+                if cand_trs:
+                    # If the very next run is another reprise of the same song starting mid-chorus, reserve
+                    # proportional room for its missing chorus lead-in so trailing recovery never steals it!
+                    eff_next_b = next_bound
+                    if r_i + 1 < len(song_runs) and song_runs[r_i + 1][0].get("_pool", -1) == pi:
+                        nxt_first_idx = int(song_runs[r_i + 1][0].get("_idx", 0))
+                        nxt_lead_syl = 0.0
+                        if nxt_first_idx > 0 and _is_recurring_line(nxt_first_idx):
+                            j_nl = nxt_first_idx - 1
+                            while j_nl >= 0 and _is_recurring_line(j_nl) and (nxt_first_idx - j_nl) <= 4:
+                                nxt_lead_syl += max(1.0, estimate_syllable_units(pl[j_nl]))
+                                j_nl -= 1
+                        if nxt_lead_syl > 0.0:
+                            gap_tot = max(0.0, float(song_runs[r_i + 1][0]["start"]) - float(last_item["end"]))
+                            tr_syl_est = cand_trs[-1][3]
+                            share = tr_syl_est / max(1.0, tr_syl_est + nxt_lead_syl)
+                            eff_next_b = min(next_bound, float(last_item["end"]) + max(0.8, gap_tot * share))
+                    max_tr_win = min(eff_next_b - last_item["end"], max(6.0, cand_trs[-1][3] * med_pace * 1.35))
+                    win_e = min(eff_next_b, last_item["end"] + max_tr_win)
+                    act_sec, _, v_last = _contiguous_vocal_span(
+                        db_profile, step_sec, gap_thr, last_item["end"], win_e, direction="forward", max_silent_gap=2.0
+                    )
+                    avail_tr = min(eff_next_b, v_last) - float(last_item["end"])
+                    if act_sec >= 0.7 and avail_tr >= 0.8:
+                        best_tr = None
+                        best_tr_err = float("inf")
+                        for k_fwd, idxs_k, wts_k, syl_k in cand_trs:
+                            exp_d = syl_k * med_pace
+                            if exp_d <= 0.1:
+                                continue
+                            ratio_d = avail_tr / exp_d
+                            if 0.55 <= ratio_d <= 1.65 and act_sec >= max(0.6, 0.42 * exp_d):
+                                err_d = abs(ratio_d - 1.0)
+                                if err_d < best_tr_err:
+                                    best_tr_err = err_d
+                                    best_tr = (idxs_k, wts_k, syl_k, exp_d)
+                        if best_tr is not None:
+                            idxs_k, wts_k, syl_k, exp_d = best_tr
+                            span_s = float(last_item["end"])
+                            span_e = min(eff_next_b, v_last, span_s + exp_d * 1.30)
+                            if (span_e - span_s) >= max(0.60, 0.42 * exp_d) and not _is_unaccompanied_spoken_banter_cluster(
+                                [{"start": span_s, "end": span_e}], ref_sing_items, db_profile, db_inst_prof, step_sec
+                            ):
+                                acc = 0.0
+                                for idx_m, wt in zip(idxs_k, wts_k):
+                                    s_m = span_s + (span_e - span_s) * (acc / syl_k)
+                                    acc += wt
+                                    e_m = span_s + (span_e - span_s) * (acc / syl_k)
+                                    filled.append({
+                                        "start": round(s_m, 2),
+                                        "end": round(max(s_m + 0.25, e_m), 2),
+                                        "text": pl[idx_m],
+                                        "sim": 0.0,
+                                    })
+                                trail_recovered = True
+            else:
+                trail_n = trail_n_chk
+                trail_weights = [max(1.0, estimate_syllable_units(pl[last_idx + 1 + m_i])) for m_i in range(trail_n)]
+                trail_syl = sum(trail_weights)
+                max_trail_window = min(next_bound - last_item["end"], max(12.0, trail_n * 5.2))
+                win_e = min(next_bound, last_item["end"] + max_trail_window)
+                trail_gap_lim = 3.5 if (trail_n <= 2 or (r_i + 1 < len(song_runs) and song_runs[r_i + 1][0].get("_pool", -1) == pi)) else 6.0
+                act_sec, _, v_last = _contiguous_vocal_span(
+                    db_profile, step_sec, gap_thr, last_item["end"], win_e, direction="forward", max_silent_gap=trail_gap_lim
+                )
+                min_tr_rate = max(0.095, 0.42 * med_pace) if trail_n >= 3 else 0.095
+                if act_sec >= max(0.7, 0.08 * trail_syl, 0.35 * med_pace * trail_syl if trail_n >= 3 else 0.0):
+                    span_s = last_item["end"]
+                    span_e = min(next_bound, v_last)
+                    if (span_e - span_s) >= max(0.60, min_tr_rate * trail_syl) and not _is_unaccompanied_spoken_banter_cluster(
+                        [{"start": span_s, "end": span_e}], ref_sing_items, db_profile, db_inst_prof, step_sec
+                    ):
+                        acc = 0.0
+                        for m_i, wt in enumerate(trail_weights):
+                            s_m = span_s + (span_e - span_s) * (acc / trail_syl)
+                            acc += wt
+                            e_m = span_s + (span_e - span_s) * (acc / trail_syl)
+                            filled.append({
+                                "start": round(s_m, 2),
+                                "end": round(max(s_m + 0.25, e_m), 2),
+                                "text": pl[last_idx + 1 + m_i],
+                                "sim": 0.0,
+                            })
+                        trail_recovered = True
 
         # Case 3B (ASR-Verified Anchor-Absorbed Trailing Line): if Whisper merged pl[last_idx..end] into last_item!
         if (not trail_recovered) and 1 <= trail_n_chk <= 2 and filled:
@@ -6822,6 +7065,9 @@ def _local_vocal_tail_offset(
     """
     if limit_e <= s + 0.06:
         return max(s + 0.04, limit_e)
+    # Human-lung sustained-syllable ceiling (6.5s): prevents continuous concert crowd sing-alongs / reverb tails
+    # from stretching a single final syllable across 15-20 seconds!
+    limit_e = min(limit_e, s + 6.5)
     n_db = len(db20)
     if n_db == 0:
         return min(limit_e, s + 0.35)
@@ -8291,10 +8537,10 @@ def refine_lines_with_ctc(
                 left_pad = 0.25 if prev_is_backing else 2.0
                 right_pad = 0.25 if nxt_is_backing else 2.5
                 b_s = max(prev_e, float(lines[blk[0]]["start"]) - left_pad)
-                # Active-phrase head walk: if a late LRC/YRC scaffold placed b_s mid-phrase inside active vocals,
-                # walk backward across that contiguous vocal island (up to 3.5s, bounded by prev_e) so CTC
-                # receives the unbroken opening syllables!
-                if (not prev_is_backing) and b_s > prev_e + 0.05 and len(db20) > 0:
+                # Active-phrase head walk: ONLY for pre-timed LRC/CC scaffolds (`require_all_windows=True`) where a
+                # late human/LRC block boundary can sit mid-phrase! For Whisper-anchored Stage-1 scaffolds, walking
+                # 5.5s backward pulls lyrics prematurely into preceding wordless live vocalizing ('oh-oh / woo~~~')!
+                if require_all_windows and (not prev_is_backing) and b_s > prev_e + 0.05 and len(db20) > 0:
                     f_cur = min(len(db20) - 1, int(b_s / 0.02))
                     if db20[f_cur] > global_thr:
                         f_lim = max(0, int(max(prev_e, b_s - 3.5) / 0.02))
@@ -8340,6 +8586,7 @@ def refine_lines_with_ctc(
                         and (
                             (ctc_core_span > orig_dur * 2.0 and (ctc_core_span / max(1.0, n_syl - 1.0)) > 0.52)
                             or ctc_total_dur > max(9.5, orig_dur * 2.4)
+                            or ctc_core_span > max(9.0, 1.35 * n_syl + 2.5)
                         )
                     )
                     if exploded:
@@ -11016,6 +11263,7 @@ from lyrics_text import (
     INLINE_SPEAKER_TAG_RE,
     LEGAL_BOILERPLATE_RE,
     LIVE_KEYWORDS_RE,
+    LIVE_RECORDING_TAG_RE,
     LONG_ONLY_MASHUP_KEYWORDS_RE,
     MASHUP_KEYWORDS_RE,
     PARODY_OR_ALT_LANG_RE,

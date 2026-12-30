@@ -6005,6 +6005,144 @@ def test_lyrics_watchdog_compute_lock_and_order_independent_isolation() -> None:
     print("[PASS] Lyrics watchdog, shared GPU compute lock, and order-independent Qwen3 isolation")
 
 
+def test_live_concert_studio_canon_and_multi_encore_invariants() -> None:
+    """Lock in first-principles Live-Concert Studio-Canon, Multi-Encore Splitting, Tempo-Adaptive Gap Recovery,
+    and Sustained-Note Explosion Ceiling invariants (eliminates foreign-concert banter & encore verse hallucination!).
+    """
+    import numpy as np
+    import lyrics_worker as lw
+
+    # 1) Studio-Canon Invariant on live concert videos: clean studio track (228s) MUST strictly outscore
+    #    a different concert's '(Live)' DB track (370s) even when the live YouTube video is 371s long!
+    yt_live = "林俊傑 JJ Lin - 《一千年以後》A Thousand Years Later - JJ20 太原站現場版 Live in Taiyuan"
+    sc_studio = lw._track_matches_title("一千年以后", "林俊杰", yt_live, cand_dur=228.0, yt_dur=371.0)
+    sc_live_db = lw._track_matches_title("一千年以后 (Live)", "林俊杰", yt_live, cand_dur=370.0, yt_dur=371.0)
+    assert sc_studio > sc_live_db + 0.15, f"Studio canon ({sc_studio:.3f}) must beat foreign live DB ({sc_live_db:.3f})!"
+    # Studio YouTube videos STILL apply duration proximity bonus/penalty cleanly
+    sc_st_match = lw._track_matches_title("一千年以后", "林俊杰", "林俊傑 - 一千年以後 Official MV", cand_dur=228.0, yt_dur=230.0)
+    sc_st_far = lw._track_matches_title("一千年以后", "林俊杰", "林俊傑 - 一千年以後 Official MV", cand_dur=320.0, yt_dur=230.0)
+    assert sc_st_match > sc_st_far + 0.30, f"Studio duration proximity broken: {sc_st_match} vs {sc_st_far}"
+    # Unicode object replacement / replacement chars ('\ufffc' / '\ufffd') stripped cleanly
+    assert lw._clean_inline_lyric_markup("放任無奈 淹沒\ufffc塵埃\ufffd") == "放任無奈 淹沒塵埃"
+    # Whisper wordless-vocalizing stutter loops ('W u-u-u-u-u-u-u-u-u-') rejected without touching normal hooks!
+    assert lw.is_asr_repetition_loop("W u-u-u-u-u-u-u-u-u-u-u-u-u-") is True
+    assert lw.is_asr_repetition_loop("u-u-u-u-u-u-u-u-u-u-u-u-u-u-") is True
+    assert lw.is_asr_repetition_loop("la la la") is False
+    assert lw.is_asr_repetition_loop("oh yeah yeah oh") is False
+
+    # 2) Iterative Multi-Encore Extraction + Tempo-Impossible Repeat-Skip Guard:
+    #    3 consecutive audience encore choruses after a main performance MUST split into 4 clean disjoint runs
+    #    without jumping across unsung Pre-Chorus 2 or dropping Encore #3!
+    pool = [
+        "心跳亂了節奏", "夢也不自由", "愛是個絕對承諾不說", "撐到一千年以後",
+        "放任無奈淹沒塵埃", "我在廢墟之中守著你走來", "我的淚光承載不了", "所有一切你要的愛",
+        # Chorus 1 (idx 8..13)
+        "因為在一千年以後", "世界早已沒有我", "無法深情挽著你的手", "淺吻著你額頭", "別等到一千年以後", "所有人都遺忘了我",
+        # Pre-Chorus 2 (idx 14..18 — NOT sung in encore!)
+        "放任無奈淹沒塵埃二", "我在廢墟之中守著你走來二", "我的淚光承載不了二", "所有一切你需要的愛二", "間奏過渡句二",
+        # Chorus 2 (idx 19..24)
+        "因為在一千年以後", "世界早已沒有我", "無法深情挽著你的手", "淺吻著你額頭", "別等到一千年以後", "所有人都遺忘了我",
+        # Outro (idx 25)
+        "纏繞千年的寂寞尾聲",
+    ]
+    run_items = [
+        # Main performance (slow ballad ~0.40s/syl)
+        {"start": 50.0, "end": 53.0, "text": pool[0], "sim": 0.9},
+        {"start": 54.0, "end": 57.0, "text": pool[1], "sim": 0.9},
+        {"start": 84.0, "end": 88.0, "text": pool[8], "sim": 0.9},
+        {"start": 89.0, "end": 92.0, "text": pool[9], "sim": 0.9},
+        {"start": 140.0, "end": 144.0, "text": pool[14], "sim": 0.9},
+        {"start": 157.0, "end": 161.0, "text": pool[19], "sim": 0.9},
+        {"start": 162.0, "end": 165.0, "text": pool[20], "sim": 0.9},
+        {"start": 240.0, "end": 245.0, "text": pool[25], "sim": 0.9},
+        # Encore Chorus #1 (295..309s)
+        {"start": 295.0, "end": 299.0, "text": pool[11], "sim": 0.85},
+        {"start": 300.0, "end": 304.0, "text": pool[12], "sim": 0.85},
+        {"start": 305.0, "end": 309.0, "text": pool[13], "sim": 0.85},
+        # Encore Chorus #2 (315..339s — only 6s after Encore #1, cannot contain 5-line Pre-Chorus 2!)
+        {"start": 315.0, "end": 318.5, "text": pool[9], "sim": 0.85},
+        {"start": 319.5, "end": 323.5, "text": pool[10], "sim": 0.85},
+        {"start": 324.5, "end": 327.5, "text": pool[11], "sim": 0.85},
+        {"start": 328.0, "end": 332.0, "text": pool[12], "sim": 0.85},
+        {"start": 333.0, "end": 337.0, "text": pool[13], "sim": 0.85},
+        # Encore Chorus #3 (343..366s)
+        {"start": 343.0, "end": 346.5, "text": pool[8], "sim": 0.85},
+        {"start": 347.0, "end": 350.5, "text": pool[9], "sim": 0.85},
+        {"start": 351.5, "end": 355.0, "text": pool[10], "sim": 0.85},
+        {"start": 355.5, "end": 358.5, "text": pool[11], "sim": 0.85},
+        {"start": 359.0, "end": 362.5, "text": pool[12], "sim": 0.85},
+        {"start": 363.0, "end": 366.5, "text": pool[13], "sim": 0.85},
+    ]
+    sub_runs = lw._select_monotonic_run_anchors(run_items, pool)
+    assert len(sub_runs) == 4, f"Expected 4 disjoint runs (Main + 3 Encores), got {len(sub_runs)}: {[[x['_idx'] for x in r] for r in sub_runs]}"
+    assert [x["_idx"] for x in sub_runs[1]] == [11, 12, 13], f"Encore #1 wrong: {sub_runs[1]}"
+    assert [x["_idx"] for x in sub_runs[2]] == [9, 10, 11, 12, 13], f"Encore #2 wrong: {sub_runs[2]}"
+    assert [x["_idx"] for x in sub_runs[3]] == [8, 9, 10, 11, 12, 13], f"Encore #3 wrong: {sub_runs[3]}"
+
+    # 2B) Near-identical refrain variants (e.g. 'Woo 放任無奈 淹沒塵埃' vs '放任無奈 淹沒塵埃', '所有一切你需要的愛' vs
+    #     '所有一切你要的愛') MUST share candidate positions so Pre-Chorus 2 stays in 1 unbroken monotonic run!
+    var_pool = [
+        "心跳亂了節奏", "放任無奈 淹沒塵埃", "所有一切你要的愛", "因為在一千年以後", "能有誰解開纏繞千年的寂寞",
+        "Woo 放任無奈 淹沒塵埃", "所有一切你需要的愛", "因為在一千年以後", "能有誰解開纏繞千年的寂寞", "Ho 纏繞千年的寂寞",
+    ]
+    var_items = [
+        {"start": 50.0, "end": 53.0, "text": var_pool[0], "sim": 0.9},
+        {"start": 66.0, "end": 70.0, "text": var_pool[1], "sim": 0.9},
+        {"start": 80.0, "end": 83.0, "text": var_pool[2], "sim": 0.9},
+        {"start": 85.0, "end": 89.0, "text": var_pool[3], "sim": 0.9},
+        {"start": 113.0, "end": 120.0, "text": var_pool[4], "sim": 0.9},
+        # Pre-Chorus 2 sung slightly without 'Woo' -> matched to var_pool[1] & var_pool[2], MUST map to idx 5 & 6!
+        {"start": 139.0, "end": 143.0, "text": var_pool[1], "sim": 0.85},
+        {"start": 152.0, "end": 156.0, "text": var_pool[2], "sim": 0.85},
+        {"start": 157.0, "end": 161.0, "text": var_pool[3], "sim": 0.9},
+        {"start": 186.0, "end": 194.0, "text": var_pool[4], "sim": 0.9},
+        {"start": 246.0, "end": 251.0, "text": var_pool[9], "sim": 0.85},
+    ]
+    var_runs = lw._select_monotonic_run_anchors(var_items, var_pool)
+    assert len(var_runs) == 1 and [x["_idx"] for x in var_runs[0]] == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], (
+        f"Refrain variant caused false restart instead of monotonic progression: {[[x['_idx'] for x in r] for r in var_runs]}"
+    )
+
+    # 3) Song-Tempo-Adaptive Gap Recovery:
+    #    Slow ballad (0.40s/syl) MUST reject cramming 6 skipped Pre-Chorus lines (~50 syl) into a 6.5s gap,
+    #    while fast rap (0.11s/syl) STILL recovers 4 dense lines across 3.8s!
+    full_act = lambda s, e: (max(0.0, e - s), s, e)
+    bal_cur = {"start": 305.0, "end": 309.0, "text": pool[13], "sim": 0.85}
+    bal_nxt = {"start": 315.5, "end": 319.0, "text": pool[20], "sim": 0.85}
+    rec_skip, _, _ = lw._recover_missing_lines_between_anchors(bal_cur, bal_nxt, pool, 13, 20, full_act, song_sec_per_syl=0.40)
+    assert rec_skip == [], f"Slow ballad hallucinated 6 skipped lines into 6.5s gap: {rec_skip}"
+    # 2 genuinely sung ballad chorus lines (~15 syl) in 6.5s MUST still recover cleanly
+    bal_nxt2 = {"start": 315.5, "end": 319.0, "text": pool[11], "sim": 0.85}
+    rec_ok, _, _ = lw._recover_missing_lines_between_anchors(
+        {"start": 305.0, "end": 309.0, "text": pool[8], "sim": 0.85}, bal_nxt2, pool, 8, 11, full_act, song_sec_per_syl=0.40
+    )
+    assert len(rec_ok) == 2, f"Valid 2-line ballad gap failed to recover: {rec_ok}"
+    # Fast rap (0.11s/syl) recovers 4 lines (~34 syl) in 3.8s cleanly
+    rap_pool = ["快速饒舌第一句字多", "第二句節奏緊湊不停", "第三句連珠炮一樣快", "第四句韻腳緊密相連", "第五句收尾完美對齊", "第六句進入副歌段落"]
+    rec_rap, _, _ = lw._recover_missing_lines_between_anchors(
+        {"start": 10.0, "end": 10.9, "text": rap_pool[0], "sim": 0.9},
+        {"start": 14.8, "end": 15.7, "text": rap_pool[5], "sim": 0.9},
+        rap_pool, 0, 5, full_act, song_sec_per_syl=0.11,
+    )
+    assert len(rec_rap) == 4, f"Fast rap 4-line gap recovery broken: {rec_rap}"
+
+    # 4) Human-lung 6.5s sustained-word ceiling in _local_vocal_tail_offset (blocks 20s crowd-singalong explosion!)
+    db20_loud = np.full(2000, -14.0, dtype=np.float32)  # 40s continuous loud vocals/crowd
+    tail_e = lw._local_vocal_tail_offset(10.0, 35.0, db20_loud, -40.0)
+    assert tail_e <= 16.55, f"Sustained-word tail exploded past 6.5s lung ceiling: {tail_e}"
+
+    # 5) Structural contracts in lyrics_worker.py & separator.py post-upload publication
+    lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert "is_reprise_run = pi in seen_pools_before" in lw_src
+    assert "_source_is_live_recording" in lw_src
+    assert "if require_all_windows and (not prev_is_backing)" in lw_src
+    assert "ctc_core_span > max(9.0, 1.35 * n_syl + 2.5)" in lw_src
+    sep_src = (BACKEND / "separator.py").read_text(encoding="utf-8")
+    assert sep_src.count("self._mark_lyrics_published(") == 3, "All 3 GDrive lyrics upload paths must call _mark_lyrics_published AFTER upload succeeds!"
+
+    print("[PASS] Live-concert Studio-Canon, Multi-Encore Splitting, Tempo-Adaptive Gap & 6.5s Tail Ceiling invariants")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -6045,6 +6183,7 @@ def main() -> int:
     test_full_pipeline_p0_p1_structural_contracts()
     test_worker_heartbeat_checksum_cache_and_phase_watchdog()
     test_lyrics_watchdog_compute_lock_and_order_independent_isolation()
+    test_live_concert_studio_canon_and_multi_encore_invariants()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

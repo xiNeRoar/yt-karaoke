@@ -93,11 +93,17 @@ def is_foreign_script_asr_hallucination(text: str, song_lang: str = "") -> bool:
 
 def is_asr_repetition_loop(text: str) -> bool:
     """Language-agnostic N-gram repetition / runaway-decode loop detector for free-ASR chunk outputs
-    (catches Qwen3-ASR / FireRed2 infinite repetition loops on instrumental solos or heavy reverb without
-    rejecting natural 2-3x chorus hooks like 'la la la' or 'yeah yeah yeah').
+    (catches Whisper/Qwen3-ASR/FireRed2 infinite repetition loops & wordless-vocalizing stutters like
+    'u-u-u-u-u-u-u-u-u-' on instrumental solos or heavy reverb without rejecting natural 2-4x chorus hooks
+    like 'la la la', 'oh oh oh', or 'na na na na').
     """
     compact = re.sub(r"[\s，。！？、；：,.!?;:~～\-—]+", "", (text or "").lower())
     n = len(compact)
+    if n >= 8:
+        # Single-character runaway stutter (e.g. 'w u-u-u-u-u-u-u-u-u-' -> >=8 chars with >=75% one repeated char)
+        top_ch = max(compact.count(ch) for ch in set(compact))
+        if top_ch >= 7 and (top_ch / float(n)) >= 0.75:
+            return True
     if n < 24:
         return False
     # Check repeated substring periods of length 1..12 covering >= 70% of the chunk (and >= 6 repeats)
@@ -217,6 +223,12 @@ _SUNG_EXCL_RE = re.compile(
 
 VERSION_TAG_RE = re.compile(
     r"(\blive\b|\bremix\b|\bdj\b|\bcover\b|\binstrumental\b|\bkaraoke\b|\boff\s*vocal\b|\bacoustic\b|\bunplugged\b|伴奏|翻唱|[現现][場场]|演[唱会會])",
+    re.IGNORECASE,
+)
+
+
+LIVE_RECORDING_TAG_RE = re.compile(
+    r"(\blive\b|\bconcert\b|\btour\b|\bunplugged\b|演唱會|演唱会|音樂會|音乐会|現場|现场)",
     re.IGNORECASE,
 )
 
@@ -555,12 +567,15 @@ def _strip_unmatched_brackets_on_line(text: str) -> str:
 
 
 def _clean_inline_lyric_markup(text: str, strip_unmatched: bool = True) -> str:
-    """Strip HTML tags/entities ('<b>...</b>', '&#39;'), CC accessibility stage cues ('[MALE VOICE]', '[Applause]'),
-    music-note symbols ('♪'), unmatched orphan brackets, and '?'/'？'.
+    """Strip HTML tags/entities ('<b>...</b>', '&#39;'), Unicode replacement/object chars ('\ufffc'/'\ufffd'),
+    CC accessibility stage cues ('[MALE VOICE]', '[Applause]'), music-note symbols ('♪'),
+    unmatched orphan brackets, and '?'/'？'.
     """
     if not text:
         return ""
     s = html.unescape(str(text)) if ("&" in str(text) and ";" in str(text)) else str(text)
+    if "\ufffc" in s or "\ufffd" in s:
+        s = s.replace("\ufffc", "").replace("\ufffd", "")
     if "<" in s and ">" in s:
         s = _INLINE_HTML_TAG_RE.sub(" ", s)
     if any(b in s for b in "[【(（"):
