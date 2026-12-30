@@ -610,6 +610,8 @@ def _infer_untagged_duet_speakers_from_audio(
     lines: list[dict],
     audio_16k: Optional[np.ndarray] = None,
     title_hint: str = "",
+    yt_artist: str = "",
+    yt_channel: str = "",
 ) -> list[dict]:
     """First-principles acoustic speaker diarization for untagged duets & partially-tagged medleys:
     1) Section-aware: when a medley has some already-tagged songs AND untagged sections (>=8 lines, >=20s),
@@ -620,7 +622,7 @@ def _infer_untagged_duet_speakers_from_audio(
     """
     if not lines or len(lines) < 8 or audio_16k is None or len(audio_16k) < 16000 * 20:
         return lines
-    if not _is_collab_duet_title(title_hint):
+    if not _is_collab_duet_title(title_hint, yt_artist=yt_artist, yt_channel=yt_channel):
         return lines
 
     tagged_count = sum(1 for ln in lines if ln.get("speaker"))
@@ -643,7 +645,10 @@ def _infer_untagged_duet_speakers_from_audio(
             run_slice = out_partial[i_r:j_r]
             run_span = float(run_slice[-1]["end"]) - float(run_slice[0]["start"]) if run_slice else 0.0
             if len(run_slice) >= 8 and run_span >= 20.0:
-                diar_run = _infer_untagged_duet_speakers_from_audio(run_slice, audio_16k=audio_16k, title_hint=title_hint)
+                diar_run = _infer_untagged_duet_speakers_from_audio(
+                    run_slice, audio_16k=audio_16k, title_hint=title_hint,
+                    yt_artist=yt_artist, yt_channel=yt_channel,
+                )
                 if diar_run and len(diar_run) == len(run_slice):
                     for k_off, upd_ln in enumerate(diar_run):
                         if upd_ln.get("speaker"):

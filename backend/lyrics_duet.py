@@ -776,7 +776,7 @@ def _expand_and_align_duet_counterpoint(
                                 + _line_acoustic_objective(ws_b_raw, gm_b_seq_val, syl_b, loc_pace_i)
                             )
                             crush_improved = unparen_bayes_ok and (
-                                (active_pace < pace_thr)
+                                (active_pace < pace_thr and (is_paren_b or sim_obj >= seq_obj - 0.25))
                                 or is_tail_echo
                                 or (new_crushed < crushed_ab and sim_obj >= seq_obj - 0.15)
                                 or (sim_obj > seq_obj + 0.35)

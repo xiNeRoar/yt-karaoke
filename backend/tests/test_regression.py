@@ -6150,6 +6150,172 @@ def test_live_concert_studio_canon_and_multi_encore_invariants() -> None:
     print("[PASS] Live-concert Studio-Canon, Multi-Encore Splitting, Tempo-Adaptive Gap & 6.5s Tail Ceiling invariants")
 
 
+def test_first_principles_bandaid_eradication_invariants() -> None:
+    """Lock in all Wave 1 + Wave 2 first-principles structural invariants (zero band-aids, zero hardcoded blacklists,
+    corroborated cross-candidate consensus, audio-grounded F1 edition selection, Russian/Cyrillic survival,
+    YouTube CC edge-credit closure, >30s arbiter chunking, and post-CTC _ctc_conf synchronization).
+    """
+    import numpy as np
+    import lyrics_text as lt
+    import lyrics_worker as lw
+
+    lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
+    ld_src = (BACKEND / "lyrics_duet.py").read_text(encoding="utf-8")
+
+    # 1) Russian/Ukrainian Cyrillic survival + foreign-script hallucination guard (zero runtime GARBAGE_CHARS_RE calls!)
+    ru_words = [
+        {"start": 1.0, "end": 1.4, "word": "Привет"},
+        {"start": 1.4, "end": 1.8, "word": "как"},
+        {"start": 1.8, "end": 2.3, "word": "дела"},
+        {"start": 2.3, "end": 2.9, "word": "сегодня"},
+    ]
+    ru_lines = lw._split_aligned_words_to_ktv_lines(ru_words, is_cjk=False, first_onset=0.0, song_lang="ru")
+    assert len(ru_lines) == 1 and "Привет" in ru_lines[0]["text"], f"Russian lyrics wiped out: {ru_lines}"
+    en_filt = lw._split_aligned_words_to_ktv_lines(ru_words, is_cjk=False, first_onset=0.0, song_lang="en")
+    assert en_filt == [], f"Cyrillic hallucination leaked into English song: {en_filt}"
+    assert "GARBAGE_CHARS_RE.search" not in lw_src, "Legacy GARBAGE_CHARS_RE.search still present in lyrics_worker.py!"
+
+    # 2) YouTube CC edge credit-block closure BEFORE per-line CREDIT_LINE_RE drop + clean_lyric_lines & parse_yrc hygiene
+    cc_edge = [
+        {"start": 0.5, "end": 1.5, "text": "作詞：林夕", "words": []},
+        {"start": 1.6, "end": 2.5, "text": "特效顧問：王小明", "words": []},  # unseen credit role next to confirmed anchor!
+        {"start": 5.0, "end": 8.0, "text": "第一句真實歌詞", "words": []},
+        {"start": 9.0, "end": 12.0, "text": "第二句真實歌詞", "words": []},
+        {"start": 13.0, "end": 16.0, "text": "第三句真實歌詞", "words": []},
+        {"start": 17.0, "end": 20.0, "text": "第四句真實歌詞", "words": []},
+        {"start": 25.0, "end": 26.0, "text": "場務協力：張大衛", "words": []},  # unseen trailing credit role!
+        {"start": 26.1, "end": 27.0, "text": "作曲：陳輝陽", "words": []},
+    ]
+    san_cc = lt._sanitize_subtitle_lines(cc_edge)
+    assert san_cc is not None and [x["text"] for x in san_cc] == [
+        "第一句真實歌詞", "第二句真實歌詞", "第三句真實歌詞", "第四句真實歌詞"
+    ], f"CC edge credit-block closure failed: {san_cc}"
+    cl_hall = lt.clean_lyric_lines(["第一句歌詞", "訂閱按讚感謝觀看", "第二句歌詞"])
+    assert cl_hall == ["第一句歌詞", "第二句歌詞"], f"clean_lyric_lines leaked hallucination: {cl_hall}"
+    yrc_spk = (
+        "[1000,500](1000,500,0)女：\n"
+        "[2000,2000](2000,500,0)第(2500,500,0)一(3000,500,0)句(3500,500,0)歌\n"
+    )
+    parsed_y = lt.parse_yrc(yrc_spk)
+    assert len(parsed_y) == 1 and parsed_y[0]["text"].startswith("女："), f"parse_yrc did not fold standalone speaker: {parsed_y}"
+
+    # 3) Zero _HK_EXPLICIT_SLANG_RE blacklist + upgraded extract_lyrics_from_description (explicit header priority & EN->ZH split)
+    assert "_HK_EXPLICIT_SLANG_RE" not in lw_src, "Hardcoded _HK_EXPLICIT_SLANG_RE blacklist still exists!"
+    promo_plus_lyrics = (
+        "\n".join([f"這是一段非常長的新專輯宣傳故事介紹第{i}句希望大家支持我們的新作品" for i in range(14)])
+        + "\n\n歌詞：\n"
+        + "\n".join([f"真實副歌第{i}句唱進心底裡" for i in range(10)])
+        + "\n\nlisten.fm/new-single\n"
+    )
+    ext_prio = lt.extract_lyrics_from_description(promo_plus_lyrics)
+    assert len(ext_prio) == 10 and all("真實副歌" in x for x in ext_prio), f"Explicit [歌詞] header lost to promo essay: {ext_prio}"
+    en_zh_desc = (
+        "\n".join([f"Walking through the midnight rain line {i}" for i in range(10)])
+        + "\n\n"
+        + "\n".join([f"走在午夜雨中的第{i}句中文翻譯" for i in range(10)])
+    )
+    ext_en_zh = lt.extract_lyrics_from_description(en_zh_desc)
+    assert len(ext_en_zh) == 10 and all("Walking" in x for x in ext_en_zh), f"EN->ZH stacked translation not split: {ext_en_zh}"
+
+    # 4) Orthogonal NON_LIVE_VERSION_TAG_RE vs LIVE_RECORDING_TAG_RE & Gate 5 case-normalized speaker bug
+    sc_live_std = lw._track_matches_title("十年", "陳奕迅", "陳奕迅 - 十年 Live 演唱會", cand_dur=205.0, yt_dur=260.0)
+    sc_live_dj = lw._track_matches_title("十年 (DJ Remix)", "陳奕迅", "陳奕迅 - 十年 Live 演唱會", cand_dur=205.0, yt_dur=260.0)
+    assert sc_live_std > sc_live_dj + 0.30, f"DJ Remix escaped penalty on Live video: std={sc_live_std}, dj={sc_live_dj}"
+    db20_g5 = np.full(1000, -18.0, dtype=np.float32)
+    same_spk_lines = []
+    for k in range(4):
+        s0 = 1.0 + k * 4.0
+        same_spk_lines.append({"start": s0, "end": s0 + 1.5, "text": "M: 這是同一位男歌手唱的第一句", "words": lt._even_words_for_line("M: 這是同一位男歌手唱的第一句", s0, s0 + 1.5)})
+        same_spk_lines.append({"start": s0 + 1.6, "end": s0 + 2.8, "text": "(M: 這是同一位男歌手括號內和聲)", "words": lt._even_words_for_line("(M: 這是同一位男歌手括號內和聲)", s0 + 1.6, s0 + 2.8)})
+    _, g5_st = lw._yrc_passes_word_quality_gate(same_spk_lines, 0.0, db20_g5, -45.0)
+    assert g5_st["duets"] == 0, f"Uppercase M: + (M: ...) falsely counted as opposite-speaker duet: {g5_st}"
+
+    # 5) Corroborated Cross-Candidate Completeness: rejects single-source banter bloat, accepts repeated chorus / corroborated lines!
+    studio_base = [
+        "心跳亂了節奏", "夢也不自由", "愛是個絕對承諾不說", "撐到一千年以後",
+        "因為在一千年以後", "世界早已沒有我", "無法深情挽著你的手", "淺吻著你額頭",
+        "別等到一千年以後", "所有人都遺忘了我",
+    ]
+    banter_bloated = studio_base + [
+        "太原的朋友大家晚上好呀", "今天天氣真的特別冷大家辛苦了",
+        "來把手借給我一起揮起來", "謝謝你們一路以來對我的支持",
+        "下次我們一定會再回到這裡唱歌", "好不好一起大聲唱出來吧",
+    ]
+    assert lw._is_corroborated_completeness_upgrade(banter_bloated, studio_base, []) is False, (
+        "Single-source banter bloat must NOT pass corroborated completeness!"
+    )
+    complete_chorus = studio_base + [
+        "因為在一千年以後", "世界早已沒有我", "無法深情挽著你的手", "淺吻著你額頭",
+        "別等到一千年以後", "所有人都遺忘了我",
+    ]
+    assert lw._is_corroborated_completeness_upgrade(complete_chorus, studio_base, []) is True, (
+        "Repeated chorus completeness must PASS corroborated completeness!"
+    )
+    sib_corroborated = studio_base + ["第二段全新主歌第一句", "第二段全新主歌第二句", "第二段全新主歌第三句", "第二段全新主歌第四句"]
+    assert lw._is_corroborated_completeness_upgrade(sib_corroborated, studio_base, [list(sib_corroborated)]) is True, (
+        "2-source corroborated verse must PASS corroborated completeness!"
+    )
+
+    # 6) Audio-Grounded Edition Selection (_select_best_edition_by_asr_f1):
+    #    Studio beats foreign-banter Live on precision; exact-match Live beats Studio when extra lines ARE sung!
+    asr_studio_sung = [{"text": x} for x in studio_base]
+    win_i0, _ = lw._select_best_edition_by_asr_f1(
+        [{"lines": studio_base, "source": "Studio"}, {"lines": banter_bloated, "source": "Foreign Live"}],
+        asr_studio_sung,
+    )
+    assert win_i0 == 0, f"Foreign banter Live falsely beat Studio on clean audio: win_i0={win_i0}"
+    asr_live_sung = [{"text": x} for x in banter_bloated]
+    win_i1, _ = lw._select_best_edition_by_asr_f1(
+        [{"lines": studio_base, "source": "Studio"}, {"lines": banter_bloated, "source": "Exact Live"}],
+        asr_live_sung,
+    )
+    assert win_i1 == 1, f"Exact-match Live failed to beat Studio when extra lines WERE sung: win_i1={win_i1}"
+    # Never downgrade duet-tagged primary to untagged challenger
+    duet_primary = [f"男：{x}" if i % 2 == 0 else f"女：{x}" for i, x in enumerate(studio_base)]
+    win_duet, _ = lw._select_best_edition_by_asr_f1(
+        [{"lines": duet_primary, "source": "Duet Primary"}, {"lines": banter_bloated, "source": "Untagged"}],
+        asr_live_sung,
+    )
+    assert win_duet == 0, f"Untagged challenger overwrote duet-tagged primary: win_duet={win_duet}"
+
+    # 7) Post-CTC M2k dipole score propagation + Pattern B objective integrity + single-song unmatched_clusters guard + >30s arbiter chunking
+    w_prev = [
+        {"start": 10.0, "end": 10.5, "word": "是"}, {"start": 10.5, "end": 11.0, "word": "否"},
+        {"start": 11.0, "end": 11.4, "word": "願"}, {"start": 11.4, "end": 11.6, "word": "意"},
+        {"start": 11.6, "end": 11.7, "word": "陪"}, {"start": 11.7, "end": 11.8, "word": "我"},
+        {"start": 11.8, "end": 11.9, "word": "一"}, {"start": 11.9, "end": 12.0, "word": "陣"},
+    ]
+    w_cur = [
+        {"start": 12.1, "end": 14.8, "word": "橫"}, {"start": 15.0, "end": 15.4, "word": "豎"},
+        {"start": 15.4, "end": 15.8, "word": "你"}, {"start": 15.8, "end": 16.2, "word": "也"},
+    ]
+    dip_in = [
+        {"start": 10.0, "end": 12.0, "text": "是否願意陪我一陣", "words": w_prev, "_ctc_conf": 0.05},
+        {"start": 12.1, "end": 16.2, "text": "橫豎你也", "words": w_cur, "_ctc_conf": 0.04},
+    ]
+    def _mock_dip_scored(txts, ws, we, rb):
+        nw0 = w_prev[:5] + [
+            {"start": 13.0, "end": 13.5, "word": "我"},
+            {"start": 13.5, "end": 14.0, "word": "一"},
+            {"start": 14.0, "end": 14.5, "word": "陣"},
+        ]
+        nw1 = [
+            {"start": 14.8, "end": 15.1, "word": "橫"},
+            {"start": 15.1, "end": 15.4, "word": "豎"},
+            {"start": 15.4, "end": 15.8, "word": "你"},
+            {"start": 15.8, "end": 16.2, "word": "也"},
+        ]
+        return ([nw0, nw1], [0.42, 0.39])
+    dip_out, dip_n = lw._rescue_cross_line_boundary_dipoles(dip_in, 20.0, _mock_dip_scored)
+    assert dip_n == 1 and dip_out[0]["_ctc_conf"] == 0.42 and dip_out[1]["_ctc_conf"] == 0.39, dip_out
+
+    assert "if len(song_pools) >= 2:" in lw_src and '"sim": 0.0' in lw_src
+    assert "sp_e - sp_s > 90.0" in lw_src and "all_pre_chunks = [ck for (_, _, _, _, cks) in valid_specs for ck in cks]" in lw_src
+    assert "(active_pace < pace_thr and (is_paren_b or sim_obj >= seq_obj - 0.25))" in ld_src
+
+    print("[PASS] First-Principles Band-Aid Eradication (Wave 1 + Wave 2 structural invariants)")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -6191,6 +6357,7 @@ def main() -> int:
     test_worker_heartbeat_checksum_cache_and_phase_watchdog()
     test_lyrics_watchdog_compute_lock_and_order_independent_isolation()
     test_live_concert_studio_canon_and_multi_encore_invariants()
+    test_first_principles_bandaid_eradication_invariants()
     test_sidecar_watcher_cp1252_safety()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

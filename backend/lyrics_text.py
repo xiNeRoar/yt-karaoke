@@ -227,6 +227,12 @@ VERSION_TAG_RE = re.compile(
 )
 
 
+NON_LIVE_VERSION_TAG_RE = re.compile(
+    r"(\bremix\b|\bdj\b|\bcover\b|\binstrumental\b|\bkaraoke\b|\boff\s*vocal\b|\bacoustic\b|\bunplugged\b|伴奏|翻唱)",
+    re.IGNORECASE,
+)
+
+
 LIVE_RECORDING_TAG_RE = re.compile(
     r"(\blive\b|\bconcert\b|\btour\b|\bunplugged\b|演唱會|演唱会|音樂會|音乐会|現場|现场)",
     re.IGNORECASE,
@@ -314,7 +320,9 @@ def extract_lyrics_from_description(yt_desc: str) -> list[str]:
     if not yt_desc or len(yt_desc) < 80:
         return []
     url_re = re.compile(
-        r"(https?://|www\.|(?:^|\s)[@#][A-Za-z0-9_\u4e00-\u9fff]{2,}|\bfb\.com\b|\big\s*[:：]|instagram|facebook|spotify|apple\s*music|kkbox|joox|moov|訂閱|頻道|商業合作|email)",
+        r"(https?://|www\.|(?:^|\s)[@#][A-Za-z0-9_\u4e00-\u9fff]{2,}|"
+        r"\b[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.(?:com|net|org|io|me|ee|co|tv|be|jp|hk|tw|kr|cn|fm|gg|ly|to|cc)\b|"
+        r"\big\s*[:：]|訂閱|订阅|頻道|频道|商業合作|商业合作|email)",
         re.IGNORECASE,
     )
     lyrics_hdr_re = re.compile(
@@ -327,19 +335,20 @@ def extract_lyrics_from_description(yt_desc: str) -> list[str]:
     )
     chapter_ts_re = re.compile(r"^\s*[\[\(（]?\d{1,2}:\d{2}(?::\d{2})?[\]\)）]?\s*(?:[-—–|｜]|\s)\s*\S")
 
-    blocks: list[tuple[list[str], bool]] = []  # (lines, is_translation_block)
+    blocks: list[tuple[list[str], bool, bool]] = []  # (lines, is_translation_block, is_explicit_lyrics_block)
     cur_block: list[str] = []
     cur_is_trans = False
+    cur_is_explicit = False
     blank_run = 0
     at_stanza_start = True
 
     def _flush_block() -> None:
-        nonlocal cur_block, cur_is_trans
+        nonlocal cur_block, cur_is_trans, cur_is_explicit
         if cur_block:
             # Reject YouTube chapter/tracklist blocks (>=25% lines starting with timestamps)
             ts_cnt = sum(1 for x in cur_block if chapter_ts_re.match(x))
             if ts_cnt < max(2, int(len(cur_block) * 0.25)):
-                blocks.append((cur_block, cur_is_trans))
+                blocks.append((cur_block, cur_is_trans, cur_is_explicit))
         cur_block = []
 
     def _block_dom_script(ls: list[str]) -> str:
@@ -361,22 +370,26 @@ def extract_lyrics_from_description(yt_desc: str) -> list[str]:
             if blank_run >= 3:
                 _flush_block()
                 cur_is_trans = False
+                cur_is_explicit = False
             continue
         had_blank = blank_run >= 1
         blank_run = 0
         if lyrics_hdr_re.match(s):
             _flush_block()
             cur_is_trans = False
+            cur_is_explicit = True
             at_stanza_start = True
             continue
         if trans_hdr_re.match(s):
             _flush_block()
             cur_is_trans = True
+            cur_is_explicit = False
             at_stanza_start = True
             continue
         if chapter_ts_re.match(s):
             _flush_block()
             cur_is_trans = False
+            cur_is_explicit = False
             at_stanza_start = True
             continue
         if SECTION_HEADER_RE.match(s):
@@ -409,6 +422,7 @@ def extract_lyrics_from_description(yt_desc: str) -> list[str]:
         ):
             _flush_block()
             cur_is_trans = False
+            cur_is_explicit = False
             at_stanza_start = True
             continue
         # Must contain real text across CJK/Kana/Hangul/Latin/Extended/Cyrillic/Thai/Arabic/Devanagari or hooks ('Y2K', '5G')
@@ -417,23 +431,36 @@ def extract_lyrics_from_description(yt_desc: str) -> list[str]:
             r"|[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]{2,}|(?:[A-Za-z][0-9]|[0-9][A-Za-z])",
             s,
         ):
-            # Split bilingual stacked full-song blocks (e.g. 20 lines of JA followed by blank line + 20 lines of ZH translation)
+            # Split bilingual stacked full-song blocks on abrupt cross-script stanza switches
+            # (e.g. JA/KO -> ZH, EN -> ZH/JA/KO, ZH -> JA/KO) without ever splitting an EN chorus out of a CJK/JP/KP song!
             if had_blank and len(cur_block) >= 8:
                 dom_prev = _block_dom_script(cur_block)
                 cur_k = _line_script_kind(s)
-                if dom_prev in ("ja", "ko") and cur_k == "zh":
+                is_cross_script_trans = (
+                    (dom_prev in ("ja", "ko") and cur_k == "zh")
+                    or (dom_prev == "en" and cur_k in ("zh", "ja", "ko"))
+                    or (dom_prev == "zh" and cur_k in ("ja", "ko"))
+                )
+                if is_cross_script_trans:
                     _flush_block()
                     cur_is_trans = True
+                    cur_is_explicit = False
             cur_block.append(s)
             at_stanza_start = False
         else:
             _flush_block()
             cur_is_trans = False
+            cur_is_explicit = False
             at_stanza_start = True
     _flush_block()
 
-    # Prefer non-translation blocks; among valid blocks (>=8 lines), pick the longest original-lyrics block
-    orig_blocks = [b for b, is_tr in blocks if (not is_tr) and len(b) >= 8]
+    # Prefer explicit [Lyrics]/[歌詞]-headed non-translation blocks first so promo essays NEVER beat real lyrics;
+    # otherwise pick the longest non-translation block (>=8 lines).
+    explicit_orig = [b for b, is_tr, is_exp in blocks if (not is_tr) and is_exp and len(b) >= 8]
+    if explicit_orig:
+        best_block = max(explicit_orig, key=len)
+        return clean_lyric_lines(best_block)
+    orig_blocks = [b for b, is_tr, _ in blocks if (not is_tr) and len(b) >= 8]
     if not orig_blocks:
         return []
     best_block = max(orig_blocks, key=len)
@@ -591,11 +618,13 @@ def _clean_inline_lyric_markup(text: str, strip_unmatched: bool = True) -> str:
 def _sanitize_subtitle_lines(sub_lines: Optional[list[dict]]) -> Optional[list[dict]]:
     """Sanitize cached or downloaded YouTube subtitle lines BEFORE Stage-2 CTC tokenization so raw HTML tags
     (e.g. '<b>...</b>') or '[MALE VOICE]' cues in historical meta.json never turn into phantom CTC tokens!
+    Runs structural edge credit-block closure BEFORE per-line CREDIT_LINE_RE filtering so unseen credit roles
+    adjacent to confirmed credit anchors are stripped symmetrically with parse_lrc/clean_lyric_lines!
     """
     if not sub_lines:
         return sub_lines
-    out: list[dict] = []
     non_lyric_cue_re = re.compile(r"^[\[\(（【][^\]\)）】]{1,32}[\]\)）】]$")
+    pre_staged: list[dict] = []
     pending_spk = ""
     for ln in sub_lines:
         raw_t = str(ln.get("text") or "").strip()
@@ -614,9 +643,21 @@ def _sanitize_subtitle_lines(sub_lines: Optional[list[dict]]) -> Optional[list[d
         if sp_only_c:
             pending_spk = sp_only_c
             continue
+        if non_lyric_cue_re.match(clean_t):
+            continue
+        if pending_spk and not DUET_LEAD_SPEAKER_RE.match(clean_t) and not CREDIT_LINE_RE.match(clean_t):
+            clean_t = f"{pending_spk}{clean_t}"
+        pending_spk = ""
+        pre_staged.append({**ln, "text": clean_t})
+
+    # Edge credit-block closure BEFORE dropping individual CREDIT_LINE_RE anchors!
+    pre_staged = _drop_edge_credit_blocks(pre_staged, lambda x: x["text"])
+
+    out: list[dict] = []
+    for ln in pre_staged:
+        clean_t = ln["text"]
         if (
-            non_lyric_cue_re.match(clean_t)
-            or CREDIT_LINE_RE.match(clean_t)
+            CREDIT_LINE_RE.match(clean_t)
             or LEGAL_BOILERPLATE_RE.search(clean_t)
             or HALLUCINATION_RE.search(clean_t)
             or SECTION_HEADER_RE.match(clean_t)
@@ -627,17 +668,13 @@ def _sanitize_subtitle_lines(sub_lines: Optional[list[dict]]) -> Optional[list[d
         if not out and (_OPENING_TITLE_ARTIST_RE.match(clean_t) or _OPENING_DUET_CREDIT_RE.match(clean_t)):
             norm_card = _norm_lyrics_cmp(clean_t)
             recurs_later = bool(norm_card) and any(
-                _norm_lyrics_cmp(_clean_inline_lyric_markup(str(other.get("text") or ""), strip_unmatched=True)) == norm_card
-                for other in sub_lines
+                _norm_lyrics_cmp(other["text"]) == norm_card
+                for other in pre_staged
                 if other is not ln
             )
             if not recurs_later:
                 continue
-        if pending_spk and not DUET_LEAD_SPEAKER_RE.match(clean_t):
-            clean_t = f"{pending_spk}{clean_t}"
-        pending_spk = ""
-        out.append({**ln, "text": clean_t})
-    out = _drop_edge_credit_blocks(out, lambda x: x["text"])
+        out.append(ln)
     return out if len(out) >= 4 else None
 
 
@@ -844,6 +881,7 @@ def clean_lyric_lines(raw_lines: list[str]) -> list[str]:
         if (
             CREDIT_LINE_RE.match(s)
             or LEGAL_BOILERPLATE_RE.search(s)
+            or HALLUCINATION_RE.search(s)
             or SECTION_HEADER_RE.match(s)
             or _is_instrumental_placeholder(s)
         ):
@@ -1451,6 +1489,7 @@ def parse_yrc(yrc_text: str) -> list[dict]:
 
     is_non_zh = _is_non_chinese_cjk("".join(raw_body_texts))
     lines: list[dict] = []
+    pending_spk_yrc = ""
     for line_s, line_e, toks in parsed_rows:
         joined_raw = "".join(t[2] for t in toks)
         text = _clean_inline_lyric_markup(re.sub(r"\s+", " ", joined_raw).strip(), strip_unmatched=True)
@@ -1458,12 +1497,17 @@ def parse_yrc(yrc_text: str) -> list[dict]:
             not text
             or CREDIT_LINE_RE.match(text)
             or LEGAL_BOILERPLATE_RE.search(text)
+            or HALLUCINATION_RE.search(text)
             or SECTION_HEADER_RE.match(text)
             or _is_instrumental_placeholder(text)
         ):
             continue
         clean_text = _clean_inline_lyric_markup(text if is_non_zh else to_hk_traditional(text), strip_unmatched=True)
         if not clean_text:
+            continue
+        sp_only_yrc = _extract_standalone_speaker_prefix(clean_text)
+        if sp_only_yrc:
+            pending_spk_yrc = sp_only_yrc
             continue
 
         # Detect unsung duet speaker-label spans (e.g. '男' + '：', '女：', '合：', '張'+'敬'+'軒'+'：', '（'+'男'+'：')
@@ -1564,6 +1608,12 @@ def parse_yrc(yrc_text: str) -> list[dict]:
             })
         if not words_out:
             continue
+        if pending_spk_yrc and not DUET_LEAD_SPEAKER_RE.match(clean_text):
+            clean_text = f"{pending_spk_yrc}{clean_text}"
+            tag_e0 = float(words_out[0]["start"])
+            tag_s0 = max(0.0, tag_e0 - 0.02)
+            words_out.insert(0, {"start": round(tag_s0, 3), "end": round(tag_e0, 3), "word": pending_spk_yrc})
+        pending_spk_yrc = ""
         # Use actual word bounds (NOT NetEase's outer [line_start, line_dur] box, which often pads
         # the final line's line_dur across a 60s+ instrumental outro while words end right on the vocal!)
         ls = round(words_out[0]["start"], 2)
