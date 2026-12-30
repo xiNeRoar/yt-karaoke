@@ -1179,6 +1179,13 @@ async def cors_and_security(request: Request, call_next):
         ok, auth_info, err_msg = gw.verify_device_token(token)
         if ok:
             request.state.auth_info = auth_info
+        elif (
+            WORKER_SECRET
+            and (request.headers.get("x-worker-secret") or "")
+            and secrets.compare_digest(request.headers.get("x-worker-secret") or "", WORKER_SECRET)
+            and (path == "/api/rooms" or (path.startswith("/api/rooms/") and path.endswith("/close")))
+        ):
+            request.state.auth_info = {"label": "gpu_host"}
         elif path not in ("/api/health", "/api/auth/activate", "/api/auth/verify", "/api/internal/sync-auth", "/api/rooms/join"):
             rc = (request.headers.get("x-room-code") or "").strip()
             rk = (request.headers.get("x-room-key") or "").strip()

@@ -5564,6 +5564,11 @@ def test_full_pipeline_p0_p1_structural_contracts() -> None:
     assert "Auto-reaper uploaded orphaned lyrics.json" in sep_src
     assert "recent_lyrics_updates" in sep_src and "recent_lyrics_updates" in gw_src
     assert "/api/internal/evict-lyrics/{video_id}" in gw_src and "lyrics_updated_at" in st_src and "lyrics_updated_at" in gw_src
+    # Reachable-QR Invariant: localhost PC backend relays K-Room creation to public GATEWAY_URL with ws_base & room_origin
+    bmain_src = (ROOT / "backend" / "main.py").read_text(encoding="utf-8")
+    ext_src = (ROOT / "extension" / "content.js").read_text(encoding="utf-8")
+    assert "_RELAYED_ROOMS" in bmain_src and 'gw_data["ws_base"]' in bmain_src and 'gw_data["room_origin"]' in bmain_src
+    assert "isTrustedWsBase" in ext_src and "effWsBase" in ext_src
 
     print("[PASS] Full Pipeline P0 + P1 + P2 First-Principles Structural Contracts")
 

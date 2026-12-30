@@ -2601,15 +2601,34 @@
     try { return new URL(API_BASE).origin; } catch (_e) { return API_BASE; }
   })();
 
-  function isTrustedRoomUrl(rawUrl) {
+  function isTrustedRoomUrl(rawUrl, extraOrigin = "") {
     if (typeof rawUrl !== "string" || !rawUrl) return false;
     try {
       const u = new URL(rawUrl);
       if (u.origin === API_ORIGIN) return true;
-      // Allow RFC1918 LAN IPv4 room URLs when hosting from local dev backend on 127.0.0.1
+      // Allow RFC1918 LAN IPv4 OR HTTPS Gateway room URLs relayed by our own local PC backend on 127.0.0.1
       if (API_ORIGIN.startsWith("http://127.0.0.1") || API_ORIGIN.startsWith("http://localhost")) {
         if (u.protocol === "http:" && /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(u.hostname)) {
           return true;
+        }
+        if (u.protocol === "https:" && extraOrigin) {
+          const eo = new URL(extraOrigin);
+          if (eo.protocol === "https:" && u.origin === eo.origin) return true;
+        }
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  function isTrustedWsBase(rawWs, extraOrigin = "") {
+    if (typeof rawWs !== "string" || !rawWs) return false;
+    if (rawWs === WS_BASE) return true;
+    try {
+      const u = new URL(rawWs);
+      if (API_ORIGIN.startsWith("http://127.0.0.1") || API_ORIGIN.startsWith("http://localhost")) {
+        if (u.protocol === "wss:" && extraOrigin) {
+          const eo = new URL(extraOrigin);
+          if (eo.protocol === "https:" && u.host === eo.host) return true;
         }
       }
     } catch (_e) {}
@@ -2684,13 +2703,19 @@
         typeof parsed.guestKey === "string" &&
         parsed.guestKey.length >= 6
       ) {
-        const candidateUrl = typeof parsed.roomUrl === "string" && isTrustedRoomUrl(parsed.roomUrl)
+        const roomOrigin = typeof parsed.roomOrigin === "string" ? parsed.roomOrigin : "";
+        const candidateUrl = typeof parsed.roomUrl === "string" && isTrustedRoomUrl(parsed.roomUrl, roomOrigin)
           ? parsed.roomUrl
           : `${API_BASE}/r/${parsed.code}?k=${parsed.guestKey}`;
+        const candidateWs = typeof parsed.wsBase === "string" && isTrustedWsBase(parsed.wsBase, roomOrigin)
+          ? parsed.wsBase
+          : WS_BASE;
         return {
           code: String(parsed.code),
           hostSecret: parsed.hostSecret,
           guestKey: parsed.guestKey,
+          roomOrigin,
+          wsBase: candidateWs,
           roomUrl: candidateUrl,
           minimized: !!parsed.minimized,
           autoStart: typeof store.autoStart === "string" ? store.autoStart : "",
@@ -2737,13 +2762,17 @@
           return;
         }
         const rawRoomUrl = String(res.data.room_url || "");
+        const rawOrigin = typeof res.data.room_origin === "string" ? res.data.room_origin : "";
+        const rawWsBase = typeof res.data.ws_base === "string" ? res.data.ws_base : "";
         const safeCode = String(res.data.code);
         const safeGuestKey = String(res.data.guest_key || "");
         this.session = {
           code: safeCode,
           hostSecret: String(res.data.host_secret || ""),
           guestKey: safeGuestKey,
-          roomUrl: isTrustedRoomUrl(rawRoomUrl) ? rawRoomUrl : `${API_BASE}/r/${safeCode}?k=${safeGuestKey}`,
+          roomOrigin: rawOrigin,
+          wsBase: isTrustedWsBase(rawWsBase, rawOrigin) ? rawWsBase : WS_BASE,
+          roomUrl: isTrustedRoomUrl(rawRoomUrl, rawOrigin) ? rawRoomUrl : `${API_BASE}/r/${safeCode}?k=${safeGuestKey}`,
           minimized: false,
         };
         this.lastState = res.data.state || null;
@@ -2818,9 +2847,10 @@
     connectWs() {
       if (!this.isHosting() || typeof WebSocket !== "function") return;
       this.disconnectWs();
-      const { code, hostSecret } = this.session;
+      const { code, hostSecret, wsBase, roomOrigin } = this.session;
+      const effWsBase = (wsBase && isTrustedWsBase(wsBase, roomOrigin)) ? wsBase : WS_BASE;
       // Zero secrets in WS URL — authenticate cleanly via first-frame JSON auth message!
-      const url = `${WS_BASE}/ws/room/${encodeURIComponent(code)}`;
+      const url = `${effWsBase}/ws/room/${encodeURIComponent(code)}`;
       let ws;
       try {
         ws = new WebSocket(url);

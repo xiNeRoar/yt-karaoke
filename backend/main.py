@@ -3,11 +3,13 @@ import re
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Literal, Optional
 
 from urllib.parse import urlparse
 
+import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -30,6 +32,9 @@ from separator import BASE_DIR, MODELS, RUNTIME_DIR, manager
 LISTEN_PORT = int(os.environ.get("KARAOKE_PORT", "18765"))
 ALLOW_LAN_PWA = os.environ.get("ALLOW_LAN_PWA", "").strip() == "1"
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+GATEWAY_URL = os.environ.get("KARAOKE_GATEWAY_URL", "").strip().rstrip("/")
+_RELAYED_ROOMS: "OrderedDict[str, str]" = OrderedDict()
+_RELAYED_ROOMS_LOCK = threading.Lock()
 
 # Strict canonical YouTube 11-char video ID (prevents SSRF, injection, and path traversal)
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -1049,6 +1054,55 @@ def create_party_room(req: CreateRoomRequest, request: Request):
     ip = _effective_client_ip(request)
     if not _rooms_limiter.allow(ip, limit=6, window_sec=600.0):
         raise HTTPException(status_code=429, detail="開房次數過於頻繁，請稍後再試。")
+
+    # First-Principles Reachable-QR Invariant:
+    # A phone camera scanning a PC screen can NEVER reach `127.0.0.1` (nor a NAS-only firewalled port)!
+    # When a public Gateway (`KARAOKE_GATEWAY_URL`, e.g. https://karaoke.xinehub.com) is configured and reachable,
+    # create the Party Room directly on the Gateway so phones on Wi-Fi, 5G, or VPN scan & connect 100% reliably!
+    peer = request.client.host if request.client else ""
+    if (
+        GATEWAY_URL
+        and GATEWAY_URL.startswith(("https://", "http://"))
+        and not PUBLIC_BASE_URL
+        and peer in ("127.0.0.1", "::1")
+        and os.environ.get("KARAOKE_TEST_MODE") != "1"
+    ):
+        try:
+            hdrs = {"User-Agent": "YouTube-AI-Karaoke-Host/1.0"}
+            if WORKER_SECRET:
+                hdrs["X-Worker-Secret"] = WORKER_SECRET
+            r = httpx.post(
+                f"{GATEWAY_URL}/api/rooms",
+                json={
+                    "video_id": req.video_id,
+                    "title": req.title,
+                    "artist": req.artist,
+                    "duration": req.duration,
+                },
+                headers=hdrs,
+                timeout=6.0,
+                follow_redirects=False,
+            )
+            if r.status_code == 200:
+                gw_data = r.json()
+                gw_code = str(gw_data.get("code") or "")
+                if gw_code and ROOM_CODE_RE.match(gw_code):
+                    with _RELAYED_ROOMS_LOCK:
+                        _RELAYED_ROOMS[gw_code] = GATEWAY_URL
+                        _RELAYED_ROOMS.move_to_end(gw_code)
+                        while len(_RELAYED_ROOMS) > 256:
+                            _RELAYED_ROOMS.popitem(last=False)
+                    gw_origin = urlparse(GATEWAY_URL)
+                    gw_origin_str = f"{gw_origin.scheme}://{gw_origin.netloc}"
+                    ws_scheme = "wss" if gw_origin.scheme == "https" else "ws"
+                    gw_data["room_origin"] = gw_origin_str
+                    gw_data["ws_base"] = f"{ws_scheme}://{gw_origin.netloc}"
+                    if not gw_data.get("room_url") and gw_data.get("guest_key"):
+                        gw_data["room_url"] = f"{gw_origin_str}/r/{gw_code}?k={gw_data['guest_key']}"
+                    return gw_data
+        except Exception as exc:
+            manager.log.warning("Rooms", f"Gateway room relay unavailable ({str(exc)[:120]}); falling back to local room")
+
     try:
         created = rooms.create_room(
             initial_video_id=req.video_id,
@@ -1096,6 +1150,24 @@ def get_party_room(room_code: str, request: Request, k: str = ""):
 async def close_party_room(room_code: str, req: CloseRoomRequest):
     if not ROOM_CODE_RE.match(room_code):
         raise HTTPException(status_code=400, detail="Invalid room code")
+    with _RELAYED_ROOMS_LOCK:
+        relayed_gw = _RELAYED_ROOMS.pop(room_code, None)
+    if relayed_gw:
+        try:
+            hdrs = {"User-Agent": "YouTube-AI-Karaoke-Host/1.0"}
+            if WORKER_SECRET:
+                hdrs["X-Worker-Secret"] = WORKER_SECRET
+            r = httpx.post(
+                f"{relayed_gw}/api/rooms/{room_code}/close",
+                json={"host_secret": req.host_secret},
+                headers=hdrs,
+                timeout=6.0,
+                follow_redirects=False,
+            )
+            if r.status_code == 200:
+                return {"status": "ok"}
+        except Exception:
+            pass
     if not rooms.close_room(room_code, req.host_secret):
         raise HTTPException(status_code=403, detail="無法關閉 K 房")
     return {"status": "ok"}
