@@ -77,7 +77,73 @@ from ktv_rooms import (
     is_private_or_loopback_ip,
     search_songs_unified,
 )
-from play_stats import PlayStatsStore, infer_surface
+try:
+    from play_stats import PlayStatsStore, infer_surface
+    _PLAY_STATS_AVAILABLE = True
+except Exception as _ps_imp_exc:
+    print(f"[Gateway] play_stats module unavailable ({_ps_imp_exc}); starting in degraded no-stats mode.", flush=True)
+    PlayStatsStore = None  # type: ignore[assignment]
+    _PLAY_STATS_AVAILABLE = False
+
+    def infer_surface(client_id: str = "", origin: str = "", user_agent: str = "") -> str:
+        cid = (client_id or "").strip().lower()
+        orig = (origin or "").strip().lower()
+        ua = (user_agent or "").strip().lower()
+        if orig == "https://www.youtube.com" or cid.startswith("ext_") or cid.startswith("yt_"):
+            return "extension"
+        if any(tok in ua for tok in ("iphone", "ipad", "android", "mobile")):
+            return "pwa_mobile"
+        if cid.startswith("pwa_") or orig.startswith("http"):
+            return "pwa_desktop"
+        return "unknown"
+
+
+class _NullPlayStatsStore:
+    """Fail-open no-op analytics fallback so missing play_stats.py or SQLite I/O errors can never 502 the gateway."""
+
+    degraded = True
+
+    def is_empty(self) -> bool:
+        return True
+
+    def record_heartbeat(self, *args, **kwargs) -> None:
+        return None
+
+    def record_action(self, *args, **kwargs) -> None:
+        return None
+
+    def record_search(self, *args, **kwargs) -> None:
+        return None
+
+    def record_room_event(self, *args, **kwargs) -> None:
+        return None
+
+    def flush_stale_sessions(self, *args, **kwargs) -> int:
+        return 0
+
+    def export_unsynced(self, limit: int = 200) -> dict:
+        return {"exported_at": time.time(), "play_sessions": [], "song_actions": [], "search_events": []}
+
+    def mark_synced(self, *args, **kwargs) -> None:
+        return None
+
+    def merge_remote_batch(self, *args, **kwargs) -> dict:
+        return {"play_sessions": 0, "song_actions": 0, "search_events": 0}
+
+    def export_snapshot(self, max_rows_per_table: int = 25000) -> dict:
+        return {"exported_at": time.time(), "play_sessions": [], "song_actions": [], "search_events": []}
+
+    def get_summary(self, days: int = 30) -> dict:
+        return {"days": days, "degraded": True, "totals": {}, "daily": [], "hourly": [], "surfaces": []}
+
+    def get_chart(self, kind: str = "hot", window: str = "7d", limit: int = 50, min_plays: int = 2) -> dict:
+        return {"kind": kind, "window": window, "degraded": True, "count": 0, "items": []}
+
+    def get_related_songs(self, video_id: str, limit: int = 10, window_days: int = 90) -> list:
+        return []
+
+    def get_song_stats(self, video_id: str) -> dict:
+        return {"video_id": video_id, "degraded": True, "plays": 0, "qualified_plays": 0, "completed_plays": 0}
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -1055,16 +1121,23 @@ class GatewayState:
 
 
 gw = GatewayState()
-stats = PlayStatsStore(
-    DATA_DIR / "stats.db",
-    node_id="gateway",
-    source_origin="public",
-    meta_lookup_fn=lambda vid: gw.get_song_meta(vid, "pure"),
-)
+if _PLAY_STATS_AVAILABLE and PlayStatsStore is not None:
+    try:
+        stats = PlayStatsStore(
+            DATA_DIR / "stats.db",
+            node_id="gateway",
+            source_origin="public",
+            meta_lookup_fn=lambda vid: gw.get_song_meta(vid, "pure"),
+        )
+    except Exception as _ps_init_exc:
+        print(f"[Gateway] PlayStatsStore init failed ({_ps_init_exc}); falling back to no-op stats.", flush=True)
+        stats = _NullPlayStatsStore()
+else:
+    stats = _NullPlayStatsStore()
 
 
 def _sync_stats_to_gpu_once() -> bool:
-    if not gw.gpu_online or not GPU_NODE_URL:
+    if getattr(stats, "degraded", False) or not gw.gpu_online or not GPU_NODE_URL:
         return False
     batch = stats.export_unsynced(limit=200)
     ps_ids = [r["session_id"] for r in batch["play_sessions"]]
@@ -1088,7 +1161,7 @@ def _sync_stats_to_gpu_once() -> bool:
 
 
 def _pull_stats_snapshot_if_empty() -> bool:
-    if not stats.is_empty() or not _rclone_cfg_path.exists():
+    if getattr(stats, "degraded", False) or not stats.is_empty() or not _rclone_cfg_path.exists():
         return False
     try:
         res = subprocess.run(
@@ -1110,7 +1183,7 @@ def _pull_stats_snapshot_if_empty() -> bool:
 
 
 def _push_stats_snapshot_to_gdrive() -> bool:
-    if stats.is_empty() or not _rclone_cfg_path.exists():
+    if getattr(stats, "degraded", False) or stats.is_empty() or not _rclone_cfg_path.exists():
         return False
     tmp = DATA_DIR / f"._stats_snapshot.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
     try:

@@ -6490,6 +6490,12 @@ def test_play_stats_analytics_db_and_cross_node_sync() -> None:
     assert be_kr == gw_kr, "backend/ktv_rooms.py and gateway/ktv_rooms.py diverged!"
     gw_df = (GATEWAY / "Dockerfile").read_text(encoding="utf-8")
     assert "play_stats.py" in gw_df, "gateway/Dockerfile missing play_stats.py!"
+    # Structural resilience invariant: gateway/main.py MUST degrade cleanly to _NullPlayStatsStore
+    # if play_stats.py is absent (legacy curl Portainer stacks) or SQLite fails to init — never 502!
+    gw_main_src = (GATEWAY / "main.py").read_text(encoding="utf-8")
+    assert "class _NullPlayStatsStore:" in gw_main_src and "_PLAY_STATS_AVAILABLE" in gw_main_src, (
+        "gateway/main.py must provide fail-open _NullPlayStatsStore fallback when play_stats is unavailable!"
+    )
 
     assert infer_surface("ext_abc123", "https://www.youtube.com", "") == "extension"
     assert infer_surface("pwa_abc123", "https://karaoke.xinehub.com", "Mozilla/5.0 (iPhone)") == "pwa_mobile"
