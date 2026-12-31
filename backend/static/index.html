@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/icon.svg" />
-  <link rel="stylesheet" href="/static/app.css?v=2.9.0" />
+  <link rel="stylesheet" href="/static/app.css?v=3.0.0" />
 </head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -95,35 +95,21 @@
         <div id="stage-ambient" class="stage-ambient"></div>
         <div id="stage-danmaku" class="danmaku-layer"></div>
 
-        <!-- Stage Top Header -->
+        <!-- Stage Top Header (Slim, Clean — Controls Live in Unified Thumb Dock!) -->
         <div class="stage-head">
           <div class="stage-meta">
             <div id="stage-title" class="stage-title">未選歌</div>
             <div id="stage-artist" class="stage-artist"></div>
           </div>
           <div class="stage-tools">
-            <button id="btn-mv" class="tool-pill" type="button">MV</button>
-            <button id="btn-lyrics-vis" class="tool-pill active" type="button">詞</button>
-            <button id="btn-lyrics-tune" class="tool-pill" type="button">微調</button>
-            <button id="btn-tv-stage" class="tool-pill" type="button" aria-label="全螢幕">
+            <button id="btn-tv-stage" class="tool-pill" type="button" aria-label="全螢幕" title="全螢幕舞台">
               <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
             </button>
           </div>
         </div>
 
-        <!-- Compact Lyrics Offset Popover -->
-        <div id="tune-bar" class="tune-bar" hidden>
-          <div class="seg-inline">
-            <button id="off-down" class="seg-mini" type="button">−0.2s</button>
-            <button id="off-val" class="seg-mini val" type="button">0.0s</button>
-            <button id="off-up" class="seg-mini" type="button">+0.2s</button>
-          </div>
-          <button id="btn-ai-align" class="tool-pill" type="button">AI 對齊</button>
-          <button id="btn-edit-lyrics" class="tool-pill" type="button" hidden>修詞</button>
-          <span class="legend">
-            <i class="lg-m"></i>男 <i class="lg-f"></i>女 <i class="lg-a"></i>合
-          </span>
-        </div>
+        <!-- Legacy popover anchor kept hidden (settings unified into #stage-tune-modal) -->
+        <div id="tune-bar" class="tune-bar" hidden></div>
 
         <!-- Standalone Fullscreen Exit Button (always accessible in Solo & Host TV fullscreen!) -->
         <button id="btn-tv-exit-float" class="tv-exit-float" type="button" aria-label="退出全螢幕" hidden>
@@ -194,78 +180,113 @@
         <!-- Sleek Bottom-Edge Progress Hairline (TV Fullscreen Only) -->
         <div id="tv-progress-line" class="tv-progress-line" hidden><div id="tv-progress-fill" class="tv-progress-fill"></div></div>
 
-        <!-- Scrubber -->
-        <div id="scrubber-row" class="scrubber-row">
-          <span id="time-cur" class="time-num">0:00</span>
-          <input id="scrubber" class="slider" type="range" min="0" max="100" step="0.1" value="0" aria-label="進度" />
-          <span id="time-dur" class="time-num">0:00</span>
-        </div>
-
-        <!-- Studio Mixer & Transport Dock -->
-        <div id="stage-dock" class="stage-dock">
-          <!-- Vocal Mix Slider + Quick Presets -->
-          <div class="dock-row">
-            <span class="dock-lbl">導唱</span>
-            <input id="vocal-slider" class="slider" type="range" min="0" max="100" step="1" value="0" aria-label="導唱音量" />
-            <span id="vocal-pct" class="dock-val">0%</span>
-            <div class="seg-inline">
-              <button class="seg-mini active" type="button" data-vp="0">伴奏</button>
-              <button class="seg-mini" type="button" data-vp="25">導唱</button>
-              <button class="seg-mini" type="button" data-vp="100">原唱</button>
+        <!-- Unified Ultra-Compact Single-Handed Thumb Dock (~136px — Identical to Remote!) -->
+        <div id="stage-dock" class="compact-dock stage-dock">
+          <!-- Context Tray: Volume -->
+          <div id="stage-tray-vol" class="tray-panel" hidden>
+            <div class="tray-head">
+              <span>播放音量</span>
+              <button id="btn-close-stage-vol" class="tray-close" type="button" aria-label="關閉">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+              </button>
+            </div>
+            <div class="tray-row">
+              <button id="btn-mute" class="mute-btn tray-mute-btn" type="button" aria-label="靜音">
+                <svg id="ic-vol-on" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+                <svg id="ic-vol-off" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+              </button>
+              <input id="master-slider" class="slider slim-slider" type="range" min="0" max="100" step="1" value="100" aria-label="音量" />
+              <span id="master-pct" class="dock-val">100%</span>
             </div>
           </div>
 
-          <!-- Master Volume Slider -->
-          <div class="dock-row">
-            <button id="btn-mute" class="mute-btn" type="button" aria-label="靜音">
-              <svg id="ic-vol-on" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
-              <svg id="ic-vol-off" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+          <!-- Context Tray: Key Shift -->
+          <div id="stage-tray-key" class="tray-panel" hidden>
+            <div class="tray-head">
+              <span>升降調</span>
+              <button id="btn-close-stage-key" class="tray-close" type="button" aria-label="關閉">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+              </button>
+            </div>
+            <div class="key-grid">
+              <button id="key-down" class="key-step-box" type="button" aria-label="降調">−</button>
+              <div class="key-presets" id="stage-key-presets">
+                <button type="button" data-sk="-2">−2</button>
+                <button type="button" data-sk="-1">−1</button>
+                <button id="key-val" type="button" data-sk="0" class="on">原調</button>
+                <button type="button" data-sk="1">+1</button>
+                <button type="button" data-sk="2">+2</button>
+              </div>
+              <button id="key-up" class="key-step-box" type="button" aria-label="升調">+</button>
+            </div>
+          </div>
+
+          <!-- Row 1: Hairline Scrubber -->
+          <div id="scrubber-row" class="scrub-row">
+            <span id="time-cur" class="time-num">0:00</span>
+            <input id="scrubber" class="slider slim-slider" type="range" min="0" max="100" step="0.1" value="0" aria-label="進度" />
+            <span id="time-dur" class="time-num r">0:00</span>
+          </div>
+
+          <!-- Row 2: Symmetrical 5-Slot Transport -->
+          <div class="transport-5">
+            <button id="btn-mv" class="t-icon-btn" type="button" aria-label="切換 MV" title="切換 MV">
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2.5"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
             </button>
-            <input id="master-slider" class="slider" type="range" min="0" max="100" step="1" value="100" aria-label="音量" />
-            <span id="master-pct" class="dock-val">100%</span>
+            <button id="btn-replay" class="t-icon-btn soft" type="button" aria-label="重唱" title="重唱">
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+            </button>
+            <button id="btn-play" class="circle-btn primary t-play-hero" type="button" aria-label="播放">
+              <svg id="ic-play" viewBox="0 0 24 24" width="21" height="21" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              <svg id="ic-pause" viewBox="0 0 24 24" width="21" height="21" fill="currentColor" hidden><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+            </button>
+            <button id="btn-next" class="t-icon-btn soft" type="button" aria-label="下一首" title="下一首">
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+            </button>
+            <button id="btn-lyrics-tune" class="t-icon-btn" type="button" aria-label="微調" title="微調">
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+            </button>
           </div>
 
-          <!-- Key Stepper + Transport -->
-          <div class="dock-bottom">
-            <div class="key-stepper">
-              <button id="key-down" class="step-btn" type="button" aria-label="降調">−</button>
-              <button id="key-val" class="step-mid" type="button">原調</button>
-              <button id="key-up" class="step-btn" type="button" aria-label="升調">+</button>
-            </div>
-            <div class="transport">
-              <button id="btn-replay" class="circle-btn" type="button" aria-label="重唱">
-                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-              </button>
-              <button id="btn-play" class="circle-btn primary" type="button" aria-label="播放">
-                <svg id="ic-play" viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-                <svg id="ic-pause" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" hidden><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
-              </button>
-              <button id="btn-next" class="circle-btn" type="button" aria-label="下一首">
-                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
-              </button>
-            </div>
+          <!-- Row 3: 3 Equal-Width Studio Control Tiles (Tile 1 = 1-Tap Vocal Cycle; Tiles 2/3 = Tap-to-Open Tray) -->
+          <div class="tile-row-3">
+            <button id="btn-stage-vocal-cycle" class="ctrl-tile" type="button" aria-label="切換人聲模式">
+              <svg id="ic-stage-vocal-off" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="2" x2="22" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/></svg>
+              <svg id="ic-stage-vocal-guide" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+              <svg id="ic-stage-vocal-orig" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M2 8v4"/><path d="M22 8v4"/></svg>
+              <span id="lbl-stage-vocal">純伴奏</span>
+              <span id="dots-stage-vocal" class="v-dots"><i class="on"></i><i></i><i></i></span>
+            </button>
+            <button id="btn-stage-vol-tile" class="ctrl-tile" type="button" aria-label="音量">
+              <svg id="ic-stage-tile-vol-on" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+              <svg id="ic-stage-tile-vol-off" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+              <span id="lbl-stage-vol">100%</span>
+            </button>
+            <button id="btn-stage-key-tile" class="ctrl-tile" type="button" aria-label="升降調">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+              <span id="lbl-stage-key">原調</span>
+            </button>
           </div>
         </div>
       </div>
     </main>
 
-    <!-- ==================== VIEW 3: THUMB-ZONE BOTTOM-ANCHORED REMOTE CONSOLE ==================== -->
+    <!-- ==================== VIEW 3: UNIFIED THUMB-ZONE REMOTE CONSOLE ==================== -->
     <main id="view-remote" class="view-pane view-remote" hidden>
-      <!-- UPPER EYES-ONLY ZONE (flex: 1 — Read Song, Next Up & Glanceable Live Sync Lyrics; ZERO Thumb Stretch!) -->
-      <div class="rm-eyes-zone">
+      <!-- UPPER EYES-ONLY ZONE (flex: 1 — 67%+ Glanceable Live Sync Lyrics; tap closes trays!) -->
+      <div id="rm-eyes-zone" class="rm-eyes-zone">
         <div class="rm-now-head">
           <img id="rm-thumb" class="now-thumb rm-thumb-sm" alt="" hidden />
           <div class="now-meta">
+            <div id="rm-title" class="now-title rm-title-lg">未播放</div>
             <div class="now-status-row">
               <span id="rm-status-pill" class="status-pill">待機中</span>
               <span id="rm-artist" class="now-sub rm-artist-inline"></span>
             </div>
-            <div id="rm-title" class="now-title rm-title-lg">未播放</div>
           </div>
           <button id="rm-quick-pick" class="pill-btn rm-pick-pill" type="button" hidden>去點歌</button>
         </div>
 
-        <!-- Glanceable Live Follow-Along Lyrics Window (fills upper-middle eyes zone; tap any line to seek TV!) -->
         <div id="rm-lyrics-card" class="rm-lyrics-card rm-eyes-lyrics">
           <div id="rm-lyrics-box" class="rm-lyrics-box">
             <div id="rm-lyrics-empty" class="rm-lyrics-empty">點歌後即時顯示同步歌詞</div>
@@ -274,65 +295,98 @@
         </div>
       </div>
 
-      <!-- LOWER THUMB-ZONE DOCK (Pinned Directly Above Bottom Nav — 100% Natural One-Handed Thumb Arc!) -->
-      <div class="rm-thumb-dock">
-        <!-- Thumb Row 1 (Upper Arc): Key Stepper + Danmaku Sheet + Settings Sheet -->
-        <div class="rm-arc-row">
-          <div class="key-stepper rm-key-stepper">
-            <button id="rm-key-down" class="step-btn" type="button" aria-label="降調">−</button>
-            <button id="rm-key-val" class="step-mid" type="button">原調</button>
-            <button id="rm-key-up" class="step-btn" type="button" aria-label="升調">+</button>
+      <!-- LOWER UNIFIED ULTRA-COMPACT THUMB DOCK (~136px — 100% Identical to Solo Stage!) -->
+      <div id="rm-dock" class="compact-dock rm-thumb-dock">
+        <!-- Context Tray: TV Volume -->
+        <div id="rm-tray-vol" class="tray-panel" hidden>
+          <div class="tray-head">
+            <span>電視音量</span>
+            <button id="btn-close-rm-vol" class="tray-close" type="button" aria-label="關閉">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+            </button>
           </div>
-          <div class="rm-arc-pills">
-            <button id="rm-drawer-lyrics-btn" class="tool-pill rm-subtle-pill" type="button" hidden>詞</button>
-            <button id="rm-drawer-danmaku-btn" class="tool-pill rm-subtle-pill" type="button">彈幕</button>
-            <button id="rm-drawer-tune-btn" class="tool-pill rm-subtle-pill" type="button">微調</button>
+          <div class="tray-row">
+            <button id="rm-btn-mute" class="mute-btn tray-mute-btn" type="button" aria-label="電視靜音">
+              <svg id="rm-ic-vol-on" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+              <svg id="rm-ic-vol-off" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+            </button>
+            <button id="rm-vol-down" class="vol-step-btn" type="button" aria-label="減細聲">−</button>
+            <input id="rm-master-slider" class="slider slim-slider" type="range" min="0" max="100" step="1" value="100" aria-label="電視音量" />
+            <button id="rm-vol-up" class="vol-step-btn" type="button" aria-label="加大聲">+</button>
+            <span id="rm-master-pct" class="dock-val">100%</span>
           </div>
         </div>
 
-        <!-- Thumb Row 2: Tactile Progress Scrubber + Time Readout -->
-        <div id="rm-scrub-wrap" class="rm-scrub-block">
-          <input id="rm-scrubber" class="slider rm-scrubber" type="range" min="0" max="100" step="0.5" value="0" aria-label="電視播放進度" />
-          <div class="rm-time-row">
-            <span id="rm-cur-time" class="time-num">0:00</span>
-            <span id="rm-time-text" class="time-num" hidden></span>
-            <span id="rm-dur-time" class="time-num">0:00</span>
+        <!-- Context Tray: TV Key Shift -->
+        <div id="rm-tray-key" class="tray-panel" hidden>
+          <div class="tray-head">
+            <span>電視升降調</span>
+            <button id="btn-close-rm-key" class="tray-close" type="button" aria-label="關閉">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+            </button>
           </div>
+          <div class="key-grid">
+            <button id="rm-key-down" class="key-step-box" type="button" aria-label="降調">−</button>
+            <div class="key-presets" id="rm-key-presets">
+              <button type="button" data-rk="-2">−2</button>
+              <button type="button" data-rk="-1">−1</button>
+              <button id="rm-key-val" type="button" data-rk="0" class="on">原調</button>
+              <button type="button" data-rk="1">+1</button>
+              <button type="button" data-rk="2">+2</button>
+            </div>
+            <button id="rm-key-up" class="key-step-box" type="button" aria-label="升調">+</button>
+          </div>
+        </div>
+
+        <!-- Row 1: Hairline Scrubber -->
+        <div id="rm-scrub-wrap" class="scrub-row">
+          <span id="rm-cur-time" class="time-num">0:00</span>
+          <input id="rm-scrubber" class="slider slim-slider" type="range" min="0" max="100" step="0.5" value="0" aria-label="電視播放進度" />
+          <span id="rm-dur-time" class="time-num r">0:00</span>
+          <span id="rm-time-text" hidden></span>
           <div class="thin-bar" hidden><div id="rm-prog" class="thin-bar-fill"></div></div>
         </div>
 
-        <!-- Thumb Row 3 (Prime Arc): Dedicated Live TV Volume Bar -->
-        <div class="dock-row rm-slider-row">
-          <button id="rm-btn-mute" class="mute-btn" type="button" aria-label="電視靜音">
-            <svg id="rm-ic-vol-on" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
-            <svg id="rm-ic-vol-off" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+        <!-- Row 2: Symmetrical 5-Slot Transport -->
+        <div class="transport-5">
+          <button id="rm-drawer-danmaku-btn" class="t-icon-btn" type="button" aria-label="發彈幕" title="發彈幕">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           </button>
-          <button id="rm-vol-down" class="vol-step-btn" type="button" aria-label="減細聲">−</button>
-          <input id="rm-master-slider" class="slider" type="range" min="0" max="100" step="1" value="100" aria-label="電視音量" />
-          <button id="rm-vol-up" class="vol-step-btn" type="button" aria-label="加大聲">+</button>
-          <span id="rm-master-pct" class="dock-val">100%</span>
-        </div>
-
-        <!-- Thumb Row 4 (Prime Arc): 1-Tap Vocal Mode Segmented Bar -->
-        <div class="seg-3 rm-vocal-seg">
-          <button class="seg-btn active" type="button" data-rmix="0">純伴奏</button>
-          <button class="seg-btn" type="button" data-rmix="25">微導唱</button>
-          <button class="seg-btn" type="button" data-rmix="100">開原唱</button>
-        </div>
-
-        <!-- Thumb Row 5 (DEAD-CENTER THUMB RESTING SPOT — RIGHT ABOVE BOTTOM NAV!): HERO TRANSPORT -->
-        <div class="rm-transport-main">
-          <button id="rm-replay" class="circle-btn rm-act-btn" type="button" aria-label="重唱" title="重唱">
+          <button id="rm-replay" class="t-icon-btn soft" type="button" aria-label="重唱" title="重唱">
             <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-            <span class="rm-btn-cap">重唱</span>
           </button>
-          <button id="rm-pause" class="circle-btn primary rm-play-hero" type="button" aria-label="播放／暫停">
-            <svg id="rm-ic-play" viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-            <svg id="rm-ic-pause" viewBox="0 0 24 24" width="26" height="26" fill="currentColor" hidden><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+          <button id="rm-pause" class="circle-btn primary t-play-hero" type="button" aria-label="播放／暫停">
+            <svg id="rm-ic-play" viewBox="0 0 24 24" width="21" height="21" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            <svg id="rm-ic-pause" viewBox="0 0 24 24" width="21" height="21" fill="currentColor" hidden><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
           </button>
-          <button id="rm-skip" class="circle-btn rm-act-btn" type="button" aria-label="切歌" title="切歌">
+          <button id="rm-skip" class="t-icon-btn soft" type="button" aria-label="切歌" title="切歌">
             <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
-            <span class="rm-btn-cap">切歌</span>
+          </button>
+          <button id="rm-drawer-tune-btn" class="t-icon-btn" type="button" aria-label="微調" title="微調">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+          </button>
+        </div>
+
+        <!-- Hidden legacy button kept for regression compat -->
+        <button id="rm-drawer-lyrics-btn" type="button" hidden></button>
+
+        <!-- Row 3: EXACT SAME 3 Equal-Width Studio Control Tiles -->
+        <div class="tile-row-3">
+          <button id="btn-rm-vocal-cycle" class="ctrl-tile" type="button" aria-label="切換電視人聲模式">
+            <svg id="ic-rm-vocal-off" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="2" x2="22" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/></svg>
+            <svg id="ic-rm-vocal-guide" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+            <svg id="ic-rm-vocal-orig" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M2 8v4"/><path d="M22 8v4"/></svg>
+            <span id="lbl-rm-vocal">純伴奏</span>
+            <span id="dots-rm-vocal" class="v-dots"><i class="on"></i><i></i><i></i></span>
+          </button>
+          <button id="btn-rm-vol-tile" class="ctrl-tile" type="button" aria-label="電視音量">
+            <svg id="ic-rm-tile-vol-on" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+            <svg id="ic-rm-tile-vol-off" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+            <span id="lbl-rm-vol">100%</span>
+          </button>
+          <button id="btn-rm-key-tile" class="ctrl-tile" type="button" aria-label="電視升降調">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            <span id="lbl-rm-key">原調</span>
           </button>
         </div>
       </div>
@@ -438,6 +492,48 @@
     </div>
   </div>
 
+  <!-- Solo / Host Stage Bottom Sheet: Audio & Lyrics Fine Tune -->
+  <div id="stage-tune-modal" class="modal-backdrop" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-label="音色與歌詞微調">
+      <div class="sheet-head">
+        <span class="sheet-title">音色與歌詞微調</span>
+        <button id="btn-close-stage-tune" class="icon-btn" type="button" aria-label="關閉">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div class="stack-md">
+        <div class="dock-row">
+          <span class="dock-lbl">導唱</span>
+          <input id="vocal-slider" class="slider slim-slider" type="range" min="0" max="100" step="1" value="0" aria-label="導唱音量" />
+          <span id="vocal-pct" class="dock-val">0%</span>
+        </div>
+        <div class="row-between">
+          <span class="sheet-row-lbl">顯示同步歌詞</span>
+          <button id="btn-lyrics-vis" class="switch-pill active" type="button">開</button>
+        </div>
+        <div class="row-between">
+          <span class="sheet-row-lbl">歌詞時間微調</span>
+          <div class="seg-inline">
+            <button id="off-down" class="seg-mini" type="button">−0.2s</button>
+            <button id="off-val" class="seg-mini val" type="button">0.0s</button>
+            <button id="off-up" class="seg-mini" type="button">+0.2s</button>
+          </div>
+        </div>
+        <div class="row-between">
+          <span class="sheet-row-lbl">重新對齊歌詞</span>
+          <div class="rm-lyr-tools">
+            <button id="btn-ai-align" class="tool-pill" type="button">AI 對齊</button>
+            <button id="btn-edit-lyrics" class="tool-pill" type="button" hidden>修詞</button>
+          </div>
+        </div>
+        <div class="row-between">
+          <span class="sheet-row-lbl">男女對唱色標</span>
+          <span class="legend"><i class="lg-m"></i>男 <i class="lg-f"></i>女 <i class="lg-a"></i>合</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Guest Remote Bottom Sheet: Picture & Audio Fine Tune (Thumb-Zone!) -->
   <div id="rm-tune-modal" class="modal-backdrop" hidden>
     <div class="modal-sheet" role="dialog" aria-modal="true" aria-label="畫面與音色微調">
@@ -501,7 +597,7 @@
     </div>
   </div>
 
-  <script src="/static/qr.js?v=2.9.0"></script>
-  <script src="/static/app.js?v=2.9.0"></script>
+  <script src="/static/qr.js?v=3.0.0"></script>
+  <script src="/static/app.js?v=3.0.0"></script>
 </body>
 </html>

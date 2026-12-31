@@ -558,7 +558,8 @@ body.guest-mode #btn-room-sheet {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 14px 16px 8px;
+  padding: 8px 16px 4px;
+  min-height: 44px;
 }
 
 .stage-meta {
@@ -567,8 +568,9 @@ body.guest-mode #btn-room-sheet {
 }
 
 .stage-title {
-  font-size: 16px;
-  font-weight: 700;
+  font-size: 14.5px;
+  font-weight: 800;
+  line-height: 1.22;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1002,16 +1004,305 @@ body.guest-mode #btn-room-sheet {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
 }
 
-/* Studio Mixer Dock */
-.stage-dock {
-  background: rgba(12, 12, 16, 0.78);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+/* Unified Ultra-Compact Single-Handed Thumb Dock (~136px — Shared by BOTH Solo Stage & TV Remote!) */
+.compact-dock {
+  position: relative;
+  z-index: 8;
+  flex-shrink: 0;
+  background: rgba(14, 14, 19, 0.95);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   border-top: 1px solid var(--border);
-  padding: 12px 16px 14px;
+  padding: 7px 14px 9px;
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 8px;
+}
+
+/* Floating Context Tray (Volume / Key — Pops Cleanly Directly Above Dock!) */
+.tray-panel {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: calc(100% + 8px);
+  max-width: 440px;
+  margin: 0 auto;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: rgba(20, 20, 27, 0.97);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.76);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 25;
+}
+
+.tray-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.84);
+}
+
+.tray-close {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.82);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.tray-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.tray-mute-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hi);
+  background: rgba(255, 255, 255, 0.06);
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.tray-mute-btn.muted-on {
+  border-color: rgba(251, 113, 133, 0.55);
+  background: rgba(251, 113, 133, 0.14);
+  color: #fda4af;
+}
+
+.key-grid {
+  display: grid;
+  grid-template-columns: 40px 1fr 40px;
+  gap: 8px;
+  align-items: center;
+}
+
+.key-step-box {
+  height: 38px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hi);
+  background: rgba(255, 255, 255, 0.06);
+  color: #ffffff;
+  font-size: 18px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.key-step-box:active {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.key-presets {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.key-presets button {
+  height: 38px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.key-presets button.on {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent);
+}
+
+/* Row 1: Ultra-Slim Scrubber (20px) */
+.scrub-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 20px;
+  width: 100%;
+}
+
+.time-num.r {
+  text-align: right;
+}
+
+.slider.slim-slider {
+  height: 24px;
+  padding: 10px 0;
+}
+
+.slider.slim-slider::-webkit-slider-thumb {
+  width: 14px;
+  height: 14px;
+}
+
+.slider.slim-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+}
+
+/* Row 2: Symmetrical 5-Slot Transport (50px) */
+.transport-5 {
+  display: grid;
+  grid-template-columns: 42px 44px 52px 44px 42px;
+  align-items: center;
+  justify-content: space-between;
+  height: 50px;
+  width: 100%;
+  max-width: 480px;
+  margin: 0 auto;
+  padding: 0 4px;
+}
+
+.t-icon-btn {
+  width: 40px;
+  height: 40px;
+  margin: 0 auto;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.84);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.t-icon-btn.soft {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.t-icon-btn.active {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.36);
+  color: #ffffff;
+}
+
+.t-icon-btn:active {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.circle-btn.primary.t-play-hero {
+  width: 50px;
+  height: 50px;
+  margin: 0 auto;
+  box-shadow: 0 6px 20px rgba(255, 255, 255, 0.18);
+}
+
+/* Row 3: 3 Equal-Width Studio Control Tiles (Zero Gaps, Zero Emojis!) */
+.tile-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+  max-width: 480px;
+  margin: 0 auto;
+}
+
+.ctrl-tile {
+  height: 36px;
+  padding: 0 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease, transform 0.1s ease;
+}
+
+.ctrl-tile:active {
+  transform: scale(0.97);
+}
+
+.ctrl-tile svg {
+  opacity: 0.82;
+  flex-shrink: 0;
+}
+
+.ctrl-tile.v-guide {
+  background: rgba(77, 163, 255, 0.16);
+  border-color: rgba(77, 163, 255, 0.52);
+  color: #93c5fd;
+}
+
+.ctrl-tile.v-guide svg {
+  opacity: 1;
+  color: #60a5fa;
+}
+
+.ctrl-tile.v-orig {
+  background: rgba(255, 126, 182, 0.16);
+  border-color: rgba(255, 126, 182, 0.55);
+  color: #fbcfe8;
+}
+
+.ctrl-tile.v-orig svg {
+  opacity: 1;
+  color: #f472b6;
+}
+
+.v-dots {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 1px;
+}
+
+.v-dots i {
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.22);
+  transition: background 0.18s ease;
+}
+
+.v-dots i.on {
+  background: currentColor;
+}
+
+.ctrl-tile.open {
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.42);
+  color: #ffffff;
+}
+
+.ctrl-tile.open svg {
+  opacity: 1;
+}
+
+.ctrl-tile.accent-shift {
+  border-color: rgba(77, 163, 255, 0.45);
+  color: #93c5fd;
+}
+
+.ctrl-tile.muted-on {
+  border-color: rgba(251, 113, 133, 0.45);
+  color: #fda4af;
 }
 
 .dock-row {
@@ -1995,34 +2286,35 @@ body.tv-mode.tv-has-song.tv-hud-idle .tv-corner:hover {
   min-height: 0;
 }
 
-/* Upper Eyes-Only Zone: Song Identity + Always-Glanceable Live Sync Lyrics */
+/* Upper Eyes-Only Zone: Slim Song Strip + 67%+ Glanceable Live Sync Lyrics */
 .rm-eyes-zone {
   flex: 1 1 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px 16px 10px;
+  gap: 8px;
+  padding: 8px 14px 6px;
   overflow: hidden;
 }
 
 .rm-now-head {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   flex-shrink: 0;
+  min-height: 40px;
 }
 
 .rm-thumb-sm {
-  width: 48px;
-  height: 48px;
-  border-radius: 11px;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
 }
 
 .rm-title-lg {
-  font-size: 16px;
+  font-size: 14.5px;
   font-weight: 800;
-  margin-top: 2px;
+  line-height: 1.22;
 }
 
 .rm-artist-inline {
@@ -2041,126 +2333,17 @@ body.tv-mode.tv-has-song.tv-hud-idle .tv-corner:hover {
 .rm-eyes-lyrics {
   flex: 1 1 0;
   min-height: 56px;
-  border-radius: 18px;
-  background: rgba(255, 255, 255, 0.03);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.025);
   border: 1px solid var(--border);
-  padding: 4px 14px;
+  padding: 2px 12px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
-/* Lower Natural Thumb-Zone Dock: Pinned Directly Above Bottom Nav! */
 .rm-thumb-dock {
-  flex-shrink: 0;
-  background: rgba(16, 16, 22, 0.96);
-  border-top: 1px solid var(--border);
-  padding: 10px 16px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.rm-arc-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.rm-arc-pills {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.rm-subtle-pill {
-  height: 34px;
-  padding: 0 13px;
-  border-radius: 11px;
-  background: rgba(255, 255, 255, 0.06);
-  border-color: var(--border);
-  color: rgba(255, 255, 255, 0.86);
-  font-size: 12.5px;
-}
-
-.rm-key-stepper .step-btn,
-.rm-key-stepper .step-mid {
-  height: 34px;
-}
-
-.rm-scrub-block {
-  display: block;
-}
-
-.rm-scrubber {
-  display: block;
-  width: 100%;
-  flex: none;
-  height: 30px;
-  padding: 12px 0;
-  min-height: 0;
-}
-
-.rm-time-row {
-  display: flex;
-  justify-content: space-between;
-  margin-top: -6px;
-}
-
-.rm-slider-row {
-  gap: 8px;
-}
-
-.rm-vocal-seg {
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 3px;
-  gap: 4px;
-}
-
-.rm-vocal-seg .seg-btn {
-  border: none;
-  background: transparent;
-  height: 36px;
-  border-radius: 9px;
-}
-
-.rm-vocal-seg .seg-btn.active {
-  background: var(--accent);
-  color: var(--accent-fg);
-}
-
-.rm-transport-main {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding-top: 2px;
-}
-
-.rm-act-btn {
-  flex: 1;
-  width: auto;
-  height: 54px;
-  border-radius: 16px;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.rm-btn-cap {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: rgba(255, 255, 255, 0.82);
-  line-height: 1;
-}
-
-.circle-btn.primary.rm-play-hero {
-  width: 66px;
-  height: 66px;
-  flex-shrink: 0;
-  box-shadow: 0 8px 24px rgba(255, 255, 255, 0.18);
+  /* Inherits exact unified .compact-dock geometry (~136px) */
 }
 
 .vol-step-btn {

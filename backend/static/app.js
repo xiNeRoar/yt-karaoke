@@ -1084,6 +1084,9 @@
       }
     } catch (_e) {}
     closeRoomSheet();
+    closeStageTrays();
+    closeRmTrays();
+    if ($("stage-tune-modal")) $("stage-tune-modal").hidden = true;
     if ($("rm-tune-modal")) $("rm-tune-modal").hidden = true;
     if ($("rm-danmaku-modal")) $("rm-danmaku-modal").hidden = true;
     renderSearchList();
@@ -1301,6 +1304,8 @@
   }
 
   function switchTab(tab) {
+    closeStageTrays();
+    closeRmTrays();
     appState.activeTab = tab;
     const isGuest = appState.role === "guest";
     const onStage = (tab === "stage" && !isGuest);
@@ -1896,9 +1901,7 @@
       rmV.value = String(vv);
       paintSliderFill(rmV);
       $("rm-vocal-pct").textContent = `${vv}%`;
-      document.querySelectorAll("[data-rmix]").forEach((b) => {
-        b.classList.toggle("active", Number(b.dataset.rmix) === vv);
-      });
+      renderVocalTile("rm", vv);
     }
 
     const mv = p.muted ? 0 : Math.round(Number(p.master_volume !== undefined ? p.master_volume : 100));
@@ -1910,10 +1913,11 @@
       $("rm-btn-mute").classList.toggle("muted-on", !!p.muted || mv === 0);
       setHidden($("rm-ic-vol-on"), !!p.muted || mv === 0);
       setHidden($("rm-ic-vol-off"), !(!!p.muted || mv === 0));
+      renderVolTile("rm", mv, !!p.muted || mv === 0);
     }
 
     const semi = Number(p.semitones || 0);
-    $("rm-key-val").textContent = semi === 0 ? "原調" : (semi > 0 ? `+${semi}` : `${semi}`);
+    renderKeyTile("rm", semi);
     setHidden($("rm-ic-play"), isPlaying);
     setHidden($("rm-ic-pause"), !isPlaying);
 
@@ -2470,6 +2474,88 @@
     sendPwaHeartbeat(false);
   };
 
+  function renderVocalTile(prefix, pct) {
+    const v = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+    const tile = $(`btn-${prefix}-vocal-cycle`);
+    const lbl = $(`lbl-${prefix}-vocal`);
+    const dots = $(`dots-${prefix}-vocal`);
+    const modeIdx = v === 0 ? 0 : (v < 95 ? 1 : 2);
+    if (tile) {
+      tile.classList.toggle("v-guide", modeIdx === 1);
+      tile.classList.toggle("v-orig", modeIdx === 2);
+    }
+    setHidden($(`ic-${prefix}-vocal-off`), modeIdx !== 0);
+    setHidden($(`ic-${prefix}-vocal-guide`), modeIdx !== 1);
+    setHidden($(`ic-${prefix}-vocal-orig`), modeIdx !== 2);
+    if (lbl) {
+      lbl.textContent = modeIdx === 0 ? "純伴奏" : (modeIdx === 2 ? "開原唱" : (v === 25 ? "微導唱" : `導唱 ${v}%`));
+    }
+    if (dots) {
+      dots.querySelectorAll("i").forEach((d, i) => d.classList.toggle("on", i === modeIdx));
+    }
+  }
+
+  function renderVolTile(prefix, pct, muted) {
+    const eff = muted ? 0 : Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+    const tile = $(`btn-${prefix}-vol-tile`);
+    const lbl = $(`lbl-${prefix}-vol`);
+    setHidden($(`ic-${prefix}-tile-vol-on`), eff === 0);
+    setHidden($(`ic-${prefix}-tile-vol-off`), eff !== 0);
+    if (lbl) lbl.textContent = eff === 0 ? "靜音" : `${eff}%`;
+    if (tile) tile.classList.toggle("muted-on", eff === 0);
+  }
+
+  function renderKeyTile(prefix, semi) {
+    const s = Math.max(-6, Math.min(6, Math.round(Number(semi) || 0)));
+    const tile = $(`btn-${prefix}-key-tile`);
+    const lbl = $(`lbl-${prefix}-key`);
+    if (lbl) lbl.textContent = s === 0 ? "原調" : (s > 0 ? `升 ${s}` : `降 ${Math.abs(s)}`);
+    if (tile) tile.classList.toggle("accent-shift", s !== 0);
+    const presets = $(`${prefix}-key-presets`);
+    if (presets) {
+      presets.querySelectorAll("button").forEach((b) => {
+        const val = Number(b.dataset.sk !== undefined ? b.dataset.sk : b.dataset.rk);
+        b.classList.toggle("on", val === s);
+      });
+    }
+  }
+
+  function closeStageTrays() {
+    for (const k of ["vol", "key"]) {
+      if ($(`stage-tray-${k}`)) $(`stage-tray-${k}`).hidden = true;
+      if ($(`btn-stage-${k}-tile`)) $(`btn-stage-${k}-tile`).classList.remove("open");
+    }
+  }
+
+  function toggleStageTray(which) {
+    const tray = $(`stage-tray-${which}`);
+    if (!tray) return;
+    const willOpen = tray.hidden;
+    closeStageTrays();
+    if (willOpen) {
+      tray.hidden = false;
+      if ($(`btn-stage-${which}-tile`)) $(`btn-stage-${which}-tile`).classList.add("open");
+    }
+  }
+
+  function closeRmTrays() {
+    for (const k of ["vol", "key"]) {
+      if ($(`rm-tray-${k}`)) $(`rm-tray-${k}`).hidden = true;
+      if ($(`btn-rm-${k}-tile`)) $(`btn-rm-${k}-tile`).classList.remove("open");
+    }
+  }
+
+  function toggleRmTray(which) {
+    const tray = $(`rm-tray-${which}`);
+    if (!tray) return;
+    const willOpen = tray.hidden;
+    closeRmTrays();
+    if (willOpen) {
+      tray.hidden = false;
+      if ($(`btn-rm-${which}-tile`)) $(`btn-rm-${which}-tile`).classList.add("open");
+    }
+  }
+
   function setVocalPct(pct) {
     const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
     engine.setVocalVolume(clamped / 100);
@@ -2477,9 +2563,7 @@
     vSl.value = String(clamped);
     paintSliderFill(vSl);
     $("vocal-pct").textContent = `${clamped}%`;
-    document.querySelectorAll("[data-vp]").forEach((b) => {
-      b.classList.toggle("active", Number(b.dataset.vp) === clamped);
-    });
+    renderVocalTile("stage", clamped);
   }
 
   function setMasterPct(pct) {
@@ -2497,6 +2581,7 @@
     $("btn-mute").classList.toggle("muted-on", engine.muted || eff === 0);
     setHidden($("ic-vol-on"), engine.muted || eff === 0);
     setHidden($("ic-vol-off"), !(engine.muted || eff === 0));
+    renderVolTile("stage", eff, engine.muted || eff === 0);
   }
 
   function updatePlayButtons() {
@@ -2518,11 +2603,14 @@
   }
 
   function updateStageControls() {
-    const s = engine.semitones;
-    $("key-val").textContent = s === 0 ? "原調" : (s > 0 ? `+${s}` : `${s}`);
+    renderKeyTile("stage", engine.semitones);
     const off = stage.lyricsOffset;
     $("off-val").textContent = off === 0 ? "0.0s" : (off > 0 ? `+${off.toFixed(1)}s` : `${off.toFixed(1)}s`);
-    $("btn-lyrics-vis").classList.toggle("active", stage.lyricsVisible);
+    const lyrBtn = $("btn-lyrics-vis");
+    if (lyrBtn) {
+      lyrBtn.textContent = stage.lyricsVisible ? "開" : "關";
+      lyrBtn.classList.toggle("active", stage.lyricsVisible);
+    }
     $("btn-mv").classList.toggle("active", stage.mvOn);
     updateStageEmptyAndStandby();
   }
@@ -3152,11 +3240,39 @@
       updateStageControls();
       if (appState.role === "host") sendHostSync();
     });
+    const closeStageTuneModal = () => {
+      if ($("stage-tune-modal")) $("stage-tune-modal").hidden = true;
+      if ($("btn-lyrics-tune")) $("btn-lyrics-tune").classList.remove("active");
+    };
     $("btn-lyrics-tune").addEventListener("click", () => {
-      const tb = $("tune-bar");
-      tb.hidden = !tb.hidden;
-      $("btn-lyrics-tune").classList.toggle("active", !tb.hidden);
+      closeStageTrays();
+      const m = $("stage-tune-modal");
+      if (!m) return;
+      const willOpen = m.hidden;
+      m.hidden = !willOpen;
+      $("btn-lyrics-tune").classList.toggle("active", willOpen);
     });
+    if ($("btn-close-stage-tune")) $("btn-close-stage-tune").addEventListener("click", closeStageTuneModal);
+    if ($("stage-tune-modal")) {
+      $("stage-tune-modal").addEventListener("click", (e) => { if (e.target === $("stage-tune-modal")) closeStageTuneModal(); });
+    }
+    if ($("btn-stage-vol-tile")) $("btn-stage-vol-tile").addEventListener("click", () => toggleStageTray("vol"));
+    if ($("btn-close-stage-vol")) $("btn-close-stage-vol").addEventListener("click", closeStageTrays);
+    if ($("btn-stage-key-tile")) $("btn-stage-key-tile").addEventListener("click", () => toggleStageTray("key"));
+    if ($("btn-close-stage-key")) $("btn-close-stage-key").addEventListener("click", closeStageTrays);
+    if ($("btn-stage-vocal-cycle")) {
+      $("btn-stage-vocal-cycle").addEventListener("click", () => {
+        closeStageTrays();
+        const cur = Math.round(engine.vocalVolume * 100);
+        const next = cur === 0 ? 25 : (cur < 95 ? 100 : 0);
+        setVocalPct(next);
+        if (appState.role === "host") sendHostSync();
+        showToast(next === 0 ? "純伴奏" : (next >= 95 ? "開原唱" : "微導唱"));
+      });
+    }
+    if ($("stage-main-area")) {
+      $("stage-main-area").addEventListener("click", () => closeStageTrays());
+    }
     $("btn-tv-stage").addEventListener("click", () => {
       if (appState.role === "solo") {
         // Turn phone directly into TV fullscreen (and offer K room via sheet if desired)
@@ -3348,7 +3464,9 @@
     };
     $("key-down").addEventListener("click", () => applyStageKey(engine.semitones - 1));
     $("key-up").addEventListener("click", () => applyStageKey(engine.semitones + 1));
-    $("key-val").addEventListener("click", () => applyStageKey(0));
+    document.querySelectorAll("[data-sk]").forEach((b) => {
+      b.addEventListener("click", () => applyStageKey(Number(b.dataset.sk)));
+    });
 
     async function togglePlayPause() {
       if (!engine.instBuf) {
@@ -3390,9 +3508,7 @@
       stage.rmVocalLockUntil = nowMs + 700;
       $("rm-vocal-pct").textContent = `${v}%`;
       paintSliderFill(rmVoc);
-      document.querySelectorAll("[data-rmix]").forEach((b) => {
-        b.classList.toggle("active", Number(b.dataset.rmix) === v);
-      });
+      renderVocalTile("rm", v);
       if (forceSend || (nowMs - lastRmVocSendAt) >= 80) {
         lastRmVocSendAt = nowMs;
         sendWs({ type: "set_vocal_volume", value: v });
@@ -3403,13 +3519,23 @@
     rmVoc.addEventListener("change", () => { stage.rmVocalDragging = false; commitRmVocal(true); });
     rmVoc.addEventListener("pointerup", () => { stage.rmVocalDragging = false; commitRmVocal(true); });
     rmVoc.addEventListener("pointercancel", () => { stage.rmVocalDragging = false; commitRmVocal(true); });
-    document.querySelectorAll("[data-rmix]").forEach((b) => {
-      b.addEventListener("click", () => {
-        const v = Number(b.dataset.rmix);
-        rmVoc.value = String(v);
+    if ($("btn-rm-vocal-cycle")) {
+      $("btn-rm-vocal-cycle").addEventListener("click", () => {
+        closeRmTrays();
+        const cur = Math.round(Number(rmVoc.value) || 0);
+        const next = cur === 0 ? 25 : (cur < 95 ? 100 : 0);
+        rmVoc.value = String(next);
         commitRmVocal(true);
+        showToast(next === 0 ? "電視：純伴奏" : (next >= 95 ? "電視：開原唱" : "電視：微導唱"));
       });
-    });
+    }
+    if ($("btn-rm-vol-tile")) $("btn-rm-vol-tile").addEventListener("click", () => toggleRmTray("vol"));
+    if ($("btn-close-rm-vol")) $("btn-close-rm-vol").addEventListener("click", closeRmTrays);
+    if ($("btn-rm-key-tile")) $("btn-rm-key-tile").addEventListener("click", () => toggleRmTray("key"));
+    if ($("btn-close-rm-key")) $("btn-close-rm-key").addEventListener("click", closeRmTrays);
+    if ($("rm-eyes-zone")) {
+      $("rm-eyes-zone").addEventListener("click", () => closeRmTrays());
+    }
 
     if ($("rm-master-slider")) {
       const rmMas = $("rm-master-slider");
@@ -3428,6 +3554,7 @@
         $("rm-master-pct").textContent = `${muted ? 0 : v}%`;
         paintSliderFill(rmMas);
         paintRmMuteIcons(v, muted);
+        renderVolTile("rm", v, muted);
         if (forceSend || (nowMs - lastRmMasSendAt) >= 80) {
           lastRmMasSendAt = nowMs;
           sendWs({ type: "set_master_volume", value: v, muted });
@@ -3482,6 +3609,7 @@
     };
     if ($("rm-drawer-tune-btn")) {
       $("rm-drawer-tune-btn").addEventListener("click", () => {
+        closeRmTrays();
         const m = $("rm-tune-modal");
         if (!m) return;
         const willOpen = m.hidden;
@@ -3496,6 +3624,7 @@
     }
     if ($("rm-drawer-danmaku-btn")) {
       $("rm-drawer-danmaku-btn").addEventListener("click", () => {
+        closeRmTrays();
         const m = $("rm-danmaku-modal");
         if (!m) return;
         const willOpen = m.hidden;
@@ -3512,15 +3641,22 @@
     if ($("rm-danmaku-modal")) {
       $("rm-danmaku-modal").addEventListener("click", (e) => { if (e.target === $("rm-danmaku-modal")) closeRmDanmakuModal(); });
     }
+    const applyRmKey = (next) => {
+      const clamped = Math.max(-6, Math.min(6, Math.round(Number(next) || 0)));
+      renderKeyTile("rm", clamped);
+      sendWs({ type: "set_semitones", value: clamped });
+    };
     $("rm-key-down").addEventListener("click", () => {
       const cur = Number(room.snapshot?.player?.semitones || 0);
-      sendWs({ type: "set_semitones", value: Math.max(-6, cur - 1) });
+      applyRmKey(cur - 1);
     });
     $("rm-key-up").addEventListener("click", () => {
       const cur = Number(room.snapshot?.player?.semitones || 0);
-      sendWs({ type: "set_semitones", value: Math.min(6, cur + 1) });
+      applyRmKey(cur + 1);
     });
-    $("rm-key-val").addEventListener("click", () => sendWs({ type: "set_semitones", value: 0 }));
+    document.querySelectorAll("[data-rk]").forEach((b) => {
+      b.addEventListener("click", () => applyRmKey(Number(b.dataset.rk)));
+    });
     $("rm-replay").addEventListener("click", () => sendWs({ type: "replay" }));
     $("rm-pause").addEventListener("click", () => {
       if (!(room.snapshot && room.snapshot.current) && room.snapshot && Array.isArray(room.snapshot.queue) && room.snapshot.queue.length > 0) {
@@ -3697,15 +3833,13 @@
         return;
       }
       if (e.key === "Escape") {
+        closeStageTrays();
+        closeRmTrays();
         if (!$("room-modal").hidden) { closeRoomSheet(); return; }
+        if ($("stage-tune-modal") && !$("stage-tune-modal").hidden) { closeStageTuneModal(); return; }
         if ($("rm-tune-modal") && !$("rm-tune-modal").hidden) { closeRmTuneModal(); return; }
         if ($("rm-danmaku-modal") && !$("rm-danmaku-modal").hidden) { closeRmDanmakuModal(); return; }
         if ($("lyrics-edit-modal") && !$("lyrics-edit-modal").hidden) { $("lyrics-edit-modal").hidden = true; return; }
-        if ($("tune-bar") && !$("tune-bar").hidden) {
-          $("tune-bar").hidden = true;
-          $("btn-lyrics-tune").classList.remove("active");
-          return;
-        }
       }
       const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable)) {

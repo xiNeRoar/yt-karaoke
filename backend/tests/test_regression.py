@@ -4539,9 +4539,9 @@ def test_full_stack_hardening_invariants() -> None:
     wf_css = (ROOT / "gateway" / "static" / "app.css").read_text(encoding="utf-8")
     wf_js = (ROOT / "gateway" / "static" / "app.js").read_text(encoding="utf-8")
     kr_py = (ROOT / "gateway" / "ktv_rooms.py").read_text(encoding="utf-8")
-    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=2.9.0" in wf_html
-    for tok in ('id="stage-main-area"', 'id="btn-top-next"', 'class="rm-eyes-zone"', 'class="rm-thumb-dock"', 'id="rm-tune-modal"', 'id="rm-danmaku-modal"'):
-        assert tok in wf_html, f"Missing v2.9.0 thumb-zone/split-stage HTML invariant: {tok}"
+    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=3.0.0" in wf_html
+    for tok in ('id="stage-main-area"', 'id="btn-top-next"', 'class="rm-eyes-zone"', 'class="compact-dock rm-thumb-dock"', 'class="compact-dock stage-dock"', 'id="stage-tune-modal"', 'id="rm-tune-modal"', 'id="rm-danmaku-modal"', 'id="btn-stage-vocal-cycle"', 'id="btn-rm-vocal-cycle"'):
+        assert tok in wf_html, f"Missing v3.0.0 unified thumb-dock HTML invariant: {tok}"
     # Root Scroll-Container Invariant: NEVER put overflow-x: hidden + overscroll-behavior-y: none on `html, body`
     # (turns `body` into a nested scroll container that blocks Chrome mouse-wheel chaining & breaks position:sticky!)
     gw_css = (GATEWAY / "static" / "app.css").read_text(encoding="utf-8")
@@ -4550,10 +4550,10 @@ def test_full_stack_hardening_invariants() -> None:
     assert "html, body {" not in gw_css, "html and body must stay split so body never becomes a nested scroll trap!"
     assert "overflow-x: clip;" in gw_css, "html must use overflow-x: clip (not hidden) to preserve viewport scroll & sticky top-bar!"
     assert "--topbar-h: 52px;" in gw_css and "top: calc(var(--topbar-h) + env(safe-area-inset-top, 0px));" in gw_css, "Sticky search-head must dock seamlessly below --topbar-h!"
-    for tok in (".lyrics-waterfall", "mask-image:", ".wf-line.is-active", ".wf-word.w-cur", "body.stage-tab-active .app-shell", "body.remote-tab-active .app-shell", "body.guest-mode .brand", ".rm-thumb-dock", ".rm-eyes-zone", ".stage-main-area.mv-split", "body.tv-mode:not(.tv-has-song) .stage-head", "body.tv-mode .lyrics-waterfall", ".yt-badge"):
-        assert tok in wf_css, f"Missing waterfall/search/v2.9.0 CSS invariant: {tok}"
-    for tok in ("buildWaterfallLyrics", "renderWaterfallFrame", "paintWaterfallWords", "scrollWaterfallToNode", "seekToLyricTime", "wfManualUntil", "searchSeq", "yt-badge", "cleanTvTitle", "remote-tab-active", "rm-tune-modal", "rm-danmaku-modal"):
-        assert tok in wf_js, f"Missing waterfall/search/v2.9.0 JS invariant: {tok}"
+    for tok in (".lyrics-waterfall", "mask-image:", ".wf-line.is-active", ".wf-word.w-cur", "body.stage-tab-active .app-shell", "body.remote-tab-active .app-shell", "body.guest-mode .brand", ".compact-dock", ".tray-panel", ".tile-row-3", ".ctrl-tile.v-guide", ".ctrl-tile.v-orig", ".rm-thumb-dock", ".rm-eyes-zone", ".stage-main-area.mv-split", "body.tv-mode:not(.tv-has-song) .stage-head", "body.tv-mode .lyrics-waterfall", ".yt-badge"):
+        assert tok in wf_css, f"Missing waterfall/search/v3.0.0 CSS invariant: {tok}"
+    for tok in ("buildWaterfallLyrics", "renderWaterfallFrame", "paintWaterfallWords", "scrollWaterfallToNode", "seekToLyricTime", "wfManualUntil", "searchSeq", "yt-badge", "cleanTvTitle", "remote-tab-active", "stage-tune-modal", "rm-tune-modal", "rm-danmaku-modal", "renderVocalTile", "toggleStageTray", "toggleRmTray"):
+        assert tok in wf_js, f"Missing waterfall/search/v3.0.0 JS invariant: {tok}"
     for tok in ("_fetch_youtube_innertube_search", "_fetch_youtube_html_search", "_YT_CONSENT_COOKIE", "youtubei/v1/search"):
         assert tok in kr_py, f"Missing multi-layer YouTube search invariant: {tok}"
 
@@ -4998,7 +4998,7 @@ def test_web_acceleration_and_k_room_completeness_v270() -> None:
     bmain.rooms = test_rm
     try:
         client = TestClient(bmain.app, client=("127.0.0.1", 50000))
-        r_js = client.get("/static/app.js?v=2.9.0", headers={"Accept-Encoding": "gzip"})
+        r_js = client.get("/static/app.js?v=3.0.0", headers={"Accept-Encoding": "gzip"})
         assert r_js.status_code == 200
         assert r_js.headers.get("content-encoding") == "gzip", f"Expected gzip on /static/app.js, got {r_js.headers}"
         assert "immutable" in r_js.headers.get("cache-control", ""), f"Expected immutable Cache-Control: {r_js.headers}"
