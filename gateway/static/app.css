@@ -880,9 +880,15 @@ body.stage-tab-active .view-stage {
   -webkit-appearance: none;
   appearance: none;
   flex: 1;
-  height: 24px;
-  padding: 10px 0;
-  background: rgba(255, 255, 255, 0.22);
+  height: 34px;
+  padding: 14px 0;
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    var(--accent) var(--pct, 0%),
+    rgba(255, 255, 255, 0.2) var(--pct, 0%),
+    rgba(255, 255, 255, 0.2) 100%
+  );
   background-clip: content-box;
   border-radius: 999px;
   outline: none;
@@ -893,11 +899,25 @@ body.stage-tab-active .view-stage {
 .slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
   background: #ffffff;
-  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
+  transition: transform 0.12s ease;
+}
+
+.slider:active::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+.slider::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
 }
 
 /* Studio Mixer Dock */
@@ -1427,8 +1447,14 @@ body.tv-mode .stage-head {
 }
 
 body.tv-mode .stage-title {
-  font-size: 20px;
-  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85);
+  font-size: 21px;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.92);
+}
+
+body.tv-mode .stage-artist {
+  font-size: 13.5px;
+  color: rgba(244, 244, 246, 0.8);
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.9);
 }
 
 body.tv-mode .stage-canvas {
@@ -1444,8 +1470,26 @@ body.tv-mode .mv-wrap {
   border-radius: 0;
   aspect-ratio: auto;
   z-index: 1;
-  opacity: 0.48;
+  opacity: 0.94;
   pointer-events: none;
+}
+
+/* Cinematic gradient scrim over TV MV: keeps the video bright & clear in the middle while giving
+   razor-sharp contrast to the lower-third YouTube/KTV subtitles and top song header! */
+body.tv-mode .stage-canvas::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0.56) 0%,
+    rgba(0, 0, 0, 0.04) 22%,
+    rgba(0, 0, 0, 0.02) 52%,
+    rgba(0, 0, 0, 0.62) 78%,
+    rgba(0, 0, 0, 0.92) 100%
+  );
 }
 
 body.tv-mode .stage-loading {
@@ -1454,9 +1498,9 @@ body.tv-mode .stage-loading {
 }
 
 body.tv-mode .toast {
-  top: auto;
-  bottom: 28px;
-  transform: translateX(-50%) translateY(10px);
+  top: 24px;
+  bottom: auto;
+  transform: translateX(-50%) translateY(-10px);
 }
 
 body.tv-mode .toast.show {
@@ -1468,41 +1512,158 @@ body.tv-mode .lyrics-waterfall {
 }
 
 body.tv-mode .ktv-line {
-  font-size: clamp(36px, 5.4vw, 84px);
+  font-size: clamp(34px, 4.6vw, 72px);
 }
 
+body.tv-mode .lyrics-dual {
+  gap: clamp(12px, 2vh, 22px);
+  max-width: 1520px;
+}
+
+/* Standby (no song): centered QR & PIN; Active song: LOWER-THIRD YouTube/KTV subtitle band! */
 body.tv-mode .lyrics-stage,
 body.tv-mode .lyrics-stage.wf-active {
-  padding: 40px 6%;
+  padding: 36px 5.5%;
   align-items: center;
   justify-content: center;
+}
+
+body.tv-mode.tv-has-song .lyrics-stage,
+body.tv-mode.tv-has-song .lyrics-stage.wf-active {
+  justify-content: flex-end;
+  padding: 0 5.5% clamp(26px, 6vh, 64px);
+}
+
+.tv-hud-pill {
+  position: absolute;
+  top: 26px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  padding: 10px 22px;
+  border-radius: 999px;
+  background: rgba(12, 12, 18, 0.86);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+}
+
+.tv-progress-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.14);
+  z-index: 20;
+  pointer-events: none;
+}
+
+.tv-progress-fill {
+  width: 0%;
+  height: 100%;
+  background: linear-gradient(90deg, var(--blue), #ffffff);
+  transition: width 0.2s linear;
 }
 
 .tv-standby {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 18px;
+  gap: 22px;
+  max-width: 720px;
+}
+
+.tv-standby-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 16px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  color: #6ee7b7;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.tv-standby-card {
+  display: flex;
+  align-items: center;
+  gap: clamp(20px, 3.6vw, 40px);
+  padding: clamp(20px, 3vw, 32px);
+  border-radius: 26px;
+  background: rgba(18, 18, 24, 0.84);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
 }
 
 .tv-standby-qr {
   background: #ffffff;
   padding: 14px;
   border-radius: 18px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-shrink: 0;
+}
+
+.tv-standby-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  text-align: left;
+}
+
+.tv-standby-k {
+  font-size: 15px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.72);
 }
 
 .tv-standby-code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: clamp(32px, 5vw, 56px);
+  font-size: clamp(36px, 5vw, 60px);
   font-weight: 800;
-  letter-spacing: 0.18em;
+  letter-spacing: 0.16em;
+  line-height: 1.05;
+}
+
+.tv-standby-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13.5px;
+  color: var(--blue);
+  font-weight: 600;
 }
 
 .tv-standby-peers {
-  font-size: 15px;
-  color: rgba(255, 255, 255, 0.72);
+  font-size: 14.5px;
+  color: rgba(255, 255, 255, 0.78);
   font-weight: 600;
+}
+
+.tv-standby-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .tv-standby-card {
+    flex-direction: column;
+    text-align: center;
+  }
+  .tv-standby-meta {
+    align-items: center;
+    text-align: center;
+  }
 }
 
 .tv-corner {
@@ -1513,11 +1674,20 @@ body.tv-mode .lyrics-stage.wf-active {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 10px;
+  padding: 7px 10px;
   border-radius: 14px;
-  background: rgba(12, 12, 16, 0.76);
+  background: rgba(12, 12, 16, 0.68);
   backdrop-filter: blur(12px);
   border: 1px solid rgba(255, 255, 255, 0.14);
+  transition: opacity 0.35s ease;
+}
+
+body.tv-mode.tv-has-song.tv-hud-idle .tv-corner {
+  opacity: 0.42;
+}
+
+body.tv-mode.tv-has-song.tv-hud-idle .tv-corner:hover {
+  opacity: 1;
 }
 
 .tv-corner-qr {
@@ -1725,7 +1895,23 @@ body.tv-mode .lyrics-stage.wf-active {
   font-weight: 600;
 }
 
-/* Guest Remote Scrubber & Live Follow-Along Lyrics */
+/* Guest Remote Ergonomic Single-Screen Console */
+.view-remote {
+  gap: 10px;
+  padding-bottom: 24px;
+}
+
+.rm-hero-card {
+  padding: 12px 14px 10px;
+}
+
+.rm-pick-pill {
+  flex-shrink: 0;
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent);
+}
+
 .rm-scrub-wrap {
   display: flex;
   align-items: center;
@@ -1734,7 +1920,115 @@ body.tv-mode .lyrics-stage.wf-active {
 
 .rm-scrubber {
   width: 100%;
-  height: 22px;
+}
+
+.rm-transport-card {
+  padding: 14px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.rm-transport-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-evenly;
+  gap: 16px;
+}
+
+.rm-act-btn {
+  width: 68px;
+  height: 54px;
+  border-radius: 16px;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rm-btn-cap {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.78);
+  line-height: 1;
+}
+
+.circle-btn.primary.rm-play-hero {
+  width: 62px;
+  height: 62px;
+  box-shadow: 0 8px 24px rgba(255, 255, 255, 0.16);
+}
+
+.rm-sub-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.rm-quick-toggles {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.rm-mixer-card {
+  padding: 13px 14px;
+  gap: 10px;
+}
+
+.rm-slider-row {
+  gap: 8px;
+}
+
+.rm-vol-row {
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.vol-step-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hi);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.vol-step-btn:active {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.rm-drawer-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.rm-drawer-pill {
+  height: 40px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hi);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rm-drawer-pill.active {
+  background: rgba(77, 163, 255, 0.16);
+  border-color: rgba(77, 163, 255, 0.55);
+  color: #93c5fd;
 }
 
 .rm-lyr-tools {

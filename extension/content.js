@@ -728,9 +728,11 @@
     }
 
     setMasterVolume(vol) {
-      this.masterVolume = Math.max(0, Math.min(1.5, vol));
+      const clamped = Math.max(0, Math.min(1.5, Number(vol) || 0));
+      this.masterVolume = clamped;
       if (this.masterGain && this.ctx) {
-        this.masterGain.gain.setTargetAtTime(this.masterVolume, this.ctx.currentTime, 0.02);
+        const eff = clamped <= 0.001 ? 0.0 : (clamped <= 1.0 ? Math.pow(clamped, 1.85) : clamped);
+        this.masterGain.gain.setTargetAtTime(eff, this.ctx.currentTime, 0.02);
       }
     }
 

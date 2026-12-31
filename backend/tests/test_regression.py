@@ -4539,7 +4539,7 @@ def test_full_stack_hardening_invariants() -> None:
     wf_css = (ROOT / "gateway" / "static" / "app.css").read_text(encoding="utf-8")
     wf_js = (ROOT / "gateway" / "static" / "app.js").read_text(encoding="utf-8")
     kr_py = (ROOT / "gateway" / "ktv_rooms.py").read_text(encoding="utf-8")
-    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=2.7.3" in wf_html
+    assert 'id="lyrics-waterfall"' in wf_html and 'id="wf-list"' in wf_html and "?v=2.8.0" in wf_html
     # Root Scroll-Container Invariant: NEVER put overflow-x: hidden + overscroll-behavior-y: none on `html, body`
     # (turns `body` into a nested scroll container that blocks Chrome mouse-wheel chaining & breaks position:sticky!)
     gw_css = (GATEWAY / "static" / "app.css").read_text(encoding="utf-8")
@@ -4996,7 +4996,7 @@ def test_web_acceleration_and_k_room_completeness_v270() -> None:
     bmain.rooms = test_rm
     try:
         client = TestClient(bmain.app, client=("127.0.0.1", 50000))
-        r_js = client.get("/static/app.js?v=2.7.3", headers={"Accept-Encoding": "gzip"})
+        r_js = client.get("/static/app.js?v=2.8.0", headers={"Accept-Encoding": "gzip"})
         assert r_js.status_code == 200
         assert r_js.headers.get("content-encoding") == "gzip", f"Expected gzip on /static/app.js, got {r_js.headers}"
         assert "immutable" in r_js.headers.get("cache-control", ""), f"Expected immutable Cache-Control: {r_js.headers}"
@@ -5135,8 +5135,22 @@ def test_web_acceleration_and_k_room_completeness_v270() -> None:
     assert play_body.index("ensureLyricsStarted()") < play_body.index("await engine.loadAndPlay("), (
         "Lyrics loading must start in parallel BEFORE awaiting engine.loadAndPlay!"
     )
-    for id_tok in ('id="rm-scrubber"', 'id="rm-lyrics-card"', 'id="rm-mv-toggle"', 'id="rm-off-down"', 'id="btn-top-tv"'):
-        assert id_tok in idx_html, f"Missing v2.7.0 UI element in index.html: {id_tok}"
+    for id_tok in (
+        'id="rm-scrubber"', 'id="rm-lyrics-card"', 'id="rm-mv-toggle"', 'id="rm-off-down"', 'id="btn-top-tv"',
+        'id="rm-vol-down"', 'id="rm-vol-up"', 'id="rm-drawer-lyrics-btn"', 'id="rm-drawer-danmaku-btn"',
+        'id="tv-hud-pill"', 'id="tv-progress-line"', 'id="btn-tv-local-pick"',
+    ):
+        assert id_tok in idx_html, f"Missing v2.8.0 UI element in index.html: {id_tok}"
+    css_txt = (ROOT / "gateway" / "static" / "app.css").read_text(encoding="utf-8")
+    assert "body.tv-mode.tv-has-song .lyrics-stage" in css_txt and "justify-content: flex-end;" in css_txt, (
+        "TV subtitles must anchor cleanly to lower third like YouTube/KTV!"
+    )
+    assert "handleMvMessage" in app_js and "runMvSyncTick" in app_js and "mvSeekLead" in app_js, (
+        "Missing closed-loop MV audio-video sync engine!"
+    )
+    assert "Math.pow(this.masterVolume, 1.85)" in app_js and "rmMasterLockUntil" in app_js, (
+        "Missing perceptual master volume curve & optimistic remote slider lock!"
+    )
     print("[PASS] v2.7.0 Web Acceleration (SelectiveGZip, Stem Cache API, Prefetch, 0ms Search) & Complete K-Room Remote Invariants")
 
 
