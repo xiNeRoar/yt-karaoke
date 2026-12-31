@@ -244,26 +244,69 @@ textarea:focus-visible {
   min-height: 0;
 }
 
-/* Lock app shell height on Stage tab so Waterfall Lyrics scroll cleanly inside #lyrics-stage while dock stays pinned */
-body.stage-tab-active .app-shell {
+/* Lock app shell height on Stage & Remote tabs so controls anchor cleanly inside the bottom thumb zone! */
+body.stage-tab-active .app-shell,
+body.remote-tab-active .app-shell {
   height: 100dvh;
   overflow: hidden;
 }
 
-body.stage-tab-active .view-stage {
+body.stage-tab-active .view-stage,
+body.remote-tab-active .view-remote {
   flex: 1 1 0;
   min-height: 0;
   overflow: hidden;
 }
 
 @media (max-height: 460px) {
-  body.stage-tab-active .app-shell {
+  body.stage-tab-active .app-shell,
+  body.remote-tab-active .app-shell {
     height: auto;
     overflow: visible;
   }
-  body.stage-tab-active .view-stage {
+  body.stage-tab-active .view-stage,
+  body.remote-tab-active .view-remote {
     overflow: visible;
   }
+}
+
+/* Guest Mode Single Unified Header (eliminates redundant 94px double-header!) */
+body.guest-mode .remote-banner {
+  display: none !important;
+}
+
+body.guest-mode .desktop-tv-btn {
+  display: none !important;
+}
+
+body.guest-mode .brand {
+  display: none;
+}
+
+body.guest-mode .top-actions {
+  width: 100%;
+  justify-content: space-between;
+  min-width: 0;
+}
+
+body.guest-mode #btn-room-sheet {
+  order: -1;
+  flex-shrink: 0;
+}
+
+.top-next-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 52%;
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border);
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.top-next-pill span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Search */
@@ -599,13 +642,52 @@ body.stage-tab-active .view-stage {
 .lg-f { background: var(--pink); }
 .lg-a { background: var(--gold); }
 
+.stage-main-area {
+  position: relative;
+  z-index: 2;
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .mv-wrap {
+  position: relative;
+  z-index: 1;
+  contain: layout paint;
+  transform: translateZ(0);
   margin: 4px 16px 6px;
   border-radius: 12px;
   overflow: hidden;
   aspect-ratio: 16 / 9;
+  max-height: 28dvh;
   background: #000;
   border: 1px solid var(--border-hi);
+}
+
+@media (min-width: 900px) {
+  body:not(.tv-mode) .stage-main-area.mv-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr);
+    gap: 16px;
+    padding: 6px 16px 10px;
+    align-items: center;
+  }
+
+  body:not(.tv-mode) .stage-main-area.mv-split .mv-wrap {
+    margin: 0;
+    width: 100%;
+    max-height: 100%;
+    align-self: center;
+  }
+
+  body:not(.tv-mode) .stage-main-area.mv-split .lyrics-stage {
+    height: 100%;
+    border-radius: 16px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border);
+  }
 }
 
 .mv-host,
@@ -1441,6 +1523,14 @@ body.tv-mode .stage-dock {
   display: none !important;
 }
 
+body.tv-mode:not(.tv-has-song) .stage-head {
+  display: none !important;
+}
+
+body.tv-mode .stage-main-area {
+  position: static;
+}
+
 body.tv-mode .stage-head {
   padding: 20px 28px 0;
   max-width: calc(100vw - 320px);
@@ -1469,6 +1559,7 @@ body.tv-mode .mv-wrap {
   border: 0;
   border-radius: 0;
   aspect-ratio: auto;
+  max-height: none;
   z-index: 1;
   opacity: 0.94;
   pointer-events: none;
@@ -1895,14 +1986,49 @@ body.tv-mode.tv-has-song.tv-hud-idle .tv-corner:hover {
   font-weight: 600;
 }
 
-/* Guest Remote Ergonomic Single-Screen Console */
+/* Guest Remote Thumb-Zone Bottom-Anchored Ergonomic Console */
 .view-remote {
-  gap: 10px;
-  padding-bottom: 24px;
+  padding: 0;
+  gap: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
-.rm-hero-card {
-  padding: 12px 14px 10px;
+/* Upper Eyes-Only Zone: Song Identity + Always-Glanceable Live Sync Lyrics */
+.rm-eyes-zone {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px 10px;
+  overflow: hidden;
+}
+
+.rm-now-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.rm-thumb-sm {
+  width: 48px;
+  height: 48px;
+  border-radius: 11px;
+}
+
+.rm-title-lg {
+  font-size: 16px;
+  font-weight: 800;
+  margin-top: 2px;
+}
+
+.rm-artist-inline {
+  font-size: 11.5px;
+  flex: 1;
+  min-width: 0;
 }
 
 .rm-pick-pill {
@@ -1912,32 +2038,111 @@ body.tv-mode.tv-has-song.tv-hud-idle .tv-corner:hover {
   border-color: var(--accent);
 }
 
-.rm-scrub-wrap {
+.rm-eyes-lyrics {
+  flex: 1 1 0;
+  min-height: 56px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  padding: 4px 14px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Lower Natural Thumb-Zone Dock: Pinned Directly Above Bottom Nav! */
+.rm-thumb-dock {
+  flex-shrink: 0;
+  background: rgba(16, 16, 22, 0.96);
+  border-top: 1px solid var(--border);
+  padding: 10px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.rm-arc-row {
   display: flex;
   align-items: center;
-  padding-top: 2px;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rm-arc-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rm-subtle-pill {
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border);
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 12.5px;
+}
+
+.rm-key-stepper .step-btn,
+.rm-key-stepper .step-mid {
+  height: 34px;
+}
+
+.rm-scrub-block {
+  display: block;
 }
 
 .rm-scrubber {
+  display: block;
   width: 100%;
+  flex: none;
+  height: 30px;
+  padding: 12px 0;
+  min-height: 0;
 }
 
-.rm-transport-card {
-  padding: 14px 14px 12px;
+.rm-time-row {
   display: flex;
-  flex-direction: column;
-  gap: 14px;
+  justify-content: space-between;
+  margin-top: -6px;
+}
+
+.rm-slider-row {
+  gap: 8px;
+}
+
+.rm-vocal-seg {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 3px;
+  gap: 4px;
+}
+
+.rm-vocal-seg .seg-btn {
+  border: none;
+  background: transparent;
+  height: 36px;
+  border-radius: 9px;
+}
+
+.rm-vocal-seg .seg-btn.active {
+  background: var(--accent);
+  color: var(--accent-fg);
 }
 
 .rm-transport-main {
   display: flex;
   align-items: center;
-  justify-content: space-evenly;
-  gap: 16px;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 2px;
 }
 
 .rm-act-btn {
-  width: 68px;
+  flex: 1;
+  width: auto;
   height: 54px;
   border-radius: 16px;
   flex-direction: column;
@@ -1945,47 +2150,17 @@ body.tv-mode.tv-has-song.tv-hud-idle .tv-corner:hover {
 }
 
 .rm-btn-cap {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
-  color: rgba(255, 255, 255, 0.78);
+  color: rgba(255, 255, 255, 0.82);
   line-height: 1;
 }
 
 .circle-btn.primary.rm-play-hero {
-  width: 62px;
-  height: 62px;
-  box-shadow: 0 8px 24px rgba(255, 255, 255, 0.16);
-}
-
-.rm-sub-controls {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
-}
-
-.rm-quick-toggles {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
-.rm-mixer-card {
-  padding: 13px 14px;
-  gap: 10px;
-}
-
-.rm-slider-row {
-  gap: 8px;
-}
-
-.rm-vol-row {
-  padding-top: 4px;
-  border-top: 1px solid var(--border);
+  width: 66px;
+  height: 66px;
+  flex-shrink: 0;
+  box-shadow: 0 8px 24px rgba(255, 255, 255, 0.18);
 }
 
 .vol-step-btn {
@@ -2008,27 +2183,31 @@ body.tv-mode.tv-has-song.tv-hud-idle .tv-corner:hover {
   background: rgba(255, 255, 255, 0.16);
 }
 
-.rm-drawer-bar {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.rm-drawer-pill {
-  height: 40px;
-  border-radius: 12px;
-  border: 1px solid var(--border-hi);
-  background: var(--surface);
-  color: var(--text);
-  font-size: 13px;
+/* Bottom Sheet Setting Rows & Soft Green Toggle Pill */
+.sheet-row-lbl {
+  font-size: 13.5px;
   font-weight: 600;
-  cursor: pointer;
+  color: rgba(255, 255, 255, 0.88);
 }
 
-.rm-drawer-pill.active {
-  background: rgba(77, 163, 255, 0.16);
-  border-color: rgba(77, 163, 255, 0.55);
-  color: #93c5fd;
+.switch-pill {
+  min-width: 56px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hi);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease;
+}
+
+.switch-pill.active {
+  background: rgba(52, 211, 153, 0.22);
+  border-color: rgba(52, 211, 153, 0.55);
+  color: #6ee7b7;
 }
 
 .rm-lyr-tools {
@@ -2037,22 +2216,24 @@ body.tv-mode.tv-has-song.tv-hud-idle .tv-corner:hover {
   gap: 6px;
 }
 
-.rm-lyrics-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
 .rm-lyrics-box {
   position: relative;
-  height: 186px;
+  flex: 1 1 0;
+  min-height: 0;
+  height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 15%, #000 85%, transparent 100%);
-  mask-image: linear-gradient(to bottom, transparent 0%, #000 15%, #000 85%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 82%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 82%, transparent 100%);
+}
+
+.rm-lyrics-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .rm-lyrics-box::-webkit-scrollbar {
@@ -2072,7 +2253,7 @@ body.tv-mode.tv-has-song.tv-hud-idle .tv-corner:hover {
   display: flex;
   flex-direction: column;
   gap: 11px;
-  padding: 66px 6px 86px;
+  padding: 36px 4px 52px;
 }
 
 .rm-wf-line {

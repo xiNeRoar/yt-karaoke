@@ -60,6 +60,17 @@
     return s.length === 6 ? `${s.slice(0, 3)} ${s.slice(3)}` : s;
   }
 
+  const TV_TITLE_BRACKET_RE = /\s*[\(\[（【]\s*(?:official(?:\s+(?:music|lyric|hd|4k|full))?\s*(?:video|mv|audio)|music\s*video|lyric\s*video|full\s*mv|mv|4k|8k|hd|hq|1080p|官方(?:完整|高畫質)?版?|完整版|高音質|動態歌詞版?|歌詞版|純享版?|字幕版?|中文字幕|中英字幕|繁體字幕|cc歌詞字幕)\s*[\)\]）】]/gi;
+  function cleanTvTitle(raw) {
+    const orig = String(raw || "").trim();
+    if (!orig) return "";
+    let s = orig;
+    const pipeIdx = s.search(/\s*[|｜]\s*/);
+    if (pipeIdx >= 3) s = s.slice(0, pipeIdx);
+    s = s.replace(TV_TITLE_BRACKET_RE, " ").replace(/\s{2,}/g, " ").replace(/[\s\-–—]+$/, "").trim();
+    return s.length >= 2 ? s : orig;
+  }
+
   let toastTimer = null;
   function showToast(msg, isErr = false) {
     const t = $("toast");
@@ -591,7 +602,7 @@
     rmScrubDragging: false,
     rmVocalLockUntil: 0,
     rmMasterLockUntil: 0,
-    rmFollowOpen: false,
+    rmFollowOpen: true,
     rmDanmakuOpen: false,
     rmLyricsVid: "",
     rmLyricsLines: [],
@@ -1073,9 +1084,11 @@
       }
     } catch (_e) {}
     closeRoomSheet();
+    if ($("rm-tune-modal")) $("rm-tune-modal").hidden = true;
+    if ($("rm-danmaku-modal")) $("rm-danmaku-modal").hidden = true;
     renderSearchList();
     updatePlayButtons();
-    updateChrome();
+    switchTab(appState.activeTab === "stage" ? "search" : appState.activeTab);
     renderQueueView();
   }
 
@@ -1119,6 +1132,10 @@
       if (document.fullscreenElement && document.exitFullscreen) {
         document.exitFullscreen().catch(() => {});
       }
+    }
+    if (stage.current) {
+      const rawTitle = stage.current.title || stage.current.video_id;
+      $("stage-title").textContent = appState.tvFullscreen ? cleanTvTitle(rawTitle) : rawTitle;
     }
     updateStageEmptyAndStandby();
   }
@@ -1219,18 +1236,37 @@
     const isGuest = appState.role === "guest";
     const isHost = appState.role === "host";
     const gc = room.snapshot ? Number(room.snapshot.guest_count || 0) : 0;
+    const roomQ = (room.snapshot && Array.isArray(room.snapshot.queue)) ? room.snapshot.queue : [];
+
+    document.body.classList.toggle("guest-mode", isGuest);
+    document.body.classList.toggle("remote-tab-active", isGuest && appState.activeTab === "stage");
 
     $("room-live-dot").hidden = !(isHost || isGuest);
     $("btn-room-sheet").classList.toggle("live", isHost || isGuest);
     if (isHost) {
       $("room-btn-text").textContent = gc > 0 ? `${fmtRoomCode(appState.roomCode)} · ${gc}` : fmtRoomCode(appState.roomCode);
     } else if (isGuest) {
-      $("room-btn-text").textContent = fmtRoomCode(appState.roomCode);
+      const hostOn = !!(room.snapshot && room.snapshot.host_online);
+      $("room-live-dot").classList.toggle("off", !hostOn);
+      $("room-btn-text").textContent = gc > 0
+        ? `電視 ${fmtRoomCode(appState.roomCode)} · ${gc}人`
+        : `電視 ${fmtRoomCode(appState.roomCode)}`;
     } else {
+      $("room-live-dot").classList.remove("off");
       $("room-btn-text").textContent = "K 房";
     }
 
-    $("remote-banner").hidden = !isGuest;
+    const topNextBtn = $("btn-top-next");
+    if (topNextBtn) {
+      topNextBtn.hidden = !isGuest;
+      if (isGuest && $("top-next-text")) {
+        $("top-next-text").textContent = roomQ.length > 0
+          ? `下一首：${roomQ[0].title} ›`
+          : "點歌 ›";
+      }
+    }
+
+    $("remote-banner").hidden = true;
     if (isGuest) {
       const hostOn = !!(room.snapshot && room.snapshot.host_online);
       $("remote-host-dot").classList.toggle("off", !hostOn);
@@ -1241,9 +1277,7 @@
 
     $("nav-stage-lbl").textContent = isGuest ? "遙控" : "唱K";
 
-    const qLen = (isHost || isGuest)
-      ? (room.snapshot && Array.isArray(room.snapshot.queue) ? room.snapshot.queue.length : 0)
-      : stage.queue.length;
+    const qLen = (isHost || isGuest) ? roomQ.length : stage.queue.length;
     const badge = $("nav-q-badge");
     badge.textContent = String(qLen);
     badge.hidden = qLen === 0;
@@ -1270,10 +1304,12 @@
     appState.activeTab = tab;
     const isGuest = appState.role === "guest";
     const onStage = (tab === "stage" && !isGuest);
+    const onRemote = (tab === "stage" && isGuest);
     document.body.classList.toggle("stage-tab-active", onStage);
+    document.body.classList.toggle("remote-tab-active", onRemote);
     $("view-search").hidden = tab !== "search";
     $("view-stage").hidden = !onStage;
-    $("view-remote").hidden = !(tab === "stage" && isGuest);
+    $("view-remote").hidden = !onRemote;
     $("view-queue").hidden = tab !== "queue";
 
     $("nav-search").classList.toggle("active", tab === "search");
@@ -1769,21 +1805,26 @@
     const st = room.snapshot;
     const pill = $("rm-status-pill");
     const timeTxt = $("rm-time-text");
+    const curTimeEl = $("rm-cur-time");
+    const durTimeEl = $("rm-dur-time");
     const lyrCard = $("rm-lyrics-card");
-    const dmCard = $("rm-danmaku-card");
     const lyrDrawerBtn = $("rm-drawer-lyrics-btn");
-    const dmDrawerBtn = $("rm-drawer-danmaku-btn");
-    if (dmCard) dmCard.hidden = !stage.rmDanmakuOpen;
-    if (dmDrawerBtn) dmDrawerBtn.classList.toggle("active", stage.rmDanmakuOpen);
+    const fBtn = $("rm-follow-toggle");
+    if (fBtn) {
+      fBtn.textContent = stage.rmFollowOpen ? "開" : "關";
+      fBtn.classList.toggle("active", stage.rmFollowOpen);
+    }
+    if (lyrCard) lyrCard.hidden = !stage.rmFollowOpen;
+    if ($("rm-lyrics-box")) $("rm-lyrics-box").hidden = !stage.rmFollowOpen;
+    if (lyrDrawerBtn) lyrDrawerBtn.classList.toggle("active", stage.rmFollowOpen);
     if (!st) {
       $("rm-thumb").hidden = true;
       $("rm-title").textContent = "連線中...";
       $("rm-artist").textContent = "";
       if (pill) { pill.textContent = "連線中"; pill.className = "status-pill"; }
       if (timeTxt) timeTxt.textContent = "";
-      if (lyrCard) lyrCard.hidden = !stage.rmFollowOpen;
-      if ($("rm-lyrics-box")) $("rm-lyrics-box").hidden = !stage.rmFollowOpen;
-      if (lyrDrawerBtn) lyrDrawerBtn.classList.toggle("active", stage.rmFollowOpen);
+      if (curTimeEl) curTimeEl.textContent = "0:00";
+      if (durTimeEl) durTimeEl.textContent = "0:00";
       setHidden($("rm-ic-play"), false);
       setHidden($("rm-ic-pause"), true);
       return;
@@ -1796,27 +1837,15 @@
       $("rm-title").textContent = st.current.title || st.current.video_id;
       $("rm-artist").textContent = [st.current.added_by ? `由 ${st.current.added_by} 點歌` : "", st.current.artist].filter(Boolean).join(" · ");
       if (quickPickBtn) quickPickBtn.hidden = true;
-      if (lyrCard) lyrCard.hidden = !stage.rmFollowOpen;
-      const box = $("rm-lyrics-box");
-      if (box) box.hidden = !stage.rmFollowOpen;
-      const fBtn = $("rm-follow-toggle");
-      if (fBtn) {
-        fBtn.textContent = stage.rmFollowOpen ? "收起" : "展開";
-        fBtn.classList.toggle("active", stage.rmFollowOpen);
-      }
-      if (lyrDrawerBtn) lyrDrawerBtn.classList.toggle("active", stage.rmFollowOpen);
       syncGuestFollowLyrics(st.current.video_id);
     } else {
       $("rm-thumb").hidden = true;
       $("rm-title").textContent = "尚未點歌";
       $("rm-artist").textContent = "點歌後電視會自動開播";
       if (quickPickBtn) quickPickBtn.hidden = false;
-      if (lyrCard) lyrCard.hidden = true;
-      if (lyrDrawerBtn) lyrDrawerBtn.classList.remove("active");
       syncGuestFollowLyrics("");
+      clearGuestFollowLyrics("點歌後即時顯示同步歌詞");
     }
-    if (dmCard) dmCard.hidden = !stage.rmDanmakuOpen;
-    if (dmDrawerBtn) dmDrawerBtn.classList.toggle("active", stage.rmDanmakuOpen);
 
     const dur = Number(p.duration || 0);
     const cur = Number(p.current_time || 0);
@@ -1832,6 +1861,10 @@
       }
     }
     if (timeTxt) timeTxt.textContent = (st.current && dur > 0) ? `${fmtTime(cur)} / ${fmtTime(dur)}` : "";
+    if (!stage.rmScrubDragging) {
+      if (curTimeEl) curTimeEl.textContent = (st.current && dur > 0) ? fmtTime(cur) : "0:00";
+      if (durTimeEl) durTimeEl.textContent = (st.current && dur > 0) ? fmtTime(dur) : "0:00";
+    }
 
     const isPlaying = !!(st.current && !p.paused && !p.loading_text && !p.autoplay_blocked);
     if (pill) {
@@ -1885,13 +1918,13 @@
     setHidden($("rm-ic-pause"), !isPlaying);
 
     const lyrOn = p.lyrics_enabled !== false;
-    $("rm-lyrics-toggle").textContent = lyrOn ? "電視詞 開" : "電視詞 關";
+    $("rm-lyrics-toggle").textContent = lyrOn ? "開" : "關";
     $("rm-lyrics-toggle").classList.toggle("active", lyrOn);
 
     const mvOn = !!p.mv_enabled;
     const mvBtn = $("rm-mv-toggle");
     if (mvBtn) {
-      mvBtn.textContent = mvOn ? "MV 開" : "MV 關";
+      mvBtn.textContent = mvOn ? "開" : "關";
       mvBtn.classList.toggle("active", mvOn);
     }
 
@@ -2033,6 +2066,8 @@
     const host = $("mv-host");
     const wantVid = (stage.mvOn && stage.current) ? stage.current.video_id : "";
     $("mv-wrap").hidden = !wantVid;
+    const mainArea = $("stage-main-area");
+    if (mainArea) mainArea.classList.toggle("mv-split", !!wantVid);
     if (!wantVid) {
       clearMvSyncTimers();
       host.textContent = "";
@@ -2211,7 +2246,8 @@
     clearWaterfallLyrics();
     $("line-top").textContent = "";
     $("line-bot").textContent = "";
-    $("stage-title").textContent = song.title || song.video_id;
+    const rawStageTitle = song.title || song.video_id;
+    $("stage-title").textContent = appState.tvFullscreen ? cleanTvTitle(rawStageTitle) : rawStageTitle;
     $("stage-artist").textContent = song.artist || "";
     $("stage-ambient").style.backgroundImage = `url("https://i.ytimg.com/vi/${song.video_id}/hqdefault.jpg")`;
     updatePlayButtons();
@@ -2946,6 +2982,10 @@
         }
         const tt = $("rm-time-text");
         if (tt && !stage.rmScrubDragging) tt.textContent = `${fmtTime(est)} / ${fmtTime(dur)}`;
+        if (!stage.rmScrubDragging) {
+          if ($("rm-cur-time")) $("rm-cur-time").textContent = fmtTime(est);
+          if ($("rm-dur-time")) $("rm-dur-time").textContent = fmtTime(dur);
+        }
       }
       if (stage.rmWfNodes.length > 0 && stage.rmFollowOpen) {
         renderGuestLyricsFrame(est + Number(p.lyrics_offset || 0));
@@ -3418,6 +3458,12 @@
     if ($("rm-quick-pick")) {
       $("rm-quick-pick").addEventListener("click", () => switchTab("search"));
     }
+    if ($("btn-top-next")) {
+      $("btn-top-next").addEventListener("click", () => {
+        const hasQ = !!(room.snapshot && Array.isArray(room.snapshot.queue) && room.snapshot.queue.length > 0);
+        switchTab(hasQ ? "queue" : "search");
+      });
+    }
     if ($("rm-drawer-lyrics-btn")) {
       $("rm-drawer-lyrics-btn").addEventListener("click", () => {
         stage.rmFollowOpen = !stage.rmFollowOpen;
@@ -3425,14 +3471,46 @@
         renderGuestRemote();
       });
     }
+    const closeRmTuneModal = () => {
+      if ($("rm-tune-modal")) $("rm-tune-modal").hidden = true;
+      if ($("rm-drawer-tune-btn")) $("rm-drawer-tune-btn").classList.remove("active");
+    };
+    const closeRmDanmakuModal = () => {
+      stage.rmDanmakuOpen = false;
+      if ($("rm-danmaku-modal")) $("rm-danmaku-modal").hidden = true;
+      if ($("rm-drawer-danmaku-btn")) $("rm-drawer-danmaku-btn").classList.remove("active");
+    };
+    if ($("rm-drawer-tune-btn")) {
+      $("rm-drawer-tune-btn").addEventListener("click", () => {
+        const m = $("rm-tune-modal");
+        if (!m) return;
+        const willOpen = m.hidden;
+        if (willOpen) closeRmDanmakuModal();
+        m.hidden = !willOpen;
+        $("rm-drawer-tune-btn").classList.toggle("active", willOpen);
+      });
+    }
+    if ($("btn-close-rm-tune")) $("btn-close-rm-tune").addEventListener("click", closeRmTuneModal);
+    if ($("rm-tune-modal")) {
+      $("rm-tune-modal").addEventListener("click", (e) => { if (e.target === $("rm-tune-modal")) closeRmTuneModal(); });
+    }
     if ($("rm-drawer-danmaku-btn")) {
       $("rm-drawer-danmaku-btn").addEventListener("click", () => {
-        stage.rmDanmakuOpen = !stage.rmDanmakuOpen;
-        renderGuestRemote();
-        if (stage.rmDanmakuOpen && $("rm-danmaku-in")) {
+        const m = $("rm-danmaku-modal");
+        if (!m) return;
+        const willOpen = m.hidden;
+        if (willOpen) closeRmTuneModal();
+        stage.rmDanmakuOpen = willOpen;
+        m.hidden = !willOpen;
+        $("rm-drawer-danmaku-btn").classList.toggle("active", willOpen);
+        if (willOpen && $("rm-danmaku-in")) {
           setTimeout(() => { try { $("rm-danmaku-in").focus(); } catch (_e) {} }, 60);
         }
       });
+    }
+    if ($("btn-close-rm-danmaku")) $("btn-close-rm-danmaku").addEventListener("click", closeRmDanmakuModal);
+    if ($("rm-danmaku-modal")) {
+      $("rm-danmaku-modal").addEventListener("click", (e) => { if (e.target === $("rm-danmaku-modal")) closeRmDanmakuModal(); });
     }
     $("rm-key-down").addEventListener("click", () => {
       const cur = Number(room.snapshot?.player?.semitones || 0);
@@ -3473,6 +3551,7 @@
         const dur = Number(room.snapshot?.player?.duration || 0);
         const tt = $("rm-time-text");
         if (tt && dur > 0) tt.textContent = `${fmtTime(Number(rmScrub.value))} / ${fmtTime(dur)}`;
+        if ($("rm-cur-time")) $("rm-cur-time").textContent = fmtTime(Number(rmScrub.value));
       });
       const commitRmSeek = () => {
         const nowMs = performance.now();
@@ -3512,7 +3591,11 @@
       rmLyrBox.addEventListener("wheel", pauseRmAutoScroll, { passive: true });
     }
     document.querySelectorAll("[data-cheer]").forEach((b) => {
-      b.addEventListener("click", () => sendWs({ type: "danmaku", text: b.dataset.cheer }));
+      b.addEventListener("click", () => {
+        sendWs({ type: "danmaku", text: b.dataset.cheer });
+        showToast(`彈幕已發送：${b.dataset.cheer}`);
+        closeRmDanmakuModal();
+      });
     });
     const sendDm = () => {
       const inp = $("rm-danmaku-in");
@@ -3520,6 +3603,8 @@
       if (!txt) return;
       sendWs({ type: "danmaku", text: txt });
       inp.value = "";
+      showToast("彈幕已射上電視");
+      closeRmDanmakuModal();
     };
     $("rm-danmaku-send").addEventListener("click", sendDm);
     $("rm-danmaku-in").addEventListener("keydown", (e) => { if (e.key === "Enter") sendDm(); });
@@ -3613,6 +3698,8 @@
       }
       if (e.key === "Escape") {
         if (!$("room-modal").hidden) { closeRoomSheet(); return; }
+        if ($("rm-tune-modal") && !$("rm-tune-modal").hidden) { closeRmTuneModal(); return; }
+        if ($("rm-danmaku-modal") && !$("rm-danmaku-modal").hidden) { closeRmDanmakuModal(); return; }
         if ($("lyrics-edit-modal") && !$("lyrics-edit-modal").hidden) { $("lyrics-edit-modal").hidden = true; return; }
         if ($("tune-bar") && !$("tune-bar").hidden) {
           $("tune-bar").hidden = true;
