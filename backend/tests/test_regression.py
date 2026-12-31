@@ -6694,7 +6694,63 @@ def test_unified_fast_path_scaffold_verification_contract():
     assert lw_src.count("_select_and_verify_scaffold_shift(") >= 3, "Tier 0 & Layer 2 must both call _select_and_verify_scaffold_shift"
     assert lw_src.count("_check_post_ctc_fast_path_health(") >= 3, "Layer 1 & Layer 2 must both call _check_post_ctc_fast_path_health"
 
-    print("[PASS] Unified Fast-Path Scaffold Verification Contract (Tier 0 + Layer 1 + Layer 2)")
+    # 6) M2h Cross-Chorus Rescue onset-to-onset scale & choir/reverb blind-overwrite protection (UuwZ8B1uMKo class!):
+    #    Chorus 1 ends with a 5.0s sustained final belt before an interlude; Chorus 3 goes straight into Bridge (2.1s)
+    #    with choir/reverb lowering raw CTC to 0.055 while geometry is completely healthy (0 crushed/hog/burst).
+    #    M2h MUST NOT overwrite Chorus 3 with a 7%-compressed blind clone of Chorus 1!
+    def _mk_ch(s: float, e: float, txt: str, sc: float) -> dict:
+        return {"start": round(s, 2), "end": round(e, 2), "text": txt, "words": lt._even_words_for_line(txt, s, e), "_ctc_conf": sc}
+
+    db20_live = np.full(15000, -18.0, dtype=np.float32)  # 300s active concert audio
+    ch_txts = [
+        "完全明白是放縱",
+        "但是只得這刻可相信",
+        "未來又怕會終於都撲空",
+        "你叫我最快樂",
+        "你也叫我最心痛",
+        "愛在迷惘中",
+        "誰可以這樣折衷",
+    ]
+    live_ch_song = [
+        # Chorus 1 (64.55..100.04): last line held 5.0s before interlude!
+        _mk_ch(64.55, 67.43, ch_txts[0], 0.22),
+        _mk_ch(68.47, 72.69, ch_txts[1], 0.21),
+        _mk_ch(73.23, 80.57, ch_txts[2], 0.20),
+        _mk_ch(81.91, 83.38, ch_txts[3], 0.21),
+        _mk_ch(83.45, 87.02, ch_txts[4], 0.20),
+        _mk_ch(87.96, 89.56, ch_txts[5], 0.19),
+        _mk_ch(95.04, 100.04, ch_txts[6], 0.20),  # 5.0s held interlude belt!
+        # Chorus 3 (215.26..248.47): straight into Bridge (2.1s final line), choir lowers raw CTC to 0.055!
+        _mk_ch(215.26, 218.32, ch_txts[0], 0.06),
+        _mk_ch(219.30, 223.69, ch_txts[1], 0.06),
+        _mk_ch(224.01, 231.56, ch_txts[2], 0.07),
+        _mk_ch(232.91, 234.39, ch_txts[3], 0.05),
+        _mk_ch(234.46, 238.04, ch_txts[4], 0.05),
+        _mk_ch(238.98, 240.59, ch_txts[5], 0.05),
+        _mk_ch(246.37, 248.47, ch_txts[6], 0.06),  # 2.1s directly into Bridge!
+        _mk_ch(248.54, 250.27, "要說永遠愛吧", 0.20),
+    ]
+    live_ch_scores = [x["_ctc_conf"] for x in live_ch_song]
+    # 6A) Onset-to-onset tempo scale accuracy even when rescue triggers (L39=7.55s triggers hog):
+    #     Chorus 1's 5.0s held interlude belt MUST NOT compress Chorus 3's inner lines by -1.8s..-2.2s!
+    live_res_a, live_cnt_a = lw._rescue_drifted_repeated_choruses(
+        live_ch_song, live_ch_scores, 299.0, db20_live, -45.0, lambda i, ln, ws, we: None
+    )
+    assert live_cnt_a == 1 and abs(live_res_a[10]["start"] - 232.91) <= 0.30 and abs(live_res_a[13]["start"] - 246.37) <= 0.20, (
+        f"Chorus 1 held final note compressed Chorus 3 early: {live_res_a[7:14]}"
+    )
+
+    # 6B) Geometrically healthy choir/reverb Chorus 3 (0 crushed/hog/burst, CTC=0.055) MUST NOT be blindly overwritten!
+    live_ch_healthy = [dict(x) for x in live_ch_song]
+    live_ch_healthy[9] = _mk_ch(224.20, 231.40, ch_txts[2], 0.07)  # 7.20s -> 0 hog, matching Chorus 1's 7.34s
+    live_res_b, live_cnt_b = lw._rescue_drifted_repeated_choruses(
+        live_ch_healthy, live_ch_scores, 299.0, db20_live, -45.0, lambda i, ln, ws, we: None
+    )
+    assert live_cnt_b == 0 and abs(live_res_b[10]["start"] - 232.91) < 0.02 and abs(live_res_b[13]["start"] - 246.37) < 0.02, (
+        f"Healthy choir/reverb Chorus 3 was blindly overwritten: {live_res_b[7:14]}"
+    )
+
+    print("[PASS] Unified Fast-Path Scaffold Verification Contract (Tier 0 + Layer 1 + Layer 2) & M2h Onset-Scale Guard")
 
 
 def main() -> int:

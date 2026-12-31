@@ -8235,16 +8235,32 @@ def _rescue_drifted_repeated_choruses(
                                 relocated_island = (cur_s0, min(next_b_adj, last_act_e))
 
             max_rat = 1.0
+            max_gap_dev = 0.0
             for m in range(blk_len):
                 da = max(0.15, float(ref_sub[m]["end"]) - float(ref_sub[m]["start"]))
                 db = max(0.15, float(tgt_sub[m]["end"]) - float(tgt_sub[m]["start"]))
-                max_rat = max(max_rat, da / db)
                 if m < blk_len - 1:
-                    max_rat = max(max_rat, db / da)
+                    max_rat = max(max_rat, da / db, db / da)
+                    g_ref = float(ref_sub[m + 1]["start"]) - float(ref_sub[m]["end"])
+                    g_tgt = float(tgt_sub[m + 1]["start"]) - float(tgt_sub[m]["end"])
+                    max_gap_dev = max(max_gap_dev, abs(g_tgt - g_ref))
+                else:
+                    # Symmetric final-line held-note exemption: Chorus 1 may hold a 5s final note before an interlude
+                    # while Chorus 3 goes straight into a bridge (2s). Only count da/db if target final line is crushed!
+                    last_syl_m = max(1.0, estimate_syllable_units(tgt_sub[m].get("text", "")))
+                    if db < max(0.90, last_syl_m * 0.14):
+                        max_rat = max(max_rat, da / db)
 
             # Expressive Slow-Outro Protection: NEVER touch a healthy high-confidence chorus!
             if relocated_island is None and tgt_cr == 0 and tgt_hg == 0 and tgt_bs == 0 and tgt_sc >= 0.13:
                 continue
+
+            has_structural_defect = (
+                (relocated_island is not None)
+                or (tgt_cr > 0) or (tgt_hg > 0) or (tgt_bs > 0)
+                or (max_rat >= 2.0)
+                or (max_gap_dev >= 2.2)
+            )
 
             if ref_is_clean_fx:
                 needs_rescue = (
@@ -8305,12 +8321,26 @@ def _rescue_drifted_repeated_choruses(
                     t_walk += 0.02
                 tgt_t1 = max(tgt_t1, min(next_bound, round(best_e, 2)))
 
+            # First-Principles Tempo Scale: use internal onset-to-onset span (excluding the arbitrary held final note
+            # of ref_sub[-1]["end"] before an interlude!) so a 4.7s sustained belt on Chorus 1 never compresses
+            # every line of Chorus 3 early by 1.5-2.2s!
+            ref_onset_span = max(0.0, float(ref_sub[-1]["start"]) - ref_t0)
+            tgt_onset_span = max(0.0, float(tgt_sub[-1]["start"]) - tgt_t0)
             tgt_full_span = max(0.5, tgt_t1 - tgt_t0)
-            if tgt_s + blk_len == n and tgt_full_span > ref_full_span * 1.15:
+            use_onset_scale = (
+                relocated_island is None
+                and blk_len >= 3
+                and ref_onset_span >= 4.0
+                and tgt_onset_span >= 2.0
+                and tgt_cr == 0
+                and max_gap_dev < 2.2
+            )
+            raw_scale = (tgt_onset_span / ref_onset_span) if use_onset_scale else (tgt_full_span / ref_full_span)
+            if tgt_s + blk_len == n and raw_scale > 1.15:
                 # Allow slow rubato final choruses up to 1.25x instead of premature clamping at 1.08x!
-                scale = min(1.25, tgt_full_span / ref_full_span)
+                scale = min(1.25, raw_scale)
             else:
-                scale = max(0.90, min(1.12, tgt_full_span / ref_full_span))
+                scale = max(0.90, min(1.12, raw_scale))
 
             proj_lines: list[dict] = []
             for m, rln in enumerate(ref_sub):
@@ -8372,12 +8402,18 @@ def _rescue_drifted_repeated_choruses(
                 ),
                 default=1.0,
             )
-            # Strict Pareto Acceptance Gate: evaluate Guided CTC first (preserves live rubato),
-            # falling back to Twin Projection if Guided CTC fails the Pareto gate instead of aborting rescue!
+            # Strict Pareto Acceptance Gate:
+            # - Evaluate Guided CTC first (preserves live rubato); when target chorus has NO structural defect
+            #   (only low raw CTC due to arena choir/reverb/harmony!), require Guided CTC to strictly improve
+            #   phonetic confidence AND NEVER overwrite real 20ms CTC with an unverified blind linear copy!
+            # - Allow blind Twin Projection fallback ONLY when target chorus actually suffers a structural defect
+            #   (crushed/hog/burst lines, huge phantom gap, severe duration distortion, or relocated island).
             cands_m2h: list[list[dict]] = []
-            if g_sc >= 0.09 and g_cr == 0 and g_hg == 0 and g_bs == 0 and g_rat < 1.80:
+            guided_min_sc = 0.09 if has_structural_defect else max(0.09, tgt_sc + 0.035)
+            if g_sc >= guided_min_sc and g_cr == 0 and g_hg == 0 and g_bs == 0 and g_rat < 1.80:
                 cands_m2h.append(guided)
-            cands_m2h.append(proj_lines)
+            if has_structural_defect:
+                cands_m2h.append(proj_lines)
 
             old_voc = _voc_hit_ratio(tgt_sub)
             for cand_m2h in cands_m2h:
