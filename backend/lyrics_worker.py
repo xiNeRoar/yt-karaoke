@@ -424,7 +424,7 @@ def _handle_qwen3_isolated_job(req_path: Path) -> int:
     return 0
 
 
-WHISPER_MIN_VRAM_MB = 3600  # large-v3-turbo float16 weights (~2.34 GB) + KV cache (~0.85 GB) + CUDA/cuDNN context (~0.4 GB) before WDDM PCIe spill
+WHISPER_MIN_VRAM_MB = 4200  # large-v3-turbo float16 weights + CUDA/cuDNN context (~3.37 GB) + KV cache & >=700 MB WDDM headroom
 
 
 def compute_cpu_thread_cap() -> int:
@@ -513,6 +513,66 @@ def _load_stable_whisper_model(dev: str):
         if _is_cuda_runtime_error(exc):
             raise
         return stable_whisper.load_faster_whisper("large-v3-turbo", **_whisper_load_kwargs(dev, local_files_only=False))
+
+
+class _AlignStallError(RuntimeError):
+    """Raised when stable-ts Aligner enters a degenerate micro-advance loop or exceeds its wall-clock budget."""
+
+
+def _safe_stable_align(
+    model,
+    audio,
+    text: str,
+    *,
+    language: str,
+    original_split: bool = True,
+    fast_mode: bool = False,
+    progress_callback=None,
+    max_wall_sec: Optional[float] = None,
+    min_step_sec: float = 0.5,
+    max_stagnant_iters: int = 4,
+):
+    """Run stable-ts `model.align()` with per-iteration micro-advance & wall-clock stall guards."""
+    if max_wall_sec is None and isinstance(audio, np.ndarray) and len(audio) > 0:
+        dur_est = len(audio) / 16000.0
+        max_wall_sec = max(120.0, dur_est * 1.25)
+
+    start_t = time.monotonic()
+    anchor_seek: Optional[float] = None
+    stagnant_iters = 0
+
+    def _guarded_cb(seek: float, total: float) -> None:
+        nonlocal anchor_seek, stagnant_iters
+        if progress_callback is not None:
+            try:
+                progress_callback(float(seek), float(total))
+            except Exception:
+                pass
+        if total and total > 0 and float(seek) < float(total) - 1.0:
+            if max_wall_sec is not None and (time.monotonic() - start_t) > max_wall_sec:
+                raise _AlignStallError(
+                    f"stable-ts align exceeded {max_wall_sec:.0f}s budget at {float(seek):.1f}/{float(total):.1f}s"
+                )
+            if anchor_seek is None or (float(seek) - anchor_seek) >= min_step_sec:
+                anchor_seek = float(seek)
+                stagnant_iters = 0
+            else:
+                stagnant_iters += 1
+                if stagnant_iters >= max_stagnant_iters:
+                    raise _AlignStallError(
+                        f"stable-ts align micro-advance stall at {float(seek):.2f}/{float(total):.2f}s "
+                        f"({stagnant_iters} passes < {min_step_sec:.2f}s)"
+                    )
+
+    return model.align(
+        audio,
+        text,
+        language=language,
+        original_split=original_split,
+        fast_mode=fast_mode,
+        progress_callback=_guarded_cb,
+        verbose=False,
+    )
 
 
 def clean_search_title(title: str) -> str:
@@ -6500,13 +6560,14 @@ def _live_section_anchored_align(
                         break
                 comp_sl, sl_tmap = build_silence_collapsed_audio(slice_audio, slice_db, step_sec, sr=16000)
                 try:
-                    al_sl = model.align(
+                    al_sl = _safe_stable_align(
+                        model,
                         comp_sl,
                         "\n".join(pl_cur),
                         language=_whisper_align_lang(s_lang),
                         original_split=True,
                         fast_mode=True,
-                        verbose=False,
+                        max_wall_sec=max(60.0, (len(comp_sl) / 16000.0 if isinstance(comp_sl, np.ndarray) else 60.0) * 1.15),
                     )
                 except Exception:
                     macro_ok = False
@@ -6972,13 +7033,14 @@ def _live_section_anchored_align(
                         chunk, db_profile[di0:di1], step_sec, thr_db=blk_thr_db
                     )
             try:
-                al = model.align(
+                al = _safe_stable_align(
+                    model,
                     align_chunk,
                     blk_text,
                     language=_whisper_align_lang(blk_lang),
                     original_split=True,
                     fast_mode=True,
-                    verbose=False,
+                    max_wall_sec=max(45.0, (b_end - b_start) * 2.5),
                 )
                 al_segs = list(al.segments or [])
             except Exception:
@@ -9825,6 +9887,161 @@ def refine_lines_with_qwen3(
         _release_torch_vram()
 
 
+def _align_official_lyrics_with_global_ctc(
+    align_audio,
+    time_map: list[tuple[float, float, float, float]],
+    lead_official_lines: list[str],
+    lang: str,
+    first_onset: float,
+    audio_dur: float,
+    db_profile: np.ndarray,
+    step_sec: float,
+    device_mode: str,
+    progress_cb=None,
+) -> tuple[Optional[list[dict]], str, float]:
+    """Bounded-memory global 20ms MMS_FA CTC Stage-1 fallback when stable-ts stalls or fails.
+
+    Extracts exact 20ms-aligned emissions in 24s chunks with 1.0s overlap context (O(1) peak memory)
+    and runs one global linear-time `forced_align` DP over all official lines.
+    """
+    if not isinstance(align_audio, np.ndarray) or len(align_audio) < 1600 or not lead_official_lines:
+        return None, "cpu", 0.0
+
+    mms_model = None
+    dev = "cpu"
+    try:
+        import torch
+        import torchaudio
+
+        mms_model, dictionary, _labels, dev = _load_mms_fa_model(device_mode)
+        valid_chars = set(dictionary.keys()) - {"-"}
+        song_spk_keys = _collect_song_speaker_keys([{"text": t} for t in lead_official_lines])
+
+        tok_meta: list[tuple[int, str, int, int]] = []
+        flat_ids: list[int] = []
+        for li, txt_li in enumerate(lead_official_lines):
+            is_ja_li = (lang == "ja") or bool(re.search(r"[\u3040-\u30ff]", txt_li or ""))
+            for tk, rom in _tokenize_and_romanize_line_for_ctc(
+                txt_li, valid_chars, is_ja=is_ja_li, lang_hint=lang, valid_speaker_keys=song_spk_keys
+            ):
+                c0 = len(flat_ids)
+                for ch in rom:
+                    cid = dictionary.get(ch)
+                    if cid is not None:
+                        flat_ids.append(cid)
+                if len(flat_ids) > c0:
+                    tok_meta.append((li, tk, c0, len(flat_ids)))
+        if not flat_ids or not tok_meta:
+            return None, dev, 0.0
+
+        pcm = np.ascontiguousarray(align_audio, dtype=np.float32)
+        n_samples = len(pcm)
+        stride_samples = 320
+        ctx_frames = 50
+        step_frames = 1200  # 24.0s core per chunk -> exact 20ms frame grid, <120 MB peak RAM
+        left_ctx_samples = ctx_frames * stride_samples
+        right_ctx_samples = ctx_frames * stride_samples + 80
+        total_frames = max(1, (n_samples + stride_samples - 1) // stride_samples)
+        padded_core_samples = total_frames * stride_samples
+        pad_right = (padded_core_samples - n_samples) + right_ctx_samples
+        padded = np.pad(pcm, (left_ctx_samples, pad_right), mode="constant")
+
+        em_chunks: list[torch.Tensor] = []
+        for f_off in range(0, total_frames, step_frames):
+            core_f = min(step_frames, total_frames - f_off)
+            s0 = f_off * stride_samples
+            s1 = s0 + left_ctx_samples + core_f * stride_samples + right_ctx_samples
+            chunk_np = np.ascontiguousarray(padded[s0:s1], dtype=np.float32)
+            try:
+                with torch.inference_mode():
+                    wav_t = torch.from_numpy(chunk_np).unsqueeze(0).to(dev)
+                    em_c, _ = mms_model(wav_t)
+                    em_c = torch.log_softmax(em_c, dim=-1)
+                    em_chunks.append(em_c[:, ctx_frames : ctx_frames + core_f, :].cpu())
+            except RuntimeError as rt_err:
+                if dev == "cuda":
+                    print(f"[Lyrics] Global CTC CUDA error ({rt_err}); falling back to CPU.", file=sys.stderr, flush=True)
+                    mms_model = mms_model.to("cpu").eval()
+                    dev = "cpu"
+                    _release_torch_vram()
+                    with torch.inference_mode():
+                        wav_t = torch.from_numpy(chunk_np).unsqueeze(0)
+                        em_c, _ = mms_model(wav_t)
+                        em_c = torch.log_softmax(em_c, dim=-1)
+                        em_chunks.append(em_c[:, ctx_frames : ctx_frames + core_f, :].cpu())
+                else:
+                    raise
+            if progress_cb is not None:
+                try:
+                    progress_cb(float(f_off + core_f) * 0.02, float(total_frames) * 0.02)
+                except Exception:
+                    pass
+
+        full_em = torch.cat(em_chunks, dim=1)
+        t_frames = int(full_em.shape[1])
+        if t_frames <= len(flat_ids) + 4:
+            return None, dev, 0.0
+
+        targets = torch.tensor([flat_ids], dtype=torch.int32)
+        aligned_tokens, scores = torchaudio.functional.forced_align(full_em, targets, blank=0)
+        spans = torchaudio.functional.merge_tokens(aligned_tokens[0], scores[0].exp())
+        if len(spans) != len(flat_ids):
+            return None, dev, 0.0
+
+        ratio = (padded_core_samples / 16000.0) / float(t_frames)
+        by_line: dict[int, list[dict]] = {}
+        scores_by_line: dict[int, list[float]] = {}
+        for li, tk, c0, c1 in tok_meta:
+            ws_comp = spans[c0].start * ratio
+            we_comp = spans[c1 - 1].end * ratio
+            ws_r = _map_comp_to_real(ws_comp, time_map, is_end=False) if time_map else ws_comp
+            we_r = _map_comp_to_real(we_comp, time_map, is_end=True) if time_map else we_comp
+            ws_a = round(max(first_onset, ws_r), 3)
+            we_a = round(max(ws_a + 0.04, we_r), 3)
+            by_line.setdefault(li, []).append({"start": ws_a, "end": we_a, "word": tk})
+            scores_by_line.setdefault(li, []).append(float(np.mean([spans[k].score for k in range(c0, c1)])))
+
+        lines_out: list[dict] = []
+        line_confs: list[float] = []
+        for li, txt_raw in enumerate(lead_official_lines):
+            txt = (txt_raw or "").strip()
+            if not txt:
+                continue
+            ws_li = by_line.get(li) or []
+            if not ws_li:
+                continue
+            start_s = round(max(first_onset, float(ws_li[0]["start"])), 2)
+            end_s = round(max(start_s + 0.4, float(ws_li[-1]["end"])), 2)
+            conf_li = float(np.mean(scores_by_line[li])) if scores_by_line.get(li) else 0.0
+            line_confs.append(conf_li)
+            lines_out.append({
+                "start": start_s,
+                "end": end_s,
+                "text": txt,
+                "words": ws_li,
+                "_ctc_conf": round(conf_li, 4),
+            })
+
+        if len(lines_out) < 2:
+            return None, dev, 0.0
+        lines_out = refine_alignment_with_acoustics(lines_out, db_profile, step_sec, audio_dur, first_onset)
+        med_ctc = float(np.median(line_confs)) if line_confs else 0.0
+        print(
+            f"[Lyrics] Global 20ms MMS_FA CTC ({dev}) aligned {len(lines_out)}/{len(lead_official_lines)} lines "
+            f"(median_ctc={med_ctc:.3f})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return lines_out, dev, med_ctc
+    except Exception as exc:
+        print(f"[Lyrics] Global 20ms MMS_FA CTC recovery skipped: {exc}", file=sys.stderr, flush=True)
+        return None, dev, 0.0
+    finally:
+        if mms_model is not None:
+            del mms_model
+        _release_torch_vram()
+
+
 def align_official_lyrics_with_stable_ts(
     vocals_path: Path,
     audio_16k: np.ndarray,
@@ -9936,6 +10153,8 @@ def align_official_lyrics_with_stable_ts(
                     rem_mb = query_free_vram_mb()
                     if 0.0 < rem_mb < 700.0:
                         _switch_to_cpu_model(f"[Lyrics] Live-align VRAM dipped ({rem_mb:.0f}MB < 700MB) -> switching to CPU")
+                if model is None:
+                    model = _load_stable_whisper_model(used_dev)
                 res_lv = _live_section_anchored_align(
                     model, vocals_path, audio_16k, db_profile, step_sec, lead_official_lines, lang, first_onset,
                     use_cuda=(used_dev == "cuda"), inst_path=inst_path, shazam_already_tried=shazam_already_tried,
@@ -9978,30 +10197,71 @@ def align_official_lyrics_with_stable_ts(
             if 0.0 < rem_mb < 700.0:
                 _switch_to_cpu_model(f"[Lyrics] Stage-1 VRAM dipped before align ({rem_mb:.0f}MB < 700MB) -> switching to CPU")
 
+        align_dur_est = (len(align_audio) / 16000.0) if isinstance(align_audio, np.ndarray) else max(60.0, audio_dur)
+        stage1_wall_budget = max(75.0, align_dur_est * 0.65) if used_dev == "cuda" else max(120.0, align_dur_est * 1.15)
+        aligned = None
+        stage1_stall_exc: Optional[Exception] = None
         try:
-            aligned = model.align(
+            aligned = _safe_stable_align(
+                model,
                 align_audio,
                 text_block,
                 language=whisper_lang,
                 original_split=True,
                 fast_mode=(used_dev == "cpu"),
                 progress_callback=_throttled_pbar_cb,
-                verbose=False,
+                max_wall_sec=stage1_wall_budget,
             )
+        except _AlignStallError as stall_err:
+            stage1_stall_exc = stall_err
         except Exception as e:
             if used_dev == "cuda":
                 _switch_to_cpu_model(f"[Lyrics] Forced-align CUDA fallback to CPU: {e}")
-                aligned = model.align(
-                    align_audio,
-                    text_block,
-                    language=whisper_lang,
-                    original_split=True,
-                    fast_mode=True,
-                    progress_callback=_throttled_pbar_cb,
-                    verbose=False,
-                )
+                cpu_wall_budget = max(120.0, align_dur_est * 1.15)
+                try:
+                    aligned = _safe_stable_align(
+                        model,
+                        align_audio,
+                        text_block,
+                        language=whisper_lang,
+                        original_split=True,
+                        fast_mode=True,
+                        progress_callback=_throttled_pbar_cb,
+                        max_wall_sec=cpu_wall_budget,
+                    )
+                except Exception as cpu_err:
+                    stage1_stall_exc = cpu_err
             else:
-                raise
+                stage1_stall_exc = e
+
+        if aligned is None:
+            print(
+                f"[Lyrics] Stage-1 stable-ts aborted ({stage1_stall_exc}); engaging Global 20ms MMS_FA CTC Stage-1 recovery...",
+                file=sys.stderr,
+                flush=True,
+            )
+            _unload_whisper_model(model)
+            model = None
+            ctc_lines, ctc_dev, ctc_med = _align_official_lyrics_with_global_ctc(
+                align_audio, time_map, lead_official_lines, lang, first_onset,
+                audio_dur, db_profile, step_sec, device_mode,
+                progress_cb=_throttled_pbar_cb,
+            )
+            if ctc_lines and (verified_ground_truth or ctc_med >= 0.045):
+                ctc_lines = _attach_projected_duet_counters(ctc_lines, lead_official_lines, proj_counters_by_idx)
+                return ctc_lines, ctc_dev, False
+            if not verified_ground_truth:
+                live_lines = _run_live_safe()
+                if isinstance(lang_out, dict) and lang_out.get("official_rejected"):
+                    return [], used_dev, True
+                if len(live_lines) >= 4:
+                    return live_lines, used_dev, True
+            if ctc_lines:
+                ctc_lines = _attach_projected_duet_counters(ctc_lines, lead_official_lines, proj_counters_by_idx)
+                return ctc_lines, ctc_dev, False
+            if stage1_stall_exc is not None:
+                raise stage1_stall_exc
+            raise RuntimeError("Stage-1 alignment failed")
 
         needs_live, reason = (
             (False, "verified_ground_truth")

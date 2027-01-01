@@ -1023,7 +1023,7 @@ class KaraokeSeparatorManager:
         """Compute (hard_timeout_sec, stall_timeout_sec) scaled by duration and CPU-vs-GPU execution."""
         cur_dev = str((cur_status or {}).get("device_used") or "").strip().lower()
         st_txt = str((cur_status or {}).get("stage_text") or "")
-        is_cpu_lyrics = (eff_mode == "cpu") or (cur_dev == "cpu") or (initial_free_mb < 3600) or ("cpu" in st_txt.lower())
+        is_cpu_lyrics = (eff_mode == "cpu") or (cur_dev == "cpu") or (initial_free_mb < 4200) or ("cpu" in st_txt.lower())
         if is_cpu_lyrics:
             hard_timeout = float(max(720, min(5400, int(dur_sec * 3.5) + 240))) if dur_sec > 0 else 960.0
         elif initial_free_mb < 6500:
@@ -1079,6 +1079,7 @@ class KaraokeSeparatorManager:
         last_heartbeat_mono = start_mono
         last_progress_sig = None
         last_hb_ts = None
+        last_nonempty_cur: dict = {}
 
         while True:
             try:
@@ -1089,6 +1090,8 @@ class KaraokeSeparatorManager:
                 pass
 
             cur = read_status_fn() or {}
+            if cur:
+                last_nonempty_cur = cur
             now_mono = time.monotonic()
             progress_sig = (
                 cur.get("status"),
@@ -1122,13 +1125,15 @@ class KaraokeSeparatorManager:
                     pass
                 t_drain.join(timeout=5.0)
                 stderr_text = "".join(chunks)
-                cur_stage = str(cur.get("stage_text") or "")
+                eff_cur = cur if cur else last_nonempty_cur
+                cur_pct = int(eff_cur.get("progress") or cur_pct)
+                cur_stage = str(eff_cur.get("stage_text") or "")
                 stage_tag = f" stage={cur_pct}%({cur_stage})" if cur_stage else ""
                 self.log.error(
                     log_category,
                     f"Worker stalled ({label}){stage_tag} hb_idle={int(hb_stalled_for)}s progress_idle={int(progress_stalled_for)}s | stderr: {summarize_worker_stderr(stderr_text, max_chars=1200)}",
                 )
-                raise stall_exc_fn(cur, hb_stalled_for, progress_stalled_for)
+                raise stall_exc_fn(eff_cur, hb_stalled_for, progress_stalled_for)
 
             active_advancing = (
                 active_grace_pct is not None
@@ -1149,13 +1154,15 @@ class KaraokeSeparatorManager:
                     pass
                 t_drain.join(timeout=5.0)
                 stderr_text = "".join(chunks)
-                cur_stage = str(cur.get("stage_text") or "")
+                eff_cur = cur if cur else last_nonempty_cur
+                cur_pct = int(eff_cur.get("progress") or cur_pct)
+                cur_stage = str(eff_cur.get("stage_text") or "")
                 stage_tag = f" stage={cur_pct}%({cur_stage})" if cur_stage else ""
                 self.log.error(
                     log_category,
                     f"Worker timeout ({label}) after {int(elapsed_total)}s{stage_tag} | stderr: {summarize_worker_stderr(stderr_text, max_chars=1200)}",
                 )
-                raise timeout_exc_fn(cur, effective_hard_timeout, elapsed_total)
+                raise timeout_exc_fn(eff_cur, effective_hard_timeout, elapsed_total)
 
     def _wait_worker_with_watchdog(
         self,
@@ -1214,7 +1221,7 @@ class KaraokeSeparatorManager:
             cur_pct = int(cur.get("progress") or 0)
             cur_dev = str(cur.get("device_used") or "").strip().lower()
             st_txt = str(cur.get("stage_text") or "").lower()
-            is_cpu_phase = (eff_mode == "cpu") or (cur_dev == "cpu") or (initial_free_mb < 3600) or ("cpu" in st_txt)
+            is_cpu_phase = (eff_mode == "cpu") or (cur_dev == "cpu") or (initial_free_mb < 4200) or ("cpu" in st_txt)
             heartbeat_alive = hb_stalled_for <= stall_timeout
             # CPU transcription/alignment can take longer between ticks; CUDA Stage-1/2 deadlocks are caught at 240s so CPU retry kicks in promptly.
             in_heavy_phase = cur_pct >= 25
@@ -1982,7 +1989,7 @@ class KaraokeSeparatorManager:
                     elif self.device_mode == "gpu":
                         eff_mode = "gpu"
                     else:
-                        # Allow MMS_FA 20ms CTC (>=1200MB) on GPU while lyrics_worker keeps Whisper CPU-safe below 3600MB!
+                        # Allow MMS_FA 20ms CTC (>=1200MB) on GPU while lyrics_worker keeps Whisper CPU-safe below 4200MB!
                         eff_mode = "auto" if free_mb >= 1200 else "cpu"
 
                     # Use --flag=value syntax so video IDs or song titles starting with '-' (e.g. -8HPO9tXnZU) never break argparse!

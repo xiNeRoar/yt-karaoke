@@ -873,7 +873,7 @@ def test_generic_alignment_recovery_and_qwen3_windows() -> None:
     lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
     p_det = lw_src.index("lang = _detect_cantonese_vs_mandarin_audio(")
     p_upd = lw_src.index("whisper_lang = _whisper_align_lang(lang)", p_det)
-    p_aln = lw_src.index("aligned = model.align(", p_det)
+    p_aln = lw_src.index("aligned = _safe_stable_align(", p_det)
     assert p_det < p_upd < p_aln, "whisper_lang must be refreshed after Cantonese audio ID before model.align()"
 
     # 6) Qwen3 80ms hog-then-burst smoothing (works even without numpy/db_profile) + fast-rap / held-note preservation
@@ -1431,13 +1431,13 @@ def test_batched_clip_timestamps_and_vram_guard() -> None:
     fb_clips = lw.build_batched_clip_timestamps([], np.array([], dtype=np.float32), 0.1, 65.0, max_clip_sec=28.0)
     assert len(fb_clips) == 3 and all(0.5 <= (c["end"] - c["start"]) <= 28.0 for c in fb_clips), f"Fallback clips invalid: {fb_clips}"
 
-    # 3) Source invariants: BatchedInferencePipeline clip_timestamps + anti-loop fallback + 3600MB Whisper VRAM guard
+    # 3) Source invariants: BatchedInferencePipeline clip_timestamps + anti-loop fallback + 4200MB Whisper VRAM guard
     lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
     sep_src = (BACKEND / "separator.py").read_text(encoding="utf-8")
     assert "clip_timestamps=clip_ts" in lw_src and "without_timestamps=False" in lw_src
     assert "temperature=0.0" in lw_src and "no_repeat_ngram_size=3" in lw_src
-    assert "WHISPER_MIN_VRAM_MB = 3600" in lw_src and "initial_free_mb < 3600" in sep_src
-    print("[PASS] Batched clip_timestamps trough splitting, anti-loop fallback & 3600MB WDDM VRAM guard")
+    assert "WHISPER_MIN_VRAM_MB = 4200" in lw_src and "initial_free_mb < 4200" in sep_src
+    print("[PASS] Batched clip_timestamps trough splitting, anti-loop fallback & 4200MB WDDM VRAM guard")
 
 
 def test_cpu_thread_cap_hq_yield_and_credit_dedup() -> None:
@@ -6080,7 +6080,7 @@ def test_lyrics_watchdog_compute_lock_and_order_independent_isolation() -> None:
         # 4) WDDM headroom + device_used timeout scaling + auto->cpu stall/crash retry for _run_lyrics_worker
         from collections import OrderedDict
 
-        assert lw.WHISPER_MIN_VRAM_MB >= 3600, f"WHISPER_MIN_VRAM_MB={lw.WHISPER_MIN_VRAM_MB} too tight for WDDM!"
+        assert lw.WHISPER_MIN_VRAM_MB >= 4200, f"WHISPER_MIN_VRAM_MB={lw.WHISPER_MIN_VRAM_MB} too tight for WDDM!"
         assert "progress_callback=_throttled_pbar_cb" in lw_src, "Stage-1 align must report real progress_callback!"
         assert '"device_used": last_state["device_used"]' in lw_src, "lyrics_worker must publish device_used in status JSON!"
         to_gpu = sep.KaraokeSeparatorManager._compute_lyrics_timeouts(240.0, "auto", 8000.0, {"device_used": "cuda"})
@@ -6775,6 +6775,182 @@ def test_unified_fast_path_scaffold_verification_contract():
     print("[PASS] Unified Fast-Path Scaffold Verification Contract (Tier 0 + Layer 1 + Layer 2) & M2h Onset-Scale Guard")
 
 
+def test_stage1_micro_advance_guard_global_ctc_recovery_and_vram_guard() -> None:
+    """Lock in first-principles Stage-1 stall protection, 4200MB WDDM VRAM guard, and Global 20ms CTC recovery."""
+    import io
+    import subprocess
+    import types
+    import numpy as np
+    import torch
+    import lyrics_worker as lw
+    import separator as sep
+
+    # 1) 4200MB WDDM VRAM guard: 3651MB free VRAM must route Stage-1 Whisper directly to CPU (0 CUDA thrash)
+    assert lw.WHISPER_MIN_VRAM_MB >= 4200
+    to_3651 = sep.KaraokeSeparatorManager._compute_lyrics_timeouts(252.0, "auto", 3651.0, {})
+    to_8000 = sep.KaraokeSeparatorManager._compute_lyrics_timeouts(252.0, "auto", 8000.0, {})
+    assert to_3651[0] > to_8000[0], f"3651MB free VRAM must scale lyrics timeout as CPU: {to_3651} vs {to_8000}"
+
+    # 2) _safe_stable_align catches degenerate micro-advance loop (<0.5s across 4 passes) and resets on real progress
+    class _StallingModel:
+        def align(self, audio, text, *, progress_callback=None, **kw):
+            for s in (0.0, 29.7, 58.62, 88.44, 88.46, 88.48, 88.50, 88.52):
+                progress_callback(s, 214.75)
+            return types.SimpleNamespace(segments=[])
+
+    class _HealthyModel:
+        def align(self, audio, text, *, progress_callback=None, **kw):
+            for s in (0.0, 29.7, 58.6, 88.4, 88.5, 118.2, 150.0, 214.75):
+                progress_callback(s, 214.75)
+            return types.SimpleNamespace(segments=[types.SimpleNamespace(start=1.0, end=3.0, text="測試", words=[])])
+
+    seen_ticks: list[float] = []
+    stalled_raised = False
+    try:
+        lw._safe_stable_align(
+            _StallingModel(), np.zeros(16000, dtype=np.float32), "測\n試",
+            language="zh", progress_callback=lambda s, t: seen_ticks.append(s),
+            max_wall_sec=60.0, min_step_sec=0.5, max_stagnant_iters=4,
+        )
+    except lw._AlignStallError:
+        stalled_raised = True
+    assert stalled_raised, "_safe_stable_align failed to abort micro-advance stall at 88.44s!"
+    assert seen_ticks[-1] < 90.0, f"Stall guard ran too many iterations after stagnation: {seen_ticks}"
+
+    healthy_res = lw._safe_stable_align(
+        _HealthyModel(), np.zeros(16000, dtype=np.float32), "測\n試",
+        language="zh", max_wall_sec=60.0, min_step_sec=0.5, max_stagnant_iters=4,
+    )
+    assert len(healthy_res.segments) == 1
+
+    # 3) _safe_stable_align wall-clock budget guard
+    class _SlowModel:
+        def align(self, audio, text, *, progress_callback=None, **kw):
+            progress_callback(0.0, 100.0)
+            time.sleep(0.08)
+            progress_callback(30.0, 100.0)
+            return types.SimpleNamespace(segments=[])
+
+    wall_raised = False
+    try:
+        lw._safe_stable_align(
+            _SlowModel(), np.zeros(16000, dtype=np.float32), "測\n試",
+            language="zh", max_wall_sec=0.03,
+        )
+    except lw._AlignStallError:
+        wall_raised = True
+    assert wall_raised, "_safe_stable_align failed to enforce wall-clock budget!"
+
+    # 4) Global 20ms MMS_FA CTC Stage-1 fallback aligns across 24s chunk boundaries and recovers from Stage-1 stall
+    orig_load_mms = lw._load_mms_fa_model
+    orig_load_sw = lw._load_stable_whisper_model
+    orig_unload_sw = lw._unload_whisper_model
+    orig_q_vram = lw.query_free_vram_mb
+    orig_cantonese = lw._detect_cantonese_vs_mandarin_audio
+    try:
+        dummy_dict = {"-": 0, "*": 1, "a": 2, "b": 3, "c": 4, "d": 5}
+
+        class _FakeMmsModel:
+            def __call__(self, wav_t):
+                n_s = int(wav_t.shape[1])
+                n_f = max(1, (n_s - 80) // 320)
+                em = torch.full((1, n_f, 6), -5.0, dtype=torch.float32)
+                em[:, :, 0] = -0.2
+                em[:, 10:120, 2] = 0.0
+                em[:, 120:220, 3] = 0.0
+                return em, None
+
+            def to(self, dev):
+                return self
+
+            def eval(self):
+                return self
+
+        lw._load_mms_fa_model = lambda dm="auto": (_FakeMmsModel(), dummy_dict, ("-", "*", "a", "b", "c", "d"), "cpu")
+        pcm_26s = np.ones(16000 * 26, dtype=np.float32) * 0.1
+        db_26s = np.full(260, -18.0, dtype=np.float32)
+        tmap_26s = [(0.0, 26.0, 2.0, 28.0)]
+        ctc_lines, ctc_dev, ctc_med = lw._align_official_lyrics_with_global_ctc(
+            pcm_26s, tmap_26s, ["ab", "cd"], "en", 2.0, 30.0, db_26s, 0.1, "cpu"
+        )
+        assert ctc_lines and len(ctc_lines) == 2, f"Global CTC failed across 26s chunk boundary: {ctc_lines}"
+        assert ctc_lines[0]["start"] >= 2.0 and ctc_lines[1]["end"] > ctc_lines[0]["start"]
+
+        # End-to-end align_official_lyrics_with_stable_ts stall recovery via Global CTC
+        class _StallOnceModel:
+            def align(self, audio, text, *, progress_callback=None, **kw):
+                for s in (0.0, 10.0, 10.1, 10.1, 10.1, 10.1):
+                    progress_callback(s, 26.0)
+                raise AssertionError("Should have aborted before returning")
+
+        lw.query_free_vram_mb = lambda: 3651.0
+        seen_devs: list[str] = []
+        lw._load_stable_whisper_model = lambda dev: (seen_devs.append(dev) or _StallOnceModel())
+        lw._unload_whisper_model = lambda m: None
+        lw._detect_cantonese_vs_mandarin_audio = lambda *a, **kw: "en"
+        rec_lines, rec_dev, rec_live = lw.align_official_lyrics_with_stable_ts(
+            Path("dummy.mp3"), pcm_26s, db_26s, 0.1, ["ab", "cd"], "auto", 2.0,
+            prefer_live=False, verified_ground_truth=True,
+        )
+        assert seen_devs == ["cpu"], f"3651MB VRAM should skip CUDA Whisper and use CPU directly, got {seen_devs}"
+        assert len(rec_lines) == 2 and rec_live is False, f"Stage-1 stall recovery failed: {rec_lines}"
+    finally:
+        lw._load_mms_fa_model = orig_load_mms
+        lw._load_stable_whisper_model = orig_load_sw
+        lw._unload_whisper_model = orig_unload_sw
+        lw.query_free_vram_mb = orig_q_vram
+        lw._detect_cantonese_vs_mandarin_audio = orig_cantonese
+
+    # 5) Watchdog preserves last_nonempty_cur stage tag even if final status read transiently returns None
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        fake_mgr = sep.KaraokeSeparatorManager.__new__(sep.KaraokeSeparatorManager)
+        logged_errs: list[str] = []
+        fake_mgr.log = types.SimpleNamespace(
+            info=lambda *a: None,
+            warning=lambda *a: None,
+            error=lambda cat, msg: logged_errs.append(msg),
+        )
+        polls = [0]
+
+        def _transient_status():
+            polls[0] += 1
+            if polls[0] == 1:
+                return {"status": "running", "progress": 61, "stage_text": "對齊歌詞中... 41%", "updated_at": 1.0}
+            return None
+
+        class _NeverExitProc:
+            def __init__(self) -> None:
+                self.stdout = io.StringIO("")
+                self.killed = False
+
+            def wait(self, timeout=None):
+                time.sleep(0.06)
+                raise subprocess.TimeoutExpired("p", timeout)
+
+            def kill(self):
+                self.killed = True
+
+        try:
+            fake_mgr._wait_subprocess_with_watchdog(
+                _NeverExitProc(),
+                stream=io.StringIO("Align: 41%\n"),
+                read_status_fn=_transient_status,
+                compute_limits_fn=lambda cur, hb: (0.12, 5.0, 5.0),
+                log_category="Lyrics",
+                label="stage_keep",
+                thread_name="t-stage-keep",
+                fallback_timeout=1.0,
+                stall_exc_fn=lambda cur, hb, pr: RuntimeError("stall"),
+                timeout_exc_fn=lambda cur, h, el: RuntimeError("timeout"),
+            )
+        except RuntimeError:
+            pass
+        assert logged_errs and "stage=61%(對齊歌詞中... 41%)" in logged_errs[0], f"Lost stage tag: {logged_errs}"
+
+    print("[PASS] Stage-1 micro-advance guard, 4200MB VRAM guard, Global CTC recovery & watchdog stage preservation")
+
+
 def test_multilingual_asr_pure_acoustic_duet_and_singability_contracts() -> None:
     """Lock 3 first-principles structural fixes from the 202-song audit:
     1) Singability & non-lyric metadata contracts: pure-symbol unsingable lines ('-', '---'), dash-wrapped
@@ -6889,6 +7065,7 @@ def main() -> int:
     test_unified_fast_path_scaffold_verification_contract()
     test_sidecar_watcher_cp1252_safety()
     test_multilingual_asr_pure_acoustic_duet_and_singability_contracts()
+    test_stage1_micro_advance_guard_global_ctc_recovery_and_vram_guard()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")
     return 0
