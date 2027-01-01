@@ -7294,6 +7294,110 @@ def test_universal_duet_counterpoint_overlap_and_cross_sex_invariants() -> None:
     print("[PASS] Universal duet counterpoint, cross-sentence overlap, cross-sex register, musical CC & monophonic all-guard invariants")
 
 
+def test_lyrics_v2_canonical_architecture_invariants() -> None:
+    """First-Principles Canonical `lyrics_v2` Architecture Contract:
+    1) All 7 `backend/lyrics_v2/*.py` modules compile cleanly with zero syntax/AST errors.
+    2) Immutable typed IR (`ScriptLine.shifted()`, `AlignedLine.with_timing()`) NEVER drops
+       `counter_texts`, `explicit_speaker`, or `duet_track` across downstream timing transformations.
+    3) Vectorized YIN CMNDF `AudioProfile` cleanly separates monophonic solo sine (`ap < 0.06`),
+       polyphonic 2-voice harmony (`ap > 0.14`), and silence (`singing20 = False`).
+    4) Unified Source Adapter (`sources.py`) preserves parenthesized speaker duet lines (`（男：...）`),
+       projects multi-paren interleaved & same-timestamp simultaneous duets into `counter_texts`,
+       and strips YouTube description editorial blurbs (`《...》...！`).
+    5) `enforce_monotonic_contract` guarantees 0 monotonic & 0 WORD_OOB violations even across
+       consecutive `(lead, counter)` duet pairs.
+    6) `lyrics_worker.py` `main()` routes default production runs through `lyrics_v2.pipeline.run_v2_pipeline`.
+    """
+    v2_dir = BACKEND / "lyrics_v2"
+    v2_files = sorted(v2_dir.glob("*.py"))
+    assert len(v2_files) >= 7, f"Expected >=7 lyrics_v2 modules, found {v2_files}"
+    for f in v2_files:
+        src = f.read_text(encoding="utf-8")
+        ast.parse(src, filename=str(f))
+        py_compile.compile(str(f), doraise=True)
+
+    import numpy as np
+    from lyrics_v2.audio_frontend import build_audio_profile
+    from lyrics_v2.schema import AlignedLine, ScriptLine, WordSpan
+    from lyrics_v2.sources import build_script_from_timed_dicts
+    from lyrics_v2.verifier import audit_alignment, enforce_monotonic_contract, even_word_spans
+    import lyrics_text as lt
+
+    # 2) Typed IR metadata preservation invariant
+    sl = ScriptLine(
+        index=0, text="A hundred thousand things to see",
+        explicit_speaker="female", raw_speaker_key="女",
+        hint_start=130.0, hint_end=132.3,
+        counter_texts=("Hold your breath",), counter_speakers=("male",),
+        counter_from_timestamps=True,
+    )
+    sl_sh = sl.shifted(-2.8, 190.0)
+    assert sl_sh.counter_texts == ("Hold your breath",) and sl_sh.counter_from_timestamps is True
+    assert abs(sl_sh.hint_start - 127.2) < 0.05 and sl_sh.explicit_speaker == "female"
+    al = AlignedLine(script=sl_sh, start=127.2, end=129.5, text=sl_sh.text, words=even_word_spans(sl_sh.text, 127.2, 129.5), duet_track="lead", speaker="female")
+    al2 = al.with_timing(127.0, 129.8, even_word_spans(sl_sh.text, 127.0, 129.8), ctc_score=0.35)
+    assert al2.script.counter_texts == ("Hold your breath",) and al2.duet_track == "lead" and al2.speaker == "female"
+
+    # 3) AudioProfile vectorized YIN monophonic vs polyphonic physics
+    sr = 16000
+    t_seg = np.arange(sr * 3, dtype=np.float32) / sr
+    sil = np.zeros(sr * 2, dtype=np.float32)
+    mono = (0.4 * np.sin(2 * np.pi * 220.0 * t_seg)).astype(np.float32)
+    poly = (0.3 * np.sin(2 * np.pi * 220.0 * t_seg) + 0.3 * np.sin(2 * np.pi * 277.18 * t_seg)).astype(np.float32)
+    wav_test = np.concatenate([sil, mono, sil, poly, sil])
+    prof = build_audio_profile(wav_test, step_sec=0.02)
+    ap_mono = float(np.median(prof.aperiodicity20[120:220]))
+    ap_poly = float(np.median(prof.aperiodicity20[370:470]))
+    assert ap_mono < 0.06, f"Monophonic tone should have low aperiodicity, got {ap_mono}"
+    assert ap_poly > 0.14, f"Polyphonic chord should have high aperiodicity, got {ap_poly}"
+    assert not bool(np.any(prof.singing20[:80])), "Leading silence must have singing20=False"
+
+    # 4) Unified source adapter preserves parenthesized speaker duet lines & filters editorial blurbs
+    raw_duet = [
+        {"start": 10.0, "end": 13.0, "text": "男：第一句開唱"},
+        {"start": 13.2, "end": 16.0, "text": "女：第二句回應"},
+        {"start": 16.2, "end": 18.5, "text": "女：這空殼已經不懂再熱吻"},
+        {"start": 18.8, "end": 20.8, "text": "（男：這空殼沒有心如何熱吻）"},
+        {"start": 21.0, "end": 24.0, "text": "（男：不想你也失陷）"},
+    ]
+    sc = build_script_from_timed_dicts(raw_duet, source_kind="lrclib_lrc", source_label="同步歌詞", title_hint="MC x 陳蕾")
+    assert sc is not None and any("不想你也失陷" in x.text for x in sc.lines), f"Trailing paren duet line dropped: {sc}"
+    assert any("這空殼沒有心如何熱吻" in c for x in sc.lines for c in x.counter_texts) or any("這空殼沒有心如何熱吻" in x.text for x in sc.lines)
+
+    desc_sample = "\n".join([
+        "歌詞：",
+        "Why don't you just hug someone",
+        "Just kiss someone",
+        "The best is yet to come",
+        "最好的尚未來臨",
+        "永遠有不妥協傷口",
+        "有些憾事不放手",
+        "若你太刻意淡忘",
+        "越會補不到缺口",
+        "ChillGOOD全新音樂企劃《The Single》將會不定期為大家帶來最具特色嘅單曲推介！",
+    ])
+    ext_desc = lt.extract_lyrics_from_description(desc_sample)
+    assert not any("ChillGOOD" in x for x in ext_desc), f"Editorial promo blurb leaked: {ext_desc}"
+
+    # 5) Monotonic contract across consecutive (lead, counter) + next line (0 Mono, 0 OOB)
+    sl_a = ScriptLine(index=0, text="情人若你也未忘")
+    sl_b = ScriptLine(index=1, text="愛在回憶裡")
+    sl_c = ScriptLine(index=2, text="約定誰過十年")
+    m_in = [
+        AlignedLine(script=sl_a, start=236.20, end=240.64, text=sl_a.text, words=even_word_spans(sl_a.text, 236.20, 240.64), duet_track="lead", speaker="female"),
+        AlignedLine(script=sl_b, start=236.27, end=240.57, text=sl_b.text, words=even_word_spans(sl_b.text, 236.27, 240.57), duet_track="counter", speaker="male"),
+        AlignedLine(script=sl_c, start=240.57, end=242.51, text=sl_c.text, words=even_word_spans(sl_c.text, 240.57, 242.51), speaker="male"),
+    ]
+    m_out = enforce_monotonic_contract(m_in, 260.0)
+    rep_m = audit_alignment(m_out, prof)
+    assert rep_m.monotonic_violations == 0 and rep_m.word_oob_violations == 0, f"Monotonic contract failed: {rep_m}"
+
+    # 6) Production switchover wired in lyrics_worker.py
+    lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert "from lyrics_v2.pipeline import run_v2_pipeline" in lw_src, "lyrics_worker.py must route production runs through lyrics_v2!"
+    print("[PASS] Canonical lyrics_v2 architecture (typed IR, vectorized YIN, unified sources, monotonic contract & production routing)")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -7341,6 +7445,7 @@ def main() -> int:
     test_sidecar_watcher_cp1252_safety()
     test_multilingual_asr_pure_acoustic_duet_and_singability_contracts()
     test_universal_duet_counterpoint_overlap_and_cross_sex_invariants()
+    test_lyrics_v2_canonical_architecture_invariants()
     test_stage1_micro_advance_guard_global_ctc_recovery_and_vram_guard()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

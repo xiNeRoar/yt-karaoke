@@ -12740,6 +12740,38 @@ def main() -> int:
         yt_video_lang = (meta_data.get("language") or "").strip()
         title = (meta_data.get("title") or args.title or "").strip()
         duration = float(meta_data.get("duration") or args.duration or 0.0)
+
+        # Canonical First-Principles Engine (`lyrics_v2`, default ON; set KARAOKE_LYRICS_ENGINE=v1 to fallback)
+        if not refine_mode and vocals_path.exists() and os.environ.get("KARAOKE_LYRICS_ENGINE", "v2").strip().lower() != "v1":
+            from lyrics_v2.pipeline import run_v2_pipeline
+
+            custom_txt = None
+            if custom_lyrics_file and custom_lyrics_file.exists():
+                custom_txt = custom_lyrics_file.read_text(encoding="utf-8", errors="replace")
+            v2_payload, _v2_rep = run_v2_pipeline(
+                video_id=args.video_id,
+                vocals_path=vocals_path,
+                title=title,
+                duration=duration,
+                device_mode=args.device_mode,
+                force_ai=force_ai,
+                meta_data=meta_data,
+                inst_path=inst_path,
+                custom_lyrics_text=custom_txt,
+                progress_cb=lambda pct, msg: update("running", int(pct), str(msg)),
+            )
+            v2_payload["lines"] = _sanitize_lyric_lines_output(
+                v2_payload.get("lines") or [],
+                audio_16k=None,
+                title_hint=v2_payload.get("title") or title,
+                yt_artist=yt_artist,
+                yt_channel=yt_channel,
+            )
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(out_file, v2_payload, stamp_updated_at=False)
+            update("finalizing", 98, "載入歌詞中...")
+            return 0
+
         yt_lines = None
         yt_lang = ""
 

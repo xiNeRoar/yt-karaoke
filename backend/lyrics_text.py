@@ -412,8 +412,15 @@ def extract_lyrics_from_description(yt_desc: str) -> list[str]:
         has_cjk_line = bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", s))
         min_line_len = 1 if has_cjk_line else 2
         max_line_len = 135 if not has_cjk_line else 72
+        is_editorial_blurb = (
+            has_cjk_line
+            and len(s) >= 20
+            and bool(re.search(r"《[^》]{1,40}》", s))
+            and bool(re.search(r"[！!。]\s*$", s))
+        )
         if (
             url_re.search(s)
+            or is_editorial_blurb
             or CREDIT_LINE_RE.match(s)
             or LEGAL_BOILERPLATE_RE.search(s)
             or HALLUCINATION_RE.search(s)
@@ -641,7 +648,7 @@ def _sanitize_subtitle_lines(sub_lines: Optional[list[dict]]) -> Optional[list[d
         if sp_only:
             pending_spk = sp_only
             continue
-        if non_lyric_cue_re.match(raw_t):
+        if non_lyric_cue_re.match(raw_t) and not DUET_PAREN_SPEAKER_LINE_RE.match(raw_t):
             continue
         clean_t = _clean_inline_lyric_markup(raw_t, strip_unmatched=True)
         if not clean_t:
@@ -650,7 +657,7 @@ def _sanitize_subtitle_lines(sub_lines: Optional[list[dict]]) -> Optional[list[d
         if sp_only_c:
             pending_spk = sp_only_c
             continue
-        if non_lyric_cue_re.match(clean_t):
+        if non_lyric_cue_re.match(clean_t) and not DUET_PAREN_SPEAKER_LINE_RE.match(clean_t):
             continue
         if pending_spk and not DUET_LEAD_SPEAKER_RE.match(clean_t) and not CREDIT_LINE_RE.match(clean_t):
             clean_t = f"{pending_spk}{clean_t}"
