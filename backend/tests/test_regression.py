@@ -7227,6 +7227,9 @@ def test_universal_duet_counterpoint_overlap_and_cross_sex_invariants() -> None:
     # MUST preserve `_simul_counters` & `_from_simul_timestamp` when rescuing a line before M4 duet expansion!
     lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
     assert "**ln_obj," in lw_src and "**tgt_sub[m]," in lw_src, "Line metadata preservation (**ln_obj / **tgt_sub[m]) missing in M2h/M2j!"
+    # Unified 3-Tier Shift Calibration & Multi-Line Median Offset Invariant (Tier-0 YRC + Layer-1 YT CC + Layer-2 LRC)
+    assert lw_src.count("_select_and_verify_scaffold_shift(") >= 4, "Layer-1 YT CC must share _select_and_verify_scaffold_shift with Tier-0 & Layer-2!"
+    assert "line_offs = [" in lw_src and "np.median(line_offs)" in lw_src, "Scaffold shift estimator must use robust multi-line median offset!"
     vh_lines = [
         {"start": 0.0, "end": 3.0, "text": "line one sung here", "words": lw._even_words_for_line("line one sung here", 0.0, 3.0)},
         {"start": 3.2, "end": 6.2, "text": "line two sung here", "words": lw._even_words_for_line("line two sung here", 3.2, 6.2)},

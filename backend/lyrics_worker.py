@@ -1529,21 +1529,27 @@ def _select_and_verify_scaffold_shift(
             synced_lines[max(1, int(n_y * 0.15)) : min(n_y, max(4, int(n_y * 0.15) + 4))],
             synced_lines[max(1, int(n_y * 0.62)) : min(n_y, max(4, int(n_y * 0.62) + 4))],
         ]
-        # Pre-tokenize slices once so evaluating 2-4 shift candidates is nearly free
-        prep_slices: list[tuple[float, float, list[int]]] = []
+        # Pre-tokenize slices once so evaluating 2-4 shift candidates is nearly free.
+        # Track EVERY line's `(first_tok_idx, expected_start)` inside each slice so onset offset is the robust
+        # MEDIAN across all lines in the slice — immune to a single leading vowel ('A'/'I'/'O') snapping to `s_t`!
+        prep_slices: list[tuple[float, float, list[int], list[tuple[int, float]]]] = []
         for sl_lns in raw_slices:
             if len(sl_lns) < 2:
                 continue
             tok_ids: list[int] = []
+            line_anchors: list[tuple[int, float]] = []
             for ln in sl_lns:
                 pairs = _tokenize_and_romanize_line_for_ctc(
                     ln.get("text", ""), valid_chars, is_ja=is_ja_y, lang_hint=lang_h_y, valid_speaker_keys=song_spk_keys
                 )
+                l_start_tok = len(tok_ids)
                 for _disp, rom in pairs:
                     ids = [dictionary.get(ch, star_id) for ch in rom if ch in dictionary] or [star_id]
                     tok_ids.extend(ids)
-            if len(tok_ids) >= 8:
-                prep_slices.append((float(sl_lns[0]["start"]), float(sl_lns[-1]["end"]), tok_ids))
+                if len(tok_ids) > l_start_tok:
+                    line_anchors.append((l_start_tok, float(ln["start"])))
+            if len(tok_ids) >= 8 and line_anchors:
+                prep_slices.append((float(sl_lns[0]["start"]), float(sl_lns[-1]["end"]), tok_ids, line_anchors))
         if not prep_slices:
             return dedup_cands[0], True, {"reason": "no_slice_eval"}
 
@@ -1553,7 +1559,7 @@ def _select_and_verify_scaffold_shift(
             slice_scores: list[float] = []
             slice_offsets: list[float] = []
             wall_hits = 0
-            for sl_start, sl_end, tok_ids in prep_slices:
+            for sl_start, sl_end, tok_ids, line_anchors in prep_slices:
                 s_t = max(0.0, sl_start + cand_s - pad_sec)
                 e_t = min(audio_dur, sl_end + cand_s + pad_sec)
                 if e_t - s_t < 2.0 or e_t - s_t > 28.0:
@@ -1576,9 +1582,11 @@ def _select_and_verify_scaffold_shift(
                     sc_m = float(np.mean([float(sp.score) for sp in spans]))
                     slice_scores.append(sc_m)
                     frame_dur = (len(pcm) / 16000.0) / float(logp.shape[1])
-                    ctc_first_s = s_t + float(spans[0].start) * frame_dur
-                    expected_first_s = sl_start + cand_s
-                    off_i = ctc_first_s - expected_first_s
+                    line_offs = [
+                        (s_t + float(spans[ti].start) * frame_dur) - (exp_s + cand_s)
+                        for ti, exp_s in line_anchors
+                    ]
+                    off_i = float(np.median(line_offs))
                     slice_offsets.append(off_i)
                     if abs(off_i) >= (pad_sec - 0.12):
                         wall_hits += 1
@@ -1591,11 +1599,13 @@ def _select_and_verify_scaffold_shift(
             min_sc = float(np.min(slice_scores))
             drift_delta = abs(slice_offsets[1] - slice_offsets[0]) if len(slice_offsets) >= 2 else 0.0
             med_off = float(np.median(slice_offsets)) if slice_offsets else 0.0
-            # Composite rank: phonetic match dominates; penalize tempo drift, boundary clamping, and huge unnecessary shift
+            # Composite rank: phonetic match dominates; penalize tempo drift, boundary clamping, and large
+            # residual line-median offset (prevents a +-2s wrong candidate from stealing adjacent phrases!)
             rank_sc = mean_sc
             if len(slice_offsets) >= 2 and drift_delta > max_drift_sec:
                 rank_sc -= 0.05
             rank_sc -= 0.025 * wall_hits
+            rank_sc -= 0.035 * max(0.0, abs(med_off) - 0.45)
             if abs(cand_s) <= 0.40:
                 rank_sc += 0.008  # Gentle zero-shift tie-breaker when candidates are statistically indistinguishable
             eval_results.append({
@@ -13190,9 +13200,55 @@ def main() -> int:
                         )
 
             if cc_covers_vocals and not cc_upgraded_to_duet and len(audio_16k_yt) > 0:
+                # Unified Scaffold Shift Calibration for Layer 1 YouTube Human CC (parity with Tier-0 YRC & Layer-2 LRC):
+                # Theatrical/VEVO/broadcast CCs frequently carry a constant +/-1.5..4s master-cut offset relative to the
+                # YouTube video audio. Calibrating that global offset BEFORE Stage-2 CTC ensures `low_conf_distorted`,
+                # `exploded`, and dual-track duet alignment operate on true acoustic time (zero +2.5s mid-song drift!).
+                yt_cal_lines = yt_lines
+                if len(yt_lines) >= 10 and len(audio_16k_yt) >= 16000 * 20:
+                    audio_dur_yt = len(audio_16k_yt) / 16000.0
+                    db20_yt = _compute_db_profile_20ms(audio_16k_yt, 0.02)
+                    thr20_yt = _adaptive_vocal_threshold_db(db20_yt, margin_db=0.0) if len(db20_yt) > 0 else -40.0
+                    cand_shifts_yt = (
+                        _estimate_fft_vocal_shift_candidates(
+                            yt_lines, audio_dur_yt, db20_yt, (db20_yt > thr20_yt),
+                            max_shift_sec=10.0, use_words=False, first_onset=onset_yt,
+                        )
+                        if len(db20_yt) >= 250
+                        else [0.0]
+                    )
+                    if all(abs(c_s) >= 0.20 for c_s in cand_shifts_yt):
+                        cand_shifts_yt.append(0.0)
+                    best_shift_yt, yt_ph_ok, yt_ph_st = _select_and_verify_scaffold_shift(
+                        yt_lines, cand_shifts_yt, audio_16k_yt, device_mode=args.device_mode,
+                        max_drift_sec=1.60, min_mean_ctc=0.055, allow_fine_refine=True,
+                    )
+                    if yt_ph_ok and best_shift_yt is not None and abs(best_shift_yt) > 0.35:
+                        print(
+                            f"[Lyrics] Calibrated Layer 1 YouTube CC global shift {best_shift_yt:+.2f}s "
+                            f"(cands={cand_shifts_yt}, stats={yt_ph_st}).",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        shifted_yt: list[dict] = []
+                        for ln_y in yt_lines:
+                            ns_y = max(0.0, round(float(ln_y["start"]) + best_shift_yt, 2))
+                            ne_y = min(audio_dur_yt, max(ns_y + 0.35, round(float(ln_y["end"]) + best_shift_yt, 2)))
+                            new_ln_y = {**ln_y, "start": ns_y, "end": ne_y}
+                            if ln_y.get("words"):
+                                new_ln_y["words"] = [
+                                    {
+                                        **w_y,
+                                        "start": round(max(ns_y, min(ne_y, float(w_y["start"]) + best_shift_yt)), 3),
+                                        "end": round(max(ns_y, min(ne_y, float(w_y["end"]) + best_shift_yt)), 3),
+                                    }
+                                    for w_y in ln_y["words"]
+                                ]
+                            shifted_yt.append(new_ln_y)
+                        yt_cal_lines = shifted_yt
                 update("running", 65, "精修歌詞時間軸...")
                 yt_ref, yt_eng = _refine_stage2_words(
-                    yt_lines, audio_16k_yt, db_prof_yt, step_yt, args.device_mode, onset_yt,
+                    yt_cal_lines, audio_16k_yt, db_prof_yt, step_yt, args.device_mode, onset_yt,
                     max_pad_sec=1.5, require_all_windows=True,
                     sub_lang=yt_lang, meta_lang=yt_video_lang,
                     progress_cb=lambda cur_w, tot_w: update("running", 65 + int(28 * cur_w / max(1, tot_w)), f"精修歌詞時間軸 ({cur_w}/{tot_w})..."),
@@ -13250,7 +13306,7 @@ def main() -> int:
                                     yt_ref = yt_ref[1:]
                     # Unified Post-CTC Fast-Path Health Gate (blocks both phonetic collapse & severe geometric distortion!)
                     yt_health_ok, yt_health_st = _check_post_ctc_fast_path_health(
-                        yt_ref, yt_lines, min_median_ctc=0.06
+                        yt_ref, yt_cal_lines, min_median_ctc=0.06
                     )
                     if yt_health_ok:
                         return _emit_lyrics_result(
