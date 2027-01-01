@@ -6775,6 +6775,74 @@ def test_unified_fast_path_scaffold_verification_contract():
     print("[PASS] Unified Fast-Path Scaffold Verification Contract (Tier 0 + Layer 1 + Layer 2) & M2h Onset-Scale Guard")
 
 
+def test_multilingual_asr_pure_acoustic_duet_and_singability_contracts() -> None:
+    """Lock 3 first-principles structural fixes from the 202-song audit:
+    1) Singability & non-lyric metadata contracts: pure-symbol unsingable lines ('-', '---'), dash-wrapped
+       markers ('-Music-', '-End-'), language-prefixed colon-less edge credits ('粵語填詞 ...', '粵語演唱 ...'),
+       and opening artist cue cards ('彭羚 >') are stripped generically across parsers and sanitizers.
+    2) Pure-acoustic untitled duet diarization: CAM++ runs without requiring collab symbols in the title
+       (strict_acoustic_only=True with high residual + anatomical M/F F0 margin) AND JA 'デュエット' is recognized.
+    3) Multilingual ASR preservation: Qwen3-ASR propagates song_lang=lg_iso into _split_aligned_words_to_ktv_lines
+       (preventing Cyrillic/Thai/Arabic lines from being dropped as hallucinations!) and pre-locks non-CJK
+       sung languages via acoustic language ID.
+    """
+    import lyrics_text as lt
+    import lyrics_worker as lw
+    import lyrics_diarizer as ld
+
+    # 1) Singability + dash-wrapped markers + colon-less language-prefixed edge credits + opening artist card
+    for bad in ("-", "---", "...", ">>>", "-Music-", "-End-", "—Music—", "[End]", "純音樂"):
+        assert lt._is_instrumental_placeholder(bad), f"Expected unsingable placeholder rejected: {bad!r}"
+    for good in ("你説你愛錯人", "Расцветали яблони", "Oh", "愛"):
+        assert not lt._is_instrumental_placeholder(good), f"Real lyric falsely rejected: {good!r}"
+
+    edge_sample = [
+        {"start": 7.1, "end": 7.6, "text": "Lemon真.粵語版", "words": []},
+        {"start": 7.7, "end": 8.8, "text": "粵語填詞 三本目 時間管理大亨", "words": []},
+        {"start": 8.9, "end": 10.0, "text": "粵語演唱 常穎傑", "words": []},
+        {"start": 10.1, "end": 12.8, "text": "夕照中坐下 即使坐下 該怎暢言説話", "words": []},
+        {"start": 12.9, "end": 17.9, "text": "回望那 往日相處 那樣美好 才哭出笑吧", "words": []},
+        {"start": 18.0, "end": 22.0, "text": "就算想放下 該怎放下 温馨變成傷疤", "words": []},
+    ]
+    after_edge = lt._drop_edge_credit_blocks(edge_sample, lambda x: x["text"])
+    assert len(after_edge) == 3 and after_edge[0]["text"].startswith("夕照中坐下"), f"Edge credits leaked: {after_edge}"
+
+    artist_card_sample = [
+        {"start": 14.55, "end": 14.77, "text": "彭羚 >", "words": []},
+        {"start": 14.81, "end": 17.85, "text": "你説你愛錯人 就像命運弄人", "words": []},
+        {"start": 18.03, "end": 20.33, "text": "不知當初怎被吸引", "words": []},
+        {"start": 21.00, "end": 24.00, "text": "相當不甘心 常在問問問問", "words": []},
+        {"start": 25.00, "end": 28.00, "text": "誰令我失去自己", "words": []},
+        {"start": 29.00, "end": 32.00, "text": "逃過我控制 自作主張", "words": []},
+        {"start": 33.00, "end": 36.00, "text": "-Music-", "words": []},
+        {"start": 37.00, "end": 38.00, "text": "-", "words": []},
+        {"start": 39.00, "end": 40.00, "text": "-End-", "words": []},
+    ]
+    san = lw._sanitize_lyric_lines_output(artist_card_sample, title_hint="彭羚 Cass Phang - 無人駕駛")
+    assert len(san) == 5 and san[0]["text"].startswith("你説你愛錯人") and san[-1]["text"].startswith("逃過我控制"), f"Sanitizer failed: {san}"
+
+    # 2) Japanese 'デュエット' recognized & pure-acoustic untitled CAM++ path wired
+    assert lt._is_collab_duet_title("ギスギスしすぎた昭和のデュエット曲") is True
+    assert lt.HALLUCINATION_RE.search("Субтитры создавал DimaTorzok") is not None
+    ld_src = (BACKEND / "lyrics_diarizer.py").read_text(encoding="utf-8")
+    assert "strict_acoustic_only: bool = False" in ld_src and "strict_acoustic_only=(not has_duet_title)" in ld_src
+
+    # 3) Qwen3-ASR song_lang propagation & pre-decode acoustic language lock
+    lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert "_split_aligned_words_to_ktv_lines(words_abs, is_cjk=is_cjk, first_onset=first_onset, song_lang=lg_iso)" in lw_src
+    assert 'acoustic_lang_lock: str = ""' in lw_src and "resolved_acoustic_lock" in lw_src
+    # Direct functional proof: Russian Cyrillic words survive _split_aligned_words_to_ktv_lines when song_lang='ru'
+    ru_words = [
+        {"start": 13.0, "end": 14.0, "word": "Расцветали"},
+        {"start": 14.1, "end": 15.0, "word": "яблони"},
+        {"start": 15.1, "end": 15.4, "word": "и"},
+        {"start": 15.5, "end": 16.5, "word": "груши"},
+    ]
+    ru_lines = lw._split_aligned_words_to_ktv_lines(ru_words, is_cjk=False, first_onset=12.5, song_lang="ru")
+    assert len(ru_lines) == 1 and "Расцветали" in ru_lines[0]["text"], f"Russian Cyrillic dropped: {ru_lines}"
+    print("[PASS] Multilingual ASR language-lock, pure-acoustic duet diarization & singability contracts")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -6820,6 +6888,7 @@ def main() -> int:
     test_play_stats_analytics_db_and_cross_node_sync()
     test_unified_fast_path_scaffold_verification_contract()
     test_sidecar_watcher_cp1252_safety()
+    test_multilingual_asr_pure_acoustic_duet_and_singability_contracts()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")
     return 0

@@ -281,6 +281,7 @@ def _verify_two_singers_residual_rft(
     raw_core0: Optional[np.ndarray] = None,
     raw_core1: Optional[np.ndarray] = None,
     raw_core_sil: float = 0.0,
+    strict_acoustic_only: bool = False,
 ) -> tuple[bool, dict[str, float]]:
     """First-principles Room/Gender/Dynamics/Pitch/Time/Pace-Invariant Two-Singer Verification:
     Models each phrase embedding as:
@@ -363,18 +364,40 @@ def _verify_two_singers_residual_rft(
     # Two clean, orthogonal, first-principles criteria (zero stacked threshold patches):
     # 1) Deconfounded Residual Vocal-Tract Spike: two distinct vocal tracts survive OLS projection of
     #    [1, rms, log_f0, t, log_dur_per_syl] with a clear rank-1 eigenvalue spike, silhouette & partition stability.
-    passed = (
-        res_min_share >= 0.20
-        and rft_l1_l2 >= 1.65
-        and rft_core_l1_l2 >= 2.10
-        and float(rft_sil) >= 0.22
-        and rft_agree >= 0.70
-    )
+    #    When no title duet metadata exists (`strict_acoustic_only=True`), require higher acoustic margin.
+    if strict_acoustic_only:
+        passed = (
+            res_min_share >= 0.22
+            and rft_l1_l2 >= 2.00
+            and rft_core_l1_l2 >= 2.50
+            and float(rft_sil) >= 0.28
+            and rft_agree >= 0.78
+        )
+    else:
+        passed = (
+            res_min_share >= 0.20
+            and rft_l1_l2 >= 1.65
+            and rft_core_l1_l2 >= 2.10
+            and float(rft_sil) >= 0.22
+            and (
+                rft_agree >= 0.70
+                or (
+                    # Explicit duet title with overwhelming bimodal vocal-tract separation
+                    # (tolerates a 3rd spoken intro/MC narrator slightly reducing raw/residual partition agreement)
+                    raw_core_sil >= 0.35
+                    and res_min_share >= 0.30
+                    and rft_l1_l2 >= 2.00
+                    and rft_core_l1_l2 >= 2.20
+                    and float(rft_sil) >= 0.25
+                    and rft_agree >= 0.62
+                )
+            )
+        )
 
     # 2) Human Laryngeal Anti-Correlation Theorem: when lower-F0 male (<=220 Hz) is LOUDER than higher-F0
     #    female (>=255 Hz, >=5 st) by >=1.0 dB (physically opposite to single-larynx positive belting!),
     #    two distinct singers are proven even when OLS pitch/loudness regression absorbs cross-sex variance.
-    if (not passed) and raw_core0 is not None and raw_core1 is not None and raw_core_sil >= 0.22:
+    if (not passed) and raw_core0 is not None and raw_core1 is not None and raw_core_sil >= (0.28 if strict_acoustic_only else 0.22):
         f0_c0 = f0_arr[raw_core0]
         f0_c0 = f0_c0[f0_c0 > 0.0]
         f0_c1 = f0_arr[raw_core1]
@@ -395,7 +418,9 @@ def _verify_two_singers_residual_rft(
                     if abs(float(np.corrcoef(raw_m, ldps)[0, 1])) > 0.55:
                         pace_ok = False
             f0_ratio = hi_f0 / max(1e-6, lo_f0)
-            if pace_ok and lo_f0 <= 220.0 and hi_f0 >= 255.0 and f0_ratio >= 1.33 and (lo_r - hi_r) >= 1.0:
+            min_f0_r = 1.38 if strict_acoustic_only else 1.33
+            min_db = 1.5 if strict_acoustic_only else 1.0
+            if pace_ok and lo_f0 <= 220.0 and hi_f0 >= 255.0 and f0_ratio >= min_f0_r and (lo_r - hi_r) >= min_db:
                 stats["laryngeal_anticorr_db"] = lo_r - hi_r
                 passed = True
     return passed, stats
@@ -405,6 +430,7 @@ def _infer_untagged_duet_speakers_with_campplus(
     lines: list[dict],
     audio_16k: np.ndarray,
     *,
+    strict_acoustic_only: bool = False,
     _status_out: Optional[dict] = None,
 ) -> Optional[list[dict]]:
     """First-principles Neural Speaker Diarization (CAM++ 192-dim vocal-tract timbre embeddings):
@@ -453,6 +479,7 @@ def _infer_untagged_duet_speakers_with_campplus(
     is_two_singers, rft_stats = _verify_two_singers_residual_rft(
         embs, labels, rms_arr, f0_arr, time_arr, dps_arr,
         raw_core0=core0, raw_core1=core1, raw_core_sil=core_sil,
+        strict_acoustic_only=strict_acoustic_only,
     )
     if not is_two_singers:
         return None
@@ -488,7 +515,15 @@ def _infer_untagged_duet_speakers_with_campplus(
     ch_0 = [items[k][3] for k in tail0 if items[k][3] is not None]
     ch_1 = [items[k][3] for k in tail1 if items[k][3] is not None]
     c0_is_male: Optional[bool] = None
-    if f0_0 and f0_1:
+    if strict_acoustic_only:
+        # Pure-acoustic untitled duet gate: require clear anatomical Male (<=220 Hz) vs Female (>=245 Hz)
+        # median F0 separation (>=1.25x) so wide-range soloists or single-sex bands NEVER false-trigger!
+        if f0_0 and f0_1:
+            med0, med1 = float(np.median(f0_0)), float(np.median(f0_1))
+            lo_m, hi_m = min(med0, med1), max(med0, med1)
+            if lo_m > 0 and lo_m <= 220.0 and hi_m >= 245.0 and (hi_m / lo_m) >= 1.25:
+                c0_is_male = med0 < med1
+    elif f0_0 and f0_1:
         med0, med1 = float(np.median(f0_0)), float(np.median(f0_1))
         p25_0, p25_1 = float(np.percentile(f0_0, 25)), float(np.percentile(f0_1, 25))
         if min(med0, med1) > 0 and (max(med0, med1) / min(med0, med1)) >= 1.12:
@@ -512,6 +547,8 @@ def _infer_untagged_duet_speakers_with_campplus(
     # Pure solo phrases lie on the simplex axes (minor coordinate ~ 0); simultaneous unison/harmony duets
     # (even at asymmetric 70%/30% loudness ratios!) move strictly into the positive interior (BOTH alpha_M, beta_F > 0).
     c_pure = float(np.dot(e_male, e_female))
+    if strict_acoustic_only and c_pure > 0.58:
+        return None
     det = max(1e-6, 1.0 - c_pure * c_pure)
     s_male = embs @ e_male
     s_female = embs @ e_female
@@ -583,7 +620,8 @@ def _infer_untagged_duet_speakers_with_campplus(
     n_female_v = sum(1 for r in role_by_idx.values() if r == "female")
     n_all_v = sum(1 for r in role_by_idx.values() if r == "all")
     n_solo_v = n_male_v + n_female_v
-    if min(n_male_v, n_female_v) < max(3, int(n_solo_v * 0.18)):
+    min_req_v = max(4, int(n_solo_v * 0.22)) if strict_acoustic_only else max(3, int(n_solo_v * 0.18))
+    if min(n_male_v, n_female_v) < min_req_v:
         return None
 
     out = [dict(ln) for ln in lines]
@@ -622,8 +660,7 @@ def _infer_untagged_duet_speakers_from_audio(
     """
     if not lines or len(lines) < 8 or audio_16k is None or len(audio_16k) < 16000 * 20:
         return lines
-    if not _is_collab_duet_title(title_hint, yt_artist=yt_artist, yt_channel=yt_channel):
-        return lines
+    has_duet_title = _is_collab_duet_title(title_hint, yt_artist=yt_artist, yt_channel=yt_channel)
 
     tagged_count = sum(1 for ln in lines if ln.get("speaker"))
     if tagged_count >= len(lines):
@@ -632,6 +669,8 @@ def _infer_untagged_duet_speakers_from_audio(
     # Section-aware partial-tag diarization (e.g. Song #1 had tags, Song #2 in medley had zero tags):
     # Find contiguous untagged runs (>=8 lines and >=20s span) and diarize each run independently!
     if tagged_count > 0:
+        if not has_duet_title:
+            return lines
         out_partial = [dict(ln) for ln in lines]
         i_r = 0
         n_ln = len(out_partial)
@@ -660,13 +699,17 @@ def _infer_untagged_duet_speakers_from_audio(
         return lines
 
     # Primary: F0-invariant neural speaker embedding diarization (CAM++ ONNX).
-    # When CAM++ is available and evaluated >=8 real human vocal phrases, its decision is authoritative:
-    # if it abstains (single singer, overlapping lead, or ambiguous register), NEVER override it with 1D YIN F0!
+    # First-principles waveform physics: whether two distinct-gender singers perform a duet is a property of
+    # the audio waveform, NOT solely the YouTube title! When no collab symbol exists in title, run CAM++ with
+    # `strict_acoustic_only=True` (high residual separation + clear Male/Female register gap + low c_pure)
+    # and NEVER fall back to 1D YIN F0 without title confirmation.
     sv_status: dict = {}
-    sv_res = _infer_untagged_duet_speakers_with_campplus(lines, audio_16k, _status_out=sv_status)
+    sv_res = _infer_untagged_duet_speakers_with_campplus(
+        lines, audio_16k, strict_acoustic_only=(not has_duet_title), _status_out=sv_status
+    )
     if sv_res is not None:
         return sv_res
-    if sv_status.get("evaluated"):
+    if (not has_duet_title) or sv_status.get("evaluated"):
         return lines
 
     measured: list[tuple[int, float, float]] = []

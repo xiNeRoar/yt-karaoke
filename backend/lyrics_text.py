@@ -47,7 +47,7 @@ LONG_ONLY_MASHUP_KEYWORDS_RE = re.compile(
 HALLUCINATION_RE = re.compile(
     r"(訂閱|订阅|按讚|点赞|感謝觀看|感谢观看|字幕組|字幕组|字幕視聽|字幕提供|Amara\.org|謝謝收看|谢谢收看|"
     r"Subscribe|Thanks for watching|獨播劇場|YoYoTelevision|"
-    r"اشتركوا\s+في\s+القناة|Підписуйтесь|Подписывайтесь|구독과\s*좋아요|"
+    r"اشتركوا\s+في\s+القناة|Підписуйтесь|Подписывайтесь|Субтитры\s+(?:создавал|сделал|подготовил)|구독과\s*좋아요|"
     r"\b(?:Subtitles|Captions|Translated)\s+by\b)",
     re.IGNORECASE,
 )
@@ -182,7 +182,7 @@ CREDIT_LINE_RE = re.compile(
 
 
 SECTION_HEADER_RE = re.compile(
-    r"^\s*[\[\(（【]?\s*(?:intro|outro|verse|pre-?chorus|chorus|bridge|hook|interlude|instrumental|solo|rap|break|refrain|coda|end)\s*(?:\d+[a-z]?)?\s*[\]\)）】]?\s*$",
+    r"^\s*[\[\(（【\-—–]?\s*(?:intro|outro|verse|pre-?chorus|chorus|bridge|hook|interlude|instrumental|music|solo|rap|break|refrain|coda|end)\s*(?:\d+[a-z]?)?\s*[\]\)）】\-—–]?\s*$",
     re.IGNORECASE,
 )
 
@@ -511,8 +511,12 @@ def _split_long_official_line(line: str) -> list[str]:
 
 
 def _is_instrumental_placeholder(s: str) -> bool:
-    low = re.sub(r"[\s\[\]\(\)（）【】~～♪♫,，。.!！]+", "", (s or "")).lower()
-    return low in ("", "純音樂請欣賞", "纯音乐请欣赏", "puremusic", "instrumental", "music", "音樂", "音乐")
+    """Universal singability & instrumental/end-marker contract:
+    Strips ALL punctuation/wrapper symbols; rejects pure-symbol unsingable lines ('-', '---', '...', '>>>')
+    and universal instrumental/end placeholders ('-Music-', '-End-', '[Instrumental]', '純音樂請欣賞').
+    """
+    low = re.sub(r"[\s\-—–_\[\]\(\)（）【】<>《》「」『』~～♪♫•·*+=/\\|,，。.!！?？:：;；'\"`]+", "", (s or "")).lower()
+    return low in ("", "純音樂", "纯音乐", "純音樂請欣賞", "纯音乐请欣赏", "puremusic", "instrumental", "music", "音樂", "音乐", "end", "theend")
 
 
 def _strip_lyric_question_marks(text: str) -> str:
@@ -725,9 +729,10 @@ _KV_EDGE_CREDIT_RE = re.compile(
     r"|(?:[\u4e00-\u9fff]{2,10}\s*[A-Za-z][A-Za-z0-9&/.\- ]{1,18}|[A-Za-z][A-Za-z0-9&/.\- ]{1,18}\s*[\u4e00-\u9fff]{2,10})"
     r")(?:\s*[\(\[（【][^()\[\]（）【】]{1,24}[\)\]）】])?\s*[:：]\s*\S.+$"
 )
-# Colon-less whitespace-delimited edge credit grammar (strictly applied ONLY at head/tail edge blocks, e.g. '製作人 舒文', '編曲 Pandora')
+# Colon-less whitespace-delimited edge credit grammar (strictly applied ONLY at head/tail edge blocks, e.g. '製作人 舒文', '編曲 Pandora', '粵語填詞 ...', '粵語演唱 ...')
 _SPACE_EDGE_CREDIT_RE = re.compile(
-    r"^\s*(?:作[詞词]|作曲|[編编]曲|[編编]程|[監监][製制]|[製制]作人|混音[師师]?|[縮缩]混|[錄录]音[師师室棚]?|"
+    r"^\s*(?:(?:粵語|粤语|廣東話|广东话|國語|国语|普通話|普通话|中文|日文|日語|韓文|英文|原|翻)?(?:填[詞词]|作[詞词]|作曲|演唱|翻唱|原唱|主唱)|"
+    r"[編编]曲|[編编]程|[監监][製制]|[製制]作人|混音[師师]?|[縮缩]混|[錄录]音[師师室棚]?|"
     r"母[帶带](?:工程[師师])?|和[音聲声](?:[編编][寫写])?|吉他|結他|[貝贝]斯|[鍵键][盤盘]|合成器|弦[樂乐]|"
     r"出品|[發发]行|企[劃划]|策[劃划]|[統统][籌筹]|OP|SP)\s+\S.{0,36}$",
     re.IGNORECASE,
@@ -799,7 +804,11 @@ def _drop_edge_credit_blocks(items: list, text_fn) -> list:
     while h_idx < n_it:
         t = texts[h_idx]
         c_ok, kv_ok, ign = _classify(t)
-        is_open_hdr = (h_idx == 0) and bool(_OPENING_TITLE_ARTIST_RE.match(t) or _OPENING_DUET_CREDIT_RE.match(t))
+        is_open_hdr = (h_idx == 0) and bool(
+            _OPENING_TITLE_ARTIST_RE.match(t)
+            or _OPENING_DUET_CREDIT_RE.match(t)
+            or (len(t) <= 36 and (PARODY_OR_ALT_LANG_RE.search(t) or VERSION_TAG_RE.search(t)))
+        )
         if c_ok:
             h_conf += 1
             h_idx += 1
@@ -1197,7 +1206,7 @@ DUET_PAREN_SPEAKER_LINE_RE = re.compile(
 
 
 DUET_GLOBAL_COLLAB_RE = re.compile(
-    r"(?:(?<=\s)|^)(?:feat\.?|ft\.?|vs\.?|duet)(?=[\s.,)）\]】]|$)|合唱|對唱",
+    r"(?:(?<=\s)|^)(?:feat\.?|ft\.?|vs\.?|duet)(?=[\s.,)）\]】]|$)|合唱|對唱|对唱|デュエット",
     re.IGNORECASE,
 )
 

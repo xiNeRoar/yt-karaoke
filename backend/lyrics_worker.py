@@ -364,6 +364,7 @@ def _handle_qwen3_isolated_job(req_path: Path) -> int:
             desc_hint=str(payload.get("desc_hint") or ""),
             sub_lang=str(payload.get("sub_lang") or ""),
             meta_lang=str(payload.get("meta_lang") or ""),
+            acoustic_lang_lock=str(payload.get("acoustic_lang_lock") or ""),
         )
         result = {"lines": lines, "eng": eng}
     elif op == "firered2":
@@ -672,6 +673,24 @@ def _sanitize_lyric_lines_output(
                     out.pop()
                 else:
                     break
+
+    # Generic Opening Artist/Title Card Strip (e.g. '彭羚 >', '陳奕迅 -' at L0 matching title/artist metadata):
+    if len(out) >= 6 and (title_hint or yt_artist) and not out[0].get("duet_track"):
+        raw_l0 = str(out[0].get("text") or "").strip()
+        dur_l0 = float(out[0]["end"]) - float(out[0]["start"])
+        has_cue = bool(re.search(r"[>》>：:\-—–]\s*$", raw_l0))
+        norm_l0 = re.sub(r"[\s>》<《:：\-—–\[\]()（）【】.。!！]+", "", raw_l0).lower()
+        if norm_l0 and 2 <= len(norm_l0) <= 20 and (dur_l0 <= 1.5 or has_cue):
+            cand_tokens: set[str] = set()
+            for meta_s in (yt_artist, title_hint):
+                if not meta_s:
+                    continue
+                for seg in re.split(r"[\-—–|｜/／《》【】\[\]()（）,，、&＆\s]+", str(meta_s)):
+                    ns = re.sub(r"[\s>》<《:：\-—–.。!！]+", "", seg).lower()
+                    if 2 <= len(ns) <= 20:
+                        cand_tokens.add(ns)
+            if norm_l0 in cand_tokens:
+                out.pop(0)
     return out
 
 
@@ -7202,6 +7221,25 @@ def _detect_sung_audio_language(
         lang1, prob1 = _id_clip(m_use, clip1)
         if not lang1:
             return "", 0.0
+        # Low-confidence single-slice guard: if the 22% slice landed on an instrumental hum, vocalizing chant,
+        # or short hook (prob1 < 0.70), sample opening singing (2%) and second half (58%) and pick consensus/max!
+        if prob1 < 0.70 and n_c >= int(win_n * 1.4):
+            cands: list[tuple[str, float]] = [(lang1, prob1)]
+            for frac, dur_s in ((0.02, 24), (0.58, 24)):
+                st_c = int(n_c * frac)
+                cl_c = comp_a[st_c : min(n_c, st_c + 16000 * dur_s)]
+                if len(cl_c) >= 16000 * 8:
+                    lc, pc = _id_clip(m_use, cl_c)
+                    if lc:
+                        cands.append((lc, pc))
+            # Pick language with highest total probability mass across sampled windows
+            score_by_l: dict[str, float] = {}
+            max_by_l: dict[str, float] = {}
+            for lc, pc in cands:
+                score_by_l[lc] = score_by_l.get(lc, 0.0) + pc
+                max_by_l[lc] = max(max_by_l.get(lc, 0.0), pc)
+            best_l = max(score_by_l, key=lambda k: score_by_l[k])
+            lang1, prob1 = best_l, max_by_l[best_l]
         # Two-window confirmation on disagreement: prevents a single English chorus inside a Cantonese/JP/KR song
         # from ever causing a false mismatch!
         if expected_lang and not _lang_codes_compatible(expected_lang, lang1) and n_c >= int(win_n * 2.2):
@@ -10867,6 +10905,7 @@ def _transcribe_with_qwen3_asr(
     desc_hint: str = "",
     sub_lang: str = "",
     meta_lang: str = "",
+    acoustic_lang_lock: str = "",
     progress_cb=None,
     device_cb=None,
 ) -> tuple[list[dict], str]:
@@ -10881,6 +10920,47 @@ def _transcribe_with_qwen3_asr(
     free_mb = query_free_vram_mb()
     if free_mb < QWEN3_ASR_06B_MIN_VRAM_MB:
         return [], ""
+    # First-principles Pre-Decode Acoustic Language ID (runs BEFORE isolated Qwen3 subprocess):
+    # Catches non-CJK / accented singing uploaded with translated Chinese/English titles (e.g. Russian Katyusha
+    # with Chinese title, French/Spanish/Thai songs) so Qwen3 locks to the true sung language — or hands off
+    # cleanly to 99-language Whisper when the sung language is outside Qwen3's supported set!
+    resolved_acoustic_lock = (acoustic_lang_lock or "").strip()
+    if (
+        not resolved_acoustic_lock
+        and not _IN_QWEN3_SUBPROC
+        and audio_16k is not None
+        and len(audio_16k) >= 16000 * 8
+    ):
+        _pre_meta = _infer_non_chinese_meta_lang(
+            title_hint=title_hint, desc_hint=desc_hint, sub_lang=sub_lang, meta_lang=meta_lang
+        )
+        if not _pre_meta:
+            try:
+                _a_lang, _a_prob = _detect_sung_audio_language(
+                    audio_16k, db_profile, step_sec, first_onset, device_mode, expected_lang=""
+                )
+                _a_iso = (_a_lang or "").strip().lower().split("-")[0].split("_")[0]
+                if _a_iso and _a_iso not in ("zh", "yue", "cmn") and _a_prob >= 0.55:
+                    if _a_iso in QWEN3_LANG_MAP:
+                        if _a_iso != "en" or _a_prob >= 0.88:
+                            resolved_acoustic_lock = QWEN3_LANG_MAP[_a_iso]
+                            print(
+                                f"[Lyrics] Acoustic language ID locked Qwen3-ASR to {resolved_acoustic_lock} "
+                                f"({_a_iso}, prob={_a_prob:.2f}).",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                    elif _a_prob >= 0.65:
+                        print(
+                            f"[Lyrics] Acoustic language ID detected unsupported Qwen3 language '{_a_iso}' "
+                            f"(prob={_a_prob:.2f}); routing directly to 99-language Whisper.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        return [], ""
+            except Exception:
+                pass
+
     if _should_isolate_qwen3():
         arrays: dict[str, np.ndarray] = {"db_profile": db_profile}
         if audio_16k is not None:
@@ -10902,6 +10982,7 @@ def _transcribe_with_qwen3_asr(
                 "desc_hint": desc_hint,
                 "sub_lang": sub_lang,
                 "meta_lang": meta_lang,
+                "acoustic_lang_lock": resolved_acoustic_lock,
             },
             arrays,
             timeout_sec=360.0,
@@ -10954,7 +11035,11 @@ def _transcribe_with_qwen3_asr(
         # When YouTube metadata/description unambiguously confirms Japanese or Korean (and NOT a Chinese/English cover),
         # lock the Qwen3 decoder directly to that language on Pass 1 so fast Katakana loanwords (e.g. world currencies
         # or anime lyrics) decode natively in Japanese/Korean instead of drifting into English/Chinese hallucinations!
-        forced_pass1_lang = meta_non_zh if meta_non_zh in ("Japanese", "Korean") else None
+        forced_pass1_lang = (
+            resolved_acoustic_lock
+            if resolved_acoustic_lock in QWEN3_LANG_MAP.values()
+            else (meta_non_zh if meta_non_zh in ("Japanese", "Korean") else None)
+        )
         res_base = model.transcribe(audio=batch_audio, language=forced_pass1_lang, return_time_stamps=False)
         for r in res_base:
             chunk_langs.append(forced_pass1_lang or str(getattr(r, "language", "") or "").strip())
@@ -10972,10 +11057,19 @@ def _transcribe_with_qwen3_asr(
             dom_lang = max(lang_counts, key=lambda k: lang_counts[k]) if lang_counts else ""
             dom_cnt = lang_counts.get(dom_lang, 0)
 
-            if dom_lang in ("Japanese", "Korean") and dom_cnt / float(tot_ne) >= 0.50:
+            non_zh_qwen = set(QWEN3_LANG_MAP.values()) - {"Chinese", "Cantonese"}
+            if dom_lang in non_zh_qwen and (
+                dom_cnt / float(tot_ne) >= 0.40
+                or (dom_lang not in ("English",) and dom_cnt >= 2 and tot_ne <= 6)
+            ):
+                # For Japanese/Korean keep genuine English loanword chunks; for Russian/European/other non-CJK
+                # languages re-decode ALL disagreeing chunks (eliminates English mondegreen drift on Russian songs!)
+                allow_en = dom_lang in ("Japanese", "Korean")
                 outlier_idx = [
                     k for k in range(len(batch_audio))
-                    if (chunk_langs[k] or "").lower() not in (dom_lang.lower(), "english")
+                    if (chunk_langs[k] or "").lower() not in (
+                        (dom_lang.lower(), "english") if allow_en else (dom_lang.lower(),)
+                    )
                 ]
                 if outlier_idx:
                     res_fix = model.transcribe(
@@ -11082,7 +11176,7 @@ def _transcribe_with_qwen3_asr(
                     ws = round(max(first_onset, s_sec + float(it.start_time)), 3)
                     we = round(max(ws + 0.03, s_sec + float(it.end_time)), 3)
                     words_abs.append({"start": ws, "end": we, "word": wt})
-                all_lines.extend(_split_aligned_words_to_ktv_lines(words_abs, is_cjk=is_cjk, first_onset=first_onset))
+                all_lines.extend(_split_aligned_words_to_ktv_lines(words_abs, is_cjk=is_cjk, first_onset=first_onset, song_lang=lg_iso))
             else:
                 # Fallback even word distribution if aligner declined a short/noisy chunk
                 s_cl = round(max(first_onset, s_sec), 2)
@@ -11534,6 +11628,7 @@ def _transcribe_with_fireredasr2_aed(
     desc_hint: str = "",
     sub_lang: str = "",
     meta_lang: str = "",
+    acoustic_lang_lock: str = "",
     progress_cb=None,
     device_cb=None,
 ) -> tuple[list[dict], str]:
@@ -11663,6 +11758,7 @@ def fallback_free_transcribe(
     desc_hint: str = "",
     sub_lang: str = "",
     meta_lang: str = "",
+    acoustic_lang_lock: str = "",
     progress_cb=None,
     device_cb=None,
 ) -> tuple[list[dict], str]:
