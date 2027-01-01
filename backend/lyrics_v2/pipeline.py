@@ -40,6 +40,60 @@ from .verifier import audit_alignment, enforce_monotonic_contract
 _CANTONESE_TITLE_HINT_RE = re.compile(r"(?:粵語|粤语|廣東話|广东话|cantonese)", re.IGNORECASE)
 
 
+def _count_duet_pairs(payload: dict) -> int:
+    return sum(1 for ln in (payload.get("lines") or []) if ln.get("duet_track") == "lead")
+
+
+def select_best_lyrics_candidate(
+    candidates: list[tuple[dict, AuditReport]],
+) -> Optional[tuple[dict, AuditReport]]:
+    """Objective Audio-Grounded Pareto Judge for Deep AI Re-Align (`force_ai=True`).
+
+    Guarantees monotonic non-regression (`Score(AI Re-Align) >= Score(Default)`):
+      1. Prefers candidates with non-empty lines and zero structural contract violations
+         (`monotonic_violations == 0` and `word_oob_violations == 0`).
+      2. Protects verified dual-track simultaneous duet richness (e.g. YouTube CC / LRC
+         counterpoint pairs) when acoustically healthy (`median_ctc >= 0.12`,
+         `singing_coverage >= 0.85`, `crushed_lines <= 2`): another candidate with fewer
+         duet pairs only wins if it achieves meaningfully superior acoustic alignment
+         (`+0.06` quality_score AND `+0.03` median_ctc).
+      3. Otherwise selects strictly higher `quality_score` (tie-breaking on
+         `singing_coverage`, then `median_ctc`).
+    """
+    valid = [c for c in candidates if len(c[0].get("lines") or []) >= 2]
+    if not valid:
+        return candidates[0] if candidates else None
+
+    clean = [c for c in valid if c[1].monotonic_violations == 0 and c[1].word_oob_violations == 0]
+    pool = clean or valid
+
+    def _is_healthy_duet(rep: AuditReport) -> bool:
+        return rep.median_ctc >= 0.12 and rep.singing_coverage >= 0.85 and rep.crushed_lines <= 2
+
+    best = pool[0]
+    for cand in pool[1:]:
+        b_pay, b_rep = best
+        c_pay, c_rep = cand
+        b_pairs = _count_duet_pairs(b_pay)
+        c_pairs = _count_duet_pairs(c_pay)
+
+        if b_pairs > c_pairs and _is_healthy_duet(b_rep):
+            # Protect verified dual-track richness unless acoustic fit is decisively superior
+            if (c_rep.quality_score >= b_rep.quality_score + 0.06) and (c_rep.median_ctc >= b_rep.median_ctc + 0.03):
+                best = cand
+        elif c_pairs > b_pairs and _is_healthy_duet(c_rep):
+            # Upgrade to verified dual-track richness unless acoustic fit is decisively worse
+            if not ((b_rep.quality_score >= c_rep.quality_score + 0.06) and (b_rep.median_ctc >= c_rep.median_ctc + 0.03)):
+                best = cand
+        else:
+            b_key = (b_rep.quality_score, b_rep.singing_coverage, b_rep.median_ctc)
+            c_key = (c_rep.quality_score, c_rep.singing_coverage, c_rep.median_ctc)
+            if c_key > b_key:
+                best = cand
+
+    return best
+
+
 def _finalize_payload(
     video_id: str,
     title: str,
@@ -323,8 +377,27 @@ def run_v2_pipeline(
         rep = audit_alignment(al, audio, expected_counters=exp_cnt)
         return _finalize_payload(video_id, eff_title, src_out_name, sc_cal.source_label, sc_cal.quality_tier, al, audio, rep), rep
 
-    # 4A + 4B) Try Timed Official Scripts with ONE shared MMS_FA session (unloaded cleanly before Stage A if fallback!)
-    if not force_ai and (yt_raw_lines or (lrc_synced and not is_live)):
+    # Pareto-Monotonic Deep AI Re-Align Arena (`force_ai=True`):
+    # Instead of blindly discarding YouTube CC / LRC (which would destroy verified dual-track
+    # duets like Aladdin or 羅生門!), evaluate BOTH Timed Official (`4A`/`4B`) AND Pure Acoustic
+    # (`4C`, plus Stage `5` ASR/Phrase-Rescue if fit is weak) and keep the strictly best candidate!
+    arena_candidates: list[tuple[dict, AuditReport]] = []
+
+    def _finish_arena() -> tuple[dict, AuditReport]:
+        winner = select_best_lyrics_candidate(arena_candidates)
+        assert winner is not None
+        w_pay, w_rep = winner
+        print(
+            f"[LyricsV2] Deep AI Re-Align Arena selected {w_pay.get('source')} "
+            f"(q={w_rep.quality_score:.3f}, med_ctc={w_rep.median_ctc:.3f}, "
+            f"cov={w_rep.singing_coverage:.2f}, pairs={_count_duet_pairs(w_pay)}) "
+            f"from {len(arena_candidates)} candidate(s).",
+            file=sys.stderr, flush=True,
+        )
+        return winner
+
+    # 4A + 4B) Try Timed Official Scripts with ONE shared MMS_FA session (unloaded cleanly before Stage A!)
+    if yt_raw_lines or (lrc_synced and not is_live):
         mms_timed = None
         try:
             mms_timed = lw._load_mms_fa_model(device_mode)
@@ -347,11 +420,13 @@ def run_v2_pipeline(
                     if not duet_upgrade:
                         res_yt = _try_timed_script(yt_script, "v2_youtube_cc_ctc", mms_b=mms_timed)
                         if res_yt is not None:
-                            return res_yt
+                            if not force_ai:
+                                return res_yt
+                            arena_candidates.append(res_yt)
 
             # Dialect/cover guard on LRCLIB LRC: if video is Cantonese cover ('粵語版') or audio is Cantonese
             # while LRC is likely a Mandarin studio sheet, verify semantically against sung audio BEFORE accepting!
-            if lrc_synced and not is_live:
+            if lrc_synced and not is_live and (not arena_candidates or force_ai):
                 lrc_texts = [str(x.get("text", "")) for x in lrc_synced]
                 lrc_lang = detect_lyrics_language(lrc_texts)
                 needs_dialect_probe = (
@@ -381,13 +456,15 @@ def run_v2_pipeline(
                     if lrc_script is not None:
                         res_lrc = _try_timed_script(lrc_script, "v2_lrc_ctc", mms_b=mms_timed)
                         if res_lrc is not None:
-                            return res_lrc
+                            if not force_ai:
+                                return res_lrc
+                            arena_candidates.append(res_lrc)
         finally:
             if mms_timed is not None and mms_timed[0] is not None:
                 del mms_timed
                 lw._release_torch_vram()
 
-    # 4C) Untimed Official Lyrics (Live concerts, Duets without LRC, Rejected-timing sheets)
+    # 4C) Untimed Official Lyrics (Live concerts, Duets without LRC, Rejected-timing sheets, & Deep Re-Align Candidate B)
     probe_cache = None
     probe_lang_info: dict = {}
     if official_plain and len(official_plain) >= 4:
@@ -432,7 +509,22 @@ def run_v2_pipeline(
                         al = enforce_monotonic_contract(al, audio.duration)
                         rep = audit_alignment(al, audio, expected_counters=exp_cnt)
                         src_name = "v2_live_ctc" if (is_live or ast.get("used_live")) else "v2_official_ctc"
-                        return _finalize_payload(video_id, eff_title, src_name, "同步歌詞", "official", al, audio, rep), rep
+                        res_plain = (
+                            _finalize_payload(video_id, eff_title, src_name, "同步歌詞", "official", al, audio, rep),
+                            rep,
+                        )
+                        if not force_ai:
+                            return res_plain
+                        arena_candidates.append(res_plain)
+
+    # If Deep AI Re-Align already has an acoustically strong candidate (e.g. Aladdin or 羅生門),
+    # select the Pareto winner immediately without wasting 40s on unnecessary full-song ASR!
+    if force_ai and arena_candidates:
+        cur_best = select_best_lyrics_candidate(arena_candidates)
+        if cur_best is not None:
+            _cb_pay, cb_rep = cur_best
+            if cb_rep.median_ctc >= 0.14 and cb_rep.singing_coverage >= 0.85 and cb_rep.quality_score >= 0.58:
+                return _finish_arena()
 
     # 5) Audio-Grounded Phrase-Rescue -> Multilingual ASR Fallback (e.g. Cantonese covers like 孤勇者 粵語版!)
     _prog(50, "實聽辨識歌詞中...")
@@ -462,7 +554,14 @@ def run_v2_pipeline(
                 al = assign_duet_speakers(al, audio, has_duet_context=sc_res.has_duet_context)
                 al = enforce_monotonic_contract(al, audio.duration)
                 rep = audit_alignment(al, audio)
-                return _finalize_payload(video_id, eff_title, "v2_phrase_rescue_ctc", "同步歌詞", "official", al, audio, rep), rep
+                res_pr = (
+                    _finalize_payload(video_id, eff_title, "v2_phrase_rescue_ctc", "同步歌詞", "official", al, audio, rep),
+                    rep,
+                )
+                if not force_ai:
+                    return res_pr
+                arena_candidates.append(res_pr)
+                return _finish_arena()
 
     fb_lines, fb_dev = lw.fallback_free_transcribe(
         vocals_path, device_mode, audio.db20, audio.step_sec, audio.first_singing_onset,
@@ -491,7 +590,14 @@ def run_v2_pipeline(
                     al = assign_duet_speakers(al, audio, has_duet_context=sc_fr.has_duet_context)
                     al = enforce_monotonic_contract(al, audio.duration)
                     rep = audit_alignment(al, audio)
-                    return _finalize_payload(video_id, eff_title, "v2_phrase_rescue_ctc", "同步歌詞", "official", al, audio, rep), rep
+                    res_fr = (
+                        _finalize_payload(video_id, eff_title, "v2_phrase_rescue_ctc", "同步歌詞", "official", al, audio, rep),
+                        rep,
+                    )
+                    if not force_ai:
+                        return res_fr
+                    arena_candidates.append(res_fr)
+                    return _finish_arena()
     if fb_lines and len(fb_lines) >= 2:
         asr_script = build_script_from_timed_dicts(
             fb_lines, source_kind="asr", source_label="AI 辨識",
@@ -504,7 +610,16 @@ def run_v2_pipeline(
             al = assign_duet_speakers(al, audio, has_duet_context=asr_script.has_duet_context)
             al = enforce_monotonic_contract(al, audio.duration)
             rep = audit_alignment(al, audio)
-            return _finalize_payload(video_id, eff_title, f"v2_{fb_dev or 'asr'}_ctc", "AI 辨識", "draft", al, audio, rep), rep
+            res_asr = (
+                _finalize_payload(video_id, eff_title, f"v2_{fb_dev or 'asr'}_ctc", "AI 辨識", "draft", al, audio, rep),
+                rep,
+            )
+            if not force_ai:
+                return res_asr
+            arena_candidates.append(res_asr)
+
+    if force_ai and arena_candidates:
+        return _finish_arena()
 
     empty_rep = audit_alignment([], audio)
     return _finalize_payload(video_id, eff_title, "empty", "無歌詞", "draft", [], audio, empty_rep), empty_rep

@@ -7445,7 +7445,45 @@ def test_lyrics_v2_canonical_architecture_invariants() -> None:
 
     aln_src = (v2_dir / "aligner.py").read_text(encoding="utf-8")
     assert "shift_run >= 12" in aln_src and "late_hole" in aln_src and "early_stretch" in aln_src
-    print("[PASS] Canonical lyrics_v2 architecture (typed IR, vectorized YIN, unified sources, monotonic contract, Pillar 1 duet invariants & production routing)")
+
+    # 8) Pareto-Monotonic Deep AI Re-Align Arena (`force_ai=True` MUST NEVER downgrade verified dual-track or higher-quality output!)
+    from lyrics_v2.pipeline import select_best_lyrics_candidate
+    from lyrics_v2.schema import AuditReport
+
+    def _mk_rep(q: float, med: float, p25: float, vc: float, sc: float, cr: int = 0, dp: int = 0) -> AuditReport:
+        return AuditReport(
+            line_count=2, duet_pair_count=dp, vocal_coverage=vc, singing_coverage=sc,
+            text_on_active_ratio=0.95, median_ctc=med, p25_ctc=p25,
+            monotonic_violations=0, word_oob_violations=0, crushed_lines=cr,
+            stretched_lines=0, dropped_counters=0, uncovered_singing_sec=0.0,
+            uncovered_islands=0, markup_leaks=0, quality_score=q, passed=(q >= 0.5),
+        )
+
+    pay_duet = {
+        "source": "v2_youtube_cc_ctc",
+        "lines": [
+            {"start": 10.0, "end": 13.0, "text": "A whole new world", "duet_track": "lead", "speaker": "female"},
+            {"start": 11.2, "end": 13.2, "text": "Don't you dare close your eyes", "duet_track": "counter", "speaker": "male"},
+        ],
+    }
+    rep_duet = _mk_rep(0.72, 0.22, 0.14, 0.95, 0.97, cr=0, dp=1)
+    pay_plain_slightly_higher = {
+        "source": "v2_official_ctc",
+        "lines": [
+            {"start": 10.0, "end": 13.0, "text": "A whole new world"},
+            {"start": 13.1, "end": 16.0, "text": "A dazzling place"},
+        ],
+    }
+    rep_plain_slight = _mk_rep(0.74, 0.23, 0.15, 0.96, 0.97, cr=0, dp=0)
+    # Healthy dual-track CC must beat plain official when plain is only +0.02 higher (protects Aladdin/羅生門 on AI Re-Align!)
+    win1 = select_best_lyrics_candidate([(pay_duet, rep_duet), (pay_plain_slightly_higher, rep_plain_slight)])
+    assert win1 is not None and win1[0]["source"] == "v2_youtube_cc_ctc", f"Healthy dual-track was wrongly downgraded: {win1}"
+    # When external CC/LRC is genuinely broken (low CTC/coverage), decisively better pure-acoustic candidate MUST win!
+    rep_broken_cc = _mk_rep(0.38, 0.07, 0.03, 0.60, 0.62, cr=4, dp=1)
+    rep_great_ai = _mk_rep(0.81, 0.31, 0.22, 0.98, 0.99, cr=0, dp=0)
+    win2 = select_best_lyrics_candidate([(pay_duet, rep_broken_cc), (pay_plain_slightly_higher, rep_great_ai)])
+    assert win2 is not None and win2[0]["source"] == "v2_official_ctc", f"Superior pure-acoustic candidate failed to beat broken CC: {win2}"
+    print("[PASS] Canonical lyrics_v2 architecture (typed IR, vectorized YIN, unified sources, monotonic contract, Pillar 1 duet invariants, Pareto Deep AI Re-Align Arena & production routing)")
 
 
 def main() -> int:
