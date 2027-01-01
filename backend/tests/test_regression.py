@@ -7395,7 +7395,57 @@ def test_lyrics_v2_canonical_architecture_invariants() -> None:
     # 6) Production switchover wired in lyrics_worker.py
     lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
     assert "from lyrics_v2.pipeline import run_v2_pipeline" in lw_src, "lyrics_worker.py must route production runs through lyrics_v2!"
-    print("[PASS] Canonical lyrics_v2 architecture (typed IR, vectorized YIN, unified sources, monotonic contract & production routing)")
+
+    # 7) Pillar 1 First-Principles Duet & Alignment Invariants:
+    #    (a) Zero-information-loss `[Speaker]` bracket extraction (preserving `[Aladdin]`/`[together]`, excluding SFX)
+    #    (b) Simultaneous Untagged Duet Identifiability Theorem (unidentifiable >=60% overlap abstains cleanly to monochrome,
+    #        while explicit-tagged and multimodal-resolved pairs retain exact colors)
+    #    (c) Pitch-register continuity + calibrated late-onset hole + early-stretch guards present in aligner.py
+    from lyrics_v2.diarizer import _abstain_ambiguous_simultaneous_pairs, _apply_sparse_bracket_anchors, find_ambiguous_simultaneous_pairs
+
+    raw_brk = [
+        {"start": 10.0, "end": 13.0, "text": "Now I'm in a whole new world", "_bracket_speaker": "Aladdin"},
+        {"start": 13.2, "end": 15.0, "text": "Feeling", "_bracket_speaker": "together"},
+        {"start": 15.2, "end": 18.0, "text": "Soaring, tumbling", "_bracket_speaker": "Jasmine"},
+        {"start": 18.2, "end": 21.0, "text": "Through an endless diamond sky"},
+    ]
+    sc_brk = build_script_from_timed_dicts(raw_brk, source_kind="youtube_cc", source_label="CC", language="en")
+    assert sc_brk is not None and len(sc_brk.lines) == 4
+    assert sc_brk.lines[0].raw_speaker_key == "aladdin" and sc_brk.lines[0].explicit_speaker == ""
+    assert sc_brk.lines[1].explicit_speaker == "all"
+    assert sc_brk.lines[2].raw_speaker_key == "jasmine"
+
+    # Sparse anchor locking: `[together]` must override a misclassified CAM++ line to `all`
+    al_brk = [
+        AlignedLine(script=sc_brk.lines[0], start=10.0, end=13.0, text=sc_brk.lines[0].text, words=even_word_spans(sc_brk.lines[0].text, 10.0, 13.0), speaker="male"),
+        AlignedLine(script=sc_brk.lines[1], start=13.2, end=15.0, text=sc_brk.lines[1].text, words=even_word_spans(sc_brk.lines[1].text, 13.2, 15.0), speaker="female"),
+        AlignedLine(script=sc_brk.lines[2], start=15.2, end=18.0, text=sc_brk.lines[2].text, words=even_word_spans(sc_brk.lines[2].text, 15.2, 18.0), speaker="female"),
+    ]
+    al_brk_out = _apply_sparse_bracket_anchors(al_brk, prof)
+    assert al_brk_out[1].speaker == "all", f"[together] sparse anchor must lock to 'all', got {al_brk_out[1].speaker}"
+
+    # Simultaneous Untagged Duet Identifiability Theorem:
+    untag_l = ScriptLine(index=0, text="With new horizons to pursue")
+    untag_c = ScriptLine(index=1, text="Every moment, red-letter")
+    tag_l = ScriptLine(index=2, text="唯獨壯烈離座", explicit_speaker="male")
+    tag_c = ScriptLine(index=3, text="難道抱着殘像", explicit_speaker="female")
+    sim_in = [
+        AlignedLine(script=untag_l, start=142.72, end=146.79, text=untag_l.text, words=even_word_spans(untag_l.text, 142.72, 146.79), duet_track="lead", speaker="female"),
+        AlignedLine(script=untag_c, start=143.64, end=146.86, text=untag_c.text, words=even_word_spans(untag_c.text, 143.64, 146.86), duet_track="counter", speaker="male"),
+        AlignedLine(script=tag_l, start=181.90, end=183.52, text=tag_l.text, words=even_word_spans(tag_l.text, 181.90, 183.52), duet_track="lead", speaker="male"),
+        AlignedLine(script=tag_c, start=181.90, end=183.56, text=tag_c.text, words=even_word_spans(tag_c.text, 181.90, 183.56), duet_track="counter", speaker="female"),
+    ]
+    sim_abs = _abstain_ambiguous_simultaneous_pairs(sim_in, resolved_pair_indices=set())
+    assert sim_abs[0].speaker == "" and sim_abs[1].speaker == "", f"Unidentifiable untagged overlap must abstain to monochrome: {sim_abs[:2]}"
+    assert sim_abs[2].speaker == "male" and sim_abs[3].speaker == "female", f"Explicit-tagged pair must preserve colors: {sim_abs[2:]}"
+    assert find_ambiguous_simultaneous_pairs(sim_abs) == [(0, 1)], f"Expected ambiguous pair (0,1), got {find_ambiguous_simultaneous_pairs(sim_abs)}"
+    # When resolved via solo-head physics or multimodal model, pair keeps its verified colors:
+    sim_res = _abstain_ambiguous_simultaneous_pairs(sim_in, resolved_pair_indices={0})
+    assert sim_res[0].speaker == "female" and sim_res[1].speaker == "male"
+
+    aln_src = (v2_dir / "aligner.py").read_text(encoding="utf-8")
+    assert "shift_run >= 12" in aln_src and "late_hole" in aln_src and "early_stretch" in aln_src
+    print("[PASS] Canonical lyrics_v2 architecture (typed IR, vectorized YIN, unified sources, monotonic contract, Pillar 1 duet invariants & production routing)")
 
 
 def main() -> int:

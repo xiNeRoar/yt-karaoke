@@ -112,20 +112,42 @@ class _MmsCtcSession:
             per_line_raw[li].append((disp, w_s, max(w_s + 0.02, w_e), w_sc))
 
         # Apply natural singing tail & smooth intra-line word ends (zero gap flicker!)
+        # Pitch-Register Continuity Invariant: stop extending a held tail if sustained F0 jumps
+        # >= 0.65 octaves (~8 semitones) for >= 0.24s continuously (next opposite-sex singer entered!).
         db20 = self.audio.db20
         thr = self.audio.active_thr_db
         voice20 = self.audio.voicing20
+        f0_20 = self.audio.f0_hz20
         n_db = len(db20)
 
-        def _natural_tail(t_start: float, t_lim: float) -> float:
+        def _natural_tail(t_start: float, t_lim: float, word_s: float = -1.0) -> float:
             if n_db == 0 or t_lim <= t_start + 0.06:
                 return t_start + 0.06
+            base_log_f0: Optional[float] = None
+            if word_s >= 0.0 and len(f0_20) == n_db:
+                bf0 = max(0, int(word_s / 0.02))
+                bf1 = min(n_db, int(max(word_s + 0.08, t_start) / 0.02) + 1)
+                if bf1 > bf0:
+                    vhz = f0_20[bf0:bf1]
+                    vhz = vhz[vhz >= 75.0]
+                    if len(vhz) >= 3:
+                        base_log_f0 = float(np.median(np.log2(vhz)))
             f0 = max(0, int(t_start / 0.02))
             f1 = min(n_db, int(t_lim / 0.02))
             best_f = f0
             quiet = 0
+            shift_run = 0
             for f in range(f0, f1):
                 if db20[f] > thr and (len(voice20) <= f or voice20[f] >= 0.35):
+                    if base_log_f0 is not None and f < len(f0_20) and f0_20[f] >= 75.0:
+                        if abs(float(np.log2(f0_20[f])) - base_log_f0) >= 0.65:
+                            shift_run += 1
+                            if shift_run >= 12:  # >= 0.24s sustained register jump -> new singer!
+                                best_f = max(f0, f - shift_run)
+                                break
+                            continue
+                        else:
+                            shift_run = 0
                     best_f = f
                     quiet = 0
                 else:
@@ -157,10 +179,10 @@ class _MmsCtcSession:
                     if (nxt_ws - e_w) <= 0.85:
                         eff_e = max(e_w, nxt_ws)
                     else:
-                        eff_e = max(e_w, _natural_tail(e_w, min(nxt_ws - 0.06, e_w + 2.2)))
+                        eff_e = max(e_w, _natural_tail(e_w, min(nxt_ws - 0.06, e_w + 2.2), word_s=s_w))
                 else:
                     lim_e = min(nxt_line_s - 0.04, s_w + 6.5) if nxt_line_s > s_w + 0.12 else max(e_w, nxt_line_s)
-                    eff_e = max(e_w, _natural_tail(e_w, max(e_w, lim_e)))
+                    eff_e = max(e_w, _natural_tail(e_w, max(e_w, lim_e), word_s=s_w))
                 spans_out.append(WordSpan(word=wd, start=round(s_w, 3), end=round(max(s_w + 0.02, eff_e), 3), score=round(sc_w, 4)))
 
             mean_sc = float(np.mean(scores)) if scores else 0.0
@@ -667,6 +689,12 @@ def align_song_script(
 
                 ws, sc, gm = (blk_res[pos] if (blk_res and pos < len(blk_res)) else ([], 0.0, 0.0))
                 use_ctc = bool(ws)
+                prev_end_blk = aligned_by_idx[li - 1].end if (li - 1) in aligned_by_idx else 0.0
+                nxt_hs_blk = (
+                    float(work_script.lines[li + 1].hint_start)
+                    if (li + 1 < len(work_script.lines) and work_script.lines[li + 1].hint_start is not None)
+                    else audio.duration
+                )
                 if use_ctc:
                     ctc_dur = ws[-1].end - ws[0].start
                     ctc_core = ws[-1].start - ws[0].start
@@ -688,18 +716,73 @@ def align_song_script(
                             )
                         )
                     )
-                    if exploded or low_conf_bad:
-                        loc = session.align_texts([sl.text], max(0.0, hs - 0.60), min(audio.duration, he + 0.60), he + 0.60)
-                        loc_dur = (loc[0][0][-1].end - loc[0][0][0].start) if (loc and loc[0][0]) else 0.0
+                    # Late-Onset Singing-Hole Guard (calibrated timed scripts):
+                    # If Block CTC skipped >= 0.90s of continuous active singing at the start of this line
+                    # (e.g. pulled late into an overlapping duet counter-line), re-align locally or restore `hs`!
+                    late_hole = False
+                    if script.is_timed and (ws[0].start - hs) >= 0.90 and len(audio.active20) > 0:
+                        hole_s = max(prev_end_blk, hs)
+                        if (ws[0].start - hole_s) >= 0.80:
+                            hf0 = max(0, int(hole_s / 0.02))
+                            hf1 = min(len(audio.active20), int(ws[0].start / 0.02))
+                            if hf1 - hf0 >= 35 and float(np.mean(audio.active20[hf0:hf1])) >= 0.60:
+                                late_hole = True
+                    # Early-Onset First-Word Stretch Guard (calibrated timed scripts):
+                    # If Block CTC latched word 0 >= 0.60s early onto the previous line's ending phoneme,
+                    # leaving an anomalous >1.05s stretch before word 1 (which sits near/after `hs`), re-align!
+                    early_stretch = (
+                        script.is_timed
+                        and len(ws) >= 2
+                        and (hs - ws[0].start) >= 0.45
+                        and (ws[1].start - ws[0].start) >= 1.15
+                        and ws[1].start >= (hs - 0.10)
+                    )
+                    if exploded or low_conf_bad or late_hole or early_stretch:
+                        loc_s = max(prev_end_blk, hs - (0.35 if early_stretch else 0.50))
+                        loc_e = min(audio.duration, max(he + 0.55, loc_s + orig_dur + 0.50), nxt_hs_blk + 0.35)
+                        loc = session.align_texts([sl.text], loc_s, loc_e, loc_e)
+                        loc_ws = loc[0][0] if (loc and loc[0][0]) else []
+                        loc_dur = (loc_ws[-1].end - loc_ws[0].start) if loc_ws else 0.0
                         loc_un_crushed = loc_dur >= 0.30 and (n_syl < 3.0 or (loc_dur / n_syl) >= 0.085)
-                        if loc and loc[0][0] and loc_un_crushed and (loc[0][1] >= 0.05 or not low_conf_bad) and loc_dur <= max(9.5, orig_dur * 2.1):
+                        loc_still_late = late_hole and loc_ws and ((loc_ws[0].start - hs) >= 0.90)
+                        if (
+                            loc_ws
+                            and loc_un_crushed
+                            and (not loc_still_late)
+                            and (loc[0][1] >= 0.05 or not low_conf_bad)
+                            and loc_dur <= max(9.5, orig_dur * 2.1)
+                        ):
                             ws, sc, gm = loc[0]
                         elif script.is_timed:
                             use_ctc = False
+                    # If fixing an early-stretched onset moved this line right, let an immediately preceding
+                    # compressed line reclaim its natural singing span up to our corrected start!
+                    if early_stretch and use_ctc and ws and (li - 1) in aligned_by_idx:
+                        prev_ln = aligned_by_idx[li - 1]
+                        prev_orig = max(0.35, float(prev_ln.script.hint_end or prev_ln.end) - float(prev_ln.script.hint_start or prev_ln.start))
+                        if (prev_ln.end - prev_ln.start) < min(1.15, prev_orig * 0.78) and (ws[0].start - prev_ln.end) >= 0.45:
+                            pr = session.align_texts([prev_ln.text], max(0.0, prev_ln.start - 0.15), ws[0].start - 0.04, ws[0].start - 0.04)
+                            if pr and pr[0][0] and (pr[0][0][-1].end - pr[0][0][0].start) > (prev_ln.end - prev_ln.start) + 0.15:
+                                pws, psc, pgm = pr[0]
+                                aligned_by_idx[li - 1] = prev_ln.with_timing(pws[0].start, pws[-1].end, pws, ctc_score=psc, ctc_geom=pgm)
 
                 if use_ctc and ws:
+                    # Simultaneous-bar onset protection: if the NEXT line in a calibrated timed script is a
+                    # simultaneous duet bar (e.g. Aladdin entering on `With new horizons` right after Jasmine's
+                    # `Every turn a surprise`), prevent `li`'s tail from swallowing `li+1`'s opening!
+                    ws_end = max(ws[0].start + 0.15, ws[-1].end)
+                    if (
+                        script.is_timed
+                        and (li + 1) < len(work_script.lines)
+                        and work_script.lines[li + 1].counter_texts
+                        and work_script.lines[li + 1].hint_start is not None
+                    ):
+                        cap_t = float(work_script.lines[li + 1].hint_start) + 0.25
+                        if ws_end > cap_t and cap_t >= ws[-1].start + 0.15:
+                            ws[-1] = WordSpan(word=ws[-1].word, start=ws[-1].start, end=round(cap_t, 3), score=ws[-1].score)
+                            ws_end = cap_t
                     aligned_by_idx[li] = AlignedLine(
-                        script=sl, start=round(ws[0].start, 2), end=round(max(ws[0].start + 0.15, ws[-1].end), 2),
+                        script=sl, start=round(ws[0].start, 2), end=round(ws_end, 2),
                         text=sl.text, words=ws, ctc_score=sc, ctc_geom=gm,
                         speaker=sl.explicit_speaker,
                     )

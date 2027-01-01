@@ -114,12 +114,13 @@ def _project_raw_entries_to_script(
         pre_cnts = [str(c).strip() for c in (e.get("_simul_counters") or []) if str(c).strip()]
         from_ts = bool(e.get("_from_simul_timestamp"))
         is_music = e.get("_has_music_note")
+        brk_spk = str(e.get("_bracket_speaker") or "").strip()
 
         # 1) Pre-projected simultaneous counters (same-timestamp JSON3)
         if pre_cnts:
             staged.append({
                 "text": raw_t, "hs": hs, "he": he, "hw": h_words,
-                "cnts": pre_cnts, "from_ts": from_ts, "is_music": is_music,
+                "cnts": pre_cnts, "from_ts": from_ts, "is_music": is_music, "brk_spk": brk_spk,
             })
             i += 1
             continue
@@ -216,7 +217,7 @@ def _project_raw_entries_to_script(
 
         staged.append({
             "text": raw_t, "hs": hs, "he": he, "hw": h_words,
-            "cnts": [], "from_ts": False, "is_music": is_music,
+            "cnts": [], "from_ts": False, "is_music": is_music, "brk_spk": brk_spk,
         })
         i += 1
 
@@ -229,6 +230,14 @@ def _project_raw_entries_to_script(
         clean_lead = _clean_inline_lyric_markup(clean_lead, strip_unmatched=True)
         if not clean_lead:
             continue
+        # Preserve structured bracket speaker tags from YouTube CC (`[Aladdin]`, `[Jasmine]`, `[together]`, etc.)
+        if not raw_k and row.get("brk_spk"):
+            bk_norm = _norm_speaker_key(row["brk_spk"])
+            if bk_norm:
+                raw_k = bk_norm
+                role = _canonical_role_from_key(bk_norm)
+                if not role and bk_norm in ("together", "both", "everyone", "all", "duet"):
+                    role = "all"
         if raw_k:
             cur_raw_spk = raw_k
             cur_role = role

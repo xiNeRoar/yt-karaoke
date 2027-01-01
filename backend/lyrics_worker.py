@@ -3817,6 +3817,16 @@ def _download_json3_subtitles(json3_url: str, chosen_lang: str) -> Optional[list
                         continue
             raw_joined = " ".join(sub_lines)
             has_music_note = bool(re.search(r"[♪♫♬♩🎵🎶]", raw_joined))
+            bracket_spk = ""
+            m_brk_spk = re.match(r"^\s*\[([^\[\]]{1,24})\]\s*(?=[♪♫♬♩🎵🎶])", raw_joined)
+            if m_brk_spk:
+                cand_spk = m_brk_spk.group(1).strip()
+                if cand_spk and not re.fullmatch(
+                    r"(?:music|instrumental|singing|applause|cheering|laughter|groans?|groaning|sighs?|chattering|crowd|intro|outro|chorus|verse|bridge|solo|sfx|sound|noise|audio)",
+                    cand_spk,
+                    re.IGNORECASE,
+                ):
+                    bracket_spk = cand_spk
             text = re.sub(r"\s+", " ", raw_joined.replace("\n", " ")).strip()
             text = _clean_inline_lyric_markup(text, strip_unmatched=True)
             if (
@@ -3828,13 +3838,16 @@ def _download_json3_subtitles(json3_url: str, chosen_lang: str) -> Optional[list
                 or _is_instrumental_placeholder(text)
             ):
                 continue
-            lines.append({
+            entry_j3: dict = {
                 "start": start_s,
                 "end": end_s,
                 "text": to_hk_traditional(text) if is_zh else text,
                 "words": [],
                 "_has_music_note": has_music_note,
-            })
+            }
+            if bracket_spk:
+                entry_j3["_bracket_speaker"] = bracket_spk
+            lines.append(entry_j3)
         lines.sort(key=lambda x: x["start"])
         # Musical-Caption Track Contract: when YouTube CC systematically marks sung lyrics with ♪/♫
         # (>=8 lines and >=55% of cues carry music notes), strip non-♪ spoken movie dialogue / skits
