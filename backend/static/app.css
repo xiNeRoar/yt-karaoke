@@ -2472,6 +2472,12 @@ body.tv-mode.tv-has-song.tv-hud-idle .tv-corner:hover {
 .rm-wf-list.has-duet .rm-wf-line.spk-female { --rm-fill: #ff85bc; }
 .rm-wf-list.has-duet .rm-wf-line.spk-all { --rm-fill: #ffe066; }
 
+.rm-wf-line.is-counter {
+  margin-left: 10px;
+  font-size: 14.5px;
+  opacity: 0.94;
+}
+
 .rm-wf-line.is-past {
   color: rgba(255, 255, 255, 0.22);
 }

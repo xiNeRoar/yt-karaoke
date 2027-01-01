@@ -7019,6 +7019,164 @@ def test_multilingual_asr_pure_acoustic_duet_and_singability_contracts() -> None
     print("[PASS] Multilingual ASR language-lock, pure-acoustic duet diarization & singability contracts")
 
 
+def test_universal_duet_counterpoint_overlap_and_cross_sex_invariants() -> None:
+    """First-principles verification of:
+    1) Universal Parenthetical Layer Decomposition (multi-paren interleaved + 2-3 char bare-paren with CTC acoustic gate,
+       strictly zero false splits on solo songs, translations, or low-gmean unsung annotations).
+    2) Cross-Sentence Early-Entry Overlap Rescue (Pattern B3) + overlap-preserving `_enforce_strict_monotonic_bounds`.
+    3) Cross-Sex Anatomical Register Invariant in CAM++ (rejects same-sex M+M and F+F titled collabs -> clean monochrome!).
+    4) Unified `resolveActiveLyricState` across Mobile K-Room Remote, Solo Waterfall, and TV 2-Line renderers.
+    """
+    import numpy as np
+    import lyrics_duet as lduet
+    import lyrics_diarizer as ld
+    import lyrics_worker as lw
+
+    # 1a) Pure parser contracts
+    dec_multi = lduet._decompose_bare_paren_counterpoint("避開 (願你改) 一個 (小小意外)", has_duet_context=True)
+    assert dec_multi is not None and dec_multi[0] == "避開 一個" and dec_multi[1] == "願你改 小小意外" and dec_multi[3] is True, f"Multi-paren failed: {dec_multi}"
+    dec_multi2 = lduet._decompose_bare_paren_counterpoint("心 (話放開) 未放開 (雨驟來)", has_duet_context=True)
+    assert dec_multi2 is not None and dec_multi2[0] == "心 未放開" and dec_multi2[1] == "話放開 雨驟來" and dec_multi2[3] is True, f"Multi-paren 2 failed: {dec_multi2}"
+    dec_short = lduet._decompose_bare_paren_counterpoint("沒靈魂 沒有心 (空心)", has_duet_context=True)
+    assert dec_short is not None and dec_short[0] == "沒靈魂 沒有心" and dec_short[1] == "空心" and dec_short[4] is True, f"Short paren failed: {dec_short}"
+    dec_3char = lduet._decompose_bare_paren_counterpoint("誰管我 (誰想你)", has_duet_context=True)
+    assert dec_3char is not None and dec_3char[0] == "誰管我" and dec_3char[1] == "誰想你", f"3-char paren failed: {dec_3char}"
+    # Negative guards: solo song, translation, non-sung metadata MUST return None
+    assert lduet._decompose_bare_paren_counterpoint("沒靈魂 沒有心 (空心)", has_duet_context=False) is None
+    assert lduet._decompose_bare_paren_counterpoint("我愛你 (I love you)", has_duet_context=True) is None
+    assert lduet._decompose_bare_paren_counterpoint("沒靈魂 沒有心 (Live)", has_duet_context=True) is None
+    assert lduet._decompose_bare_paren_counterpoint("沒靈魂 沒有心 (x2)", has_duet_context=True) is None
+
+    # 1b) Functional alignment: multi-paren + short paren (accepted when high gmean, rejected when low gmean!)
+    def _mock_align_paren(txt_in: str, ws_s: float, ws_e: float, _bound: float):
+        toks = lduet._tokenize_line_for_ctc(txt_in)
+        if not toks:
+            return None
+        dur = max(0.30, ws_e - ws_s)
+        step = dur / len(toks)
+        words = [{"word": tk, "start": round(ws_s + k * step, 3), "end": round(ws_s + (k + 1) * step, 3)} for k, tk in enumerate(toks)]
+        # Simulate unsung annotation '備註' getting tiny gmean -> MUST be rejected!
+        gm = 0.005 if "備註" in txt_in else 0.14
+        return words, gm, gm
+
+    in_parens = [
+        {"start": 59.77, "end": 63.13, "text": "避開 (願你改) 一個 (小小意外)", "words": []},
+        {"start": 83.47, "end": 86.70, "text": "沒靈魂 沒有心 (空心)", "words": []},
+        {"start": 90.00, "end": 93.00, "text": "測試這句不該拆 (備註)", "words": []},
+    ]
+    exp_p, n_p = lduet._expand_and_align_duet_counterpoint(
+        in_parens, 100.0, 0.0, _mock_align_paren, title_hint="MC X 陳蕾 - 測試合唱"
+    )
+    assert n_p == 2, f"Expected exactly 2 acoustic-verified duet splits, got {n_p}: {exp_p}"
+    assert exp_p[0]["text"] == "避開 一個" and exp_p[0]["duet_track"] == "lead"
+    assert exp_p[1]["text"] == "願你改 小小意外" and exp_p[1]["duet_track"] == "counter"
+    assert exp_p[2]["text"] == "沒靈魂 沒有心" and exp_p[2]["duet_track"] == "lead"
+    assert exp_p[3]["text"] == "空心" and exp_p[3]["duet_track"] == "counter"
+    assert exp_p[4]["text"] == "測試這句不該拆 (備註)" and not exp_p[4].get("duet_track")
+
+    # 2) Pattern B3: Cross-Sentence Early-Entry Overlap Rescue + `_enforce_strict_monotonic_bounds` preservation
+    def _mock_align_b3(txt_in: str, ws_s: float, ws_e: float, _bound: float):
+        toks = lduet._tokenize_line_for_ctc(txt_in)
+        if not toks:
+            return None
+        # When given overlapping window (ws_s < 60.8), '昨日' aligns cleanly at [60.45..61.28] with high gmean
+        if "昨日" in txt_in and ws_s < 60.8:
+            words = [{"word": "昨", "start": 60.45, "end": 60.85}, {"word": "日", "start": 60.85, "end": 61.28}]
+            return words, 0.18, 0.18
+        # Sequential crushed window [61.06..61.30] -> low gmean + crushed tokens
+        dur = max(0.08, ws_e - ws_s)
+        step = dur / len(toks)
+        words = [{"word": tk, "start": round(ws_s + k * step, 3), "end": round(ws_s + (k + 1) * step, 3)} for k, tk in enumerate(toks)]
+        return words, 0.015, 0.015
+
+    b3_in = [
+        {"start": 59.54, "end": 61.08, "text": "女：最愛什麼都會累", "words": [{"word": c, "start": 59.54 + k * 0.22, "end": 59.54 + (k + 1) * 0.22} for k, c in enumerate("最愛什麼都會累")]},
+        {"start": 61.10, "end": 61.30, "text": "男：昨日", "words": [{"word": "昨", "start": 61.10, "end": 61.20}, {"word": "日", "start": 61.20, "end": 61.30}]},
+        {"start": 61.30, "end": 65.52, "text": "合：如何完美亦似雪境始終都變水", "words": [{"word": c, "start": 61.30 + k * 0.30, "end": 61.30 + (k + 1) * 0.30} for k, c in enumerate("如何完美亦似雪境始終都變水")]},
+    ]
+    b3_exp, _ = lduet._expand_and_align_duet_counterpoint(b3_in, 80.0, 0.0, _mock_align_b3, title_hint="陳慧珊, 許志安 - 苦口良藥")
+    b3_norm = lduet._normalize_duet_speakers_and_clean_text(b3_exp)
+    b3_mono = lw._enforce_strict_monotonic_bounds(b3_norm, 0.0, 80.0)
+    b3_san = lw._sanitize_lyric_lines_output(b3_mono, title_hint="陳慧珊, 許志安 - 苦口良藥")
+    assert b3_san[0]["end"] == 61.08, f"Lead tail MUST NOT be truncated by overlapping entry: {b3_san[0]}"
+    assert b3_san[1]["start"] <= 60.50 and b3_san[1]["end"] >= 61.20, f"Squeezed early entry '昨日' MUST expand into overlap: {b3_san[1]}"
+    assert "_allow_overlap_prev" not in b3_san[1], "Internal overlap flag MUST be stripped from output JSON!"
+    # Also verify inline-speaker-switch squeezed leading chunk ('（男）歲 （女）最愛什麼都會累' -> '（男）昨日 （合）如何完美...')
+    b3_inline = [
+        {"start": 58.90, "end": 61.08, "text": "（男）歲 （女）最愛什麼都會累", "words": [{"word": c, "start": 58.90 + k * 0.27, "end": 58.90 + (k + 1) * 0.27} for k, c in enumerate("歲最愛什麼都會累")]},
+        {"start": 61.10, "end": 65.52, "text": "（男）昨日 （合）如何完美亦似雪境始終都變水", "words": [{"word": "昨", "start": 61.10, "end": 61.20}, {"word": "日", "start": 61.20, "end": 61.30}] + [{"word": c, "start": 61.30 + k * 0.30, "end": 61.30 + (k + 1) * 0.30} for k, c in enumerate("如何完美亦似雪境始終都變水")]},
+    ]
+    b3i_exp, _ = lduet._expand_and_align_duet_counterpoint(b3_inline, 80.0, 0.0, _mock_align_b3, title_hint="陳慧珊, 許志安 - 苦口良藥")
+    b3i_norm = lduet._normalize_duet_speakers_and_clean_text(b3i_exp)
+    b3i_mono = lw._enforce_strict_monotonic_bounds(b3i_norm, 0.0, 80.0)
+    b3i_san = lw._sanitize_lyric_lines_output(b3i_mono, title_hint="陳慧珊, 許志安 - 苦口良藥")
+    zr_ln = next(x for x in b3i_san if x["text"] == "昨日")
+    assert zr_ln["start"] <= 60.50 and zr_ln["end"] >= 61.20, f"Inline-switch squeezed '昨日' MUST expand into overlap: {b3i_san}"
+
+    # 3) Cross-Sex Anatomical Register Invariant in CAM++: reject same-sex M+M and F+F titled collabs!
+    rng_cs = np.random.default_rng(101)
+    dim_cs = 192
+    u0 = rng_cs.standard_normal(dim_cs); u0 /= np.linalg.norm(u0)
+    u1 = rng_cs.standard_normal(dim_cs); u1 -= float(np.dot(u1, u0)) * u0; u1 /= np.linalg.norm(u1)
+    cs_lines = [{"start": 2.0 + k * 3.0, "end": 4.5 + k * 3.0, "text": "測試對唱歌詞句", "words": []} for k in range(24)]
+    cs_embs = {
+        k: ((u0 if k % 2 == 0 else u1) + 0.08 * rng_cs.standard_normal(dim_cs) / np.sqrt(dim_cs)).astype(np.float32)
+        for k in range(24)
+    }
+    for k in cs_embs:
+        cs_embs[k] /= (float(np.linalg.norm(cs_embs[k])) + 1e-12)
+    dummy_a = np.full(16000 * 90, 0.10, dtype=np.float32)
+    orig_gs, orig_ee, orig_f0, orig_ch = (
+        ld._get_campplus_speaker_session,
+        ld._extract_campplus_embedding,
+        ld._estimate_segment_pitch_hz,
+        ld._estimate_segment_chest_ratio,
+    )
+    try:
+        ld._get_campplus_speaker_session = lambda: ("mock", "in", "out")
+        ld._extract_campplus_embedding = lambda _s, _a, st, _et: cs_embs.get(int(round((st - 2.0) / 3.0)))
+        # Realistic per-phrase melody pitch variation (prevents degenerate 100% collinearity with OLS log_f0)
+        mel = lambda st: float(np.sin(int(round((st - 2.0) / 3.0)) * 1.7))
+        # Same-sex M+M (Jay Chou ~155 Hz + Ashin ~200 Hz -> 1.29x ratio, BOTH in male register!) -> MUST abstain (None)
+        ld._estimate_segment_pitch_hz = lambda _a, st, _et: (155.0 + 14.0 * mel(st)) if int(round((st - 2.0) / 3.0)) % 2 == 0 else (200.0 + 14.0 * mel(st))
+        ld._estimate_segment_chest_ratio = lambda _a, st, _et: 0.35 if int(round((st - 2.0) / 3.0)) % 2 == 0 else 0.24
+        res_mm = ld._infer_untagged_duet_speakers_with_campplus(cs_lines, dummy_a, strict_acoustic_only=False)
+        # Same-sex M+M baritone + high rock tenor (195 Hz vs 243 Hz, BOTH have male chest >=0.11!) -> MUST abstain (None)
+        ld._estimate_segment_pitch_hz = lambda _a, st, _et: (195.0 + 18.0 * mel(st)) if int(round((st - 2.0) / 3.0)) % 2 == 0 else (243.0 + 18.0 * mel(st))
+        ld._estimate_segment_chest_ratio = lambda _a, st, _et: 0.55 if int(round((st - 2.0) / 3.0)) % 2 == 0 else 0.115
+        res_mm_tenor = ld._infer_untagged_duet_speakers_with_campplus(cs_lines, dummy_a, strict_acoustic_only=False)
+        # Same-sex F+F (moon tang ~258 Hz + Panther Chan ~312 Hz -> 1.21x ratio, BOTH in female register!) -> MUST abstain (None)
+        ld._estimate_segment_pitch_hz = lambda _a, st, _et: (258.0 + 16.0 * mel(st)) if int(round((st - 2.0) / 3.0)) % 2 == 0 else (312.0 + 16.0 * mel(st))
+        ld._estimate_segment_chest_ratio = lambda _a, st, _et: 0.03 if int(round((st - 2.0) / 3.0)) % 2 == 0 else 0.02
+        res_ff = ld._infer_untagged_duet_speakers_with_campplus(cs_lines, dummy_a, strict_acoustic_only=False)
+        # Genuine M+F (~175 Hz ± 42 Hz male vs ~310 Hz ± 65 Hz female — realistic 8-10 st singing range!) -> MUST pass!
+        ld._estimate_segment_pitch_hz = lambda _a, st, _et: (175.0 + 42.0 * mel(st)) if int(round((st - 2.0) / 3.0)) % 2 == 0 else (310.0 + 65.0 * mel(st))
+        ld._estimate_segment_chest_ratio = lambda _a, st, _et: 0.38 if int(round((st - 2.0) / 3.0)) % 2 == 0 else 0.03
+        res_mf = ld._infer_untagged_duet_speakers_with_campplus(cs_lines, dummy_a, strict_acoustic_only=False)
+        # Same-octave Tenor+Alto M+F (~212 Hz + ~226 Hz, strong male chest ratio 0.28 vs 0.04) -> MUST pass!
+        ld._estimate_segment_pitch_hz = lambda _a, st, _et: (212.0 + 12.0 * mel(st)) if int(round((st - 2.0) / 3.0)) % 2 == 0 else (226.0 + 12.0 * mel(st))
+        ld._estimate_segment_chest_ratio = lambda _a, st, _et: 0.28 if int(round((st - 2.0) / 3.0)) % 2 == 0 else 0.04
+        res_same_oct_mf = ld._infer_untagged_duet_speakers_with_campplus(cs_lines, dummy_a, strict_acoustic_only=False)
+    finally:
+        ld._get_campplus_speaker_session = orig_gs
+        ld._extract_campplus_embedding = orig_ee
+        ld._estimate_segment_pitch_hz = orig_f0
+        ld._estimate_segment_chest_ratio = orig_ch
+    assert res_mm is None, "Same-sex M+M collab MUST abstain to uniform monochrome instead of coloring one male Pink!"
+    assert res_mm_tenor is None, "Baritone + high male rock tenor (chest 0.115) MUST abstain to uniform monochrome!"
+    assert res_ff is None, "Same-sex F+F collab MUST abstain to uniform monochrome instead of coloring one female Blue!"
+    assert res_mf is not None and sum(1 for x in res_mf if x.get("speaker") == "male") == 12, "Genuine M+F duet failed!"
+    assert res_same_oct_mf is not None and sum(1 for x in res_same_oct_mf if x.get("speaker") == "male") == 12, "Same-octave M+F chest tiebreaker failed!"
+
+    # 4) Frontend parity: backend/static/app.js == gateway/static/app.js with unified `resolveActiveLyricState` + remote dual-track
+    b_js = (BACKEND / "static" / "app.js").read_text(encoding="utf-8")
+    g_js = (BACKEND.parent / "gateway" / "static" / "app.js").read_text(encoding="utf-8")
+    assert b_js == g_js, "backend/static/app.js and gateway/static/app.js drifted out of sync!"
+    assert "function resolveActiveLyricState(" in b_js and "stage.rmWfCounterIdx" in b_js
+    assert "if (i === activeIdx || i === counterIdx) want = \"is-active\";" in b_js
+    print("[PASS] Universal duet counterpoint, cross-sentence overlap, cross-sex register & frontend dual-track invariants")
+
+
 def main() -> int:
     test_python_compile_and_ast()
     test_extension_js_syntax()
@@ -7065,6 +7223,7 @@ def main() -> int:
     test_unified_fast_path_scaffold_verification_contract()
     test_sidecar_watcher_cp1252_safety()
     test_multilingual_asr_pure_acoustic_duet_and_singability_contracts()
+    test_universal_duet_counterpoint_overlap_and_cross_sex_invariants()
     test_stage1_micro_advance_guard_global_ctc_recovery_and_vram_guard()
     test_live_endpoints_if_running()
     print("\nALL REGRESSION TESTS PASSED!")

@@ -506,10 +506,11 @@ def _infer_untagged_duet_speakers_with_campplus(
     tail0 = order_ax[:k_ext]
     tail1 = order_ax[-k_ext:]
 
-    # Fail-Safe Pure-Tail Gender Contract: assign male/female ONLY when the two extremal solo archetypes show
-    # measurable anatomical register separation (medF0 >= 1.12x, p25(F0) >= 1.10x, or male chest-band 80-235 Hz
-    # >= max(0.04, 1.50x other)). When ambiguous (overlapping lead/harmony or identical-register split), abstain
-    # cleanly (`return None` -> uniform blue) rather than coin-flipping and risking inverted Male/Female colors!
+    # Fail-Safe Pure-Tail Anatomical Cross-Sex Gender Contract:
+    # Assign male (Blue) vs female (Pink) ONLY when the two extremal solo archetypes genuinely span the
+    # anatomical Male vs Female vocal registers — NEVER color two males (e.g. 155 Hz vs 200 Hz) or two females
+    # (e.g. 255 Hz vs 310 Hz) as Male+Female! When same-sex or ambiguous, abstain cleanly (`return None` ->
+    # uniform blue) rather than misleading singers with wrong gender colors.
     f0_0 = [items[k][2] for k in tail0 if items[k][2] is not None and items[k][2] > 0]
     f0_1 = [items[k][2] for k in tail1 if items[k][2] is not None and items[k][2] > 0]
     ch_0 = [items[k][3] for k in tail0 if items[k][3] is not None]
@@ -525,14 +526,49 @@ def _infer_untagged_duet_speakers_with_campplus(
                 c0_is_male = med0 < med1
     elif f0_0 and f0_1:
         med0, med1 = float(np.median(f0_0)), float(np.median(f0_1))
+        lo_m, hi_m = min(med0, med1), max(med0, med1)
         p25_0, p25_1 = float(np.percentile(f0_0, 25)), float(np.percentile(f0_1, 25))
-        if min(med0, med1) > 0 and (max(med0, med1) / min(med0, med1)) >= 1.12:
+        lo_p25, hi_p25 = min(p25_0, p25_1), max(p25_0, p25_1)
+        # 1) Primary Cross-Sex Register Split: one singer in Male zone (<=225 Hz) AND other in Female zone (>=238 Hz);
+        #    in the male-rock-tenor / female-alto borderline (238..265 Hz), also require the female candidate to
+        #    lack male chest-fundamental resonance (<=0.085) so baritone+high-tenor M+M duets cleanly abstain!
+        hi_ch_med = (
+            float(np.median(ch_1 if med0 < med1 else ch_0))
+            if (ch_0 and ch_1)
+            else 0.0
+        )
+        if (
+            lo_m > 0
+            and lo_m <= 225.0
+            and hi_m >= 238.0
+            and (hi_m / lo_m) >= 1.15
+            and (hi_m >= 265.0 or hi_ch_med <= 0.085)
+        ):
             c0_is_male = med0 < med1
-        elif min(p25_0, p25_1) > 0 and (max(p25_0, p25_1) / min(p25_0, p25_1)) >= 1.10:
+        elif (
+            lo_p25 > 0
+            and lo_p25 <= 210.0
+            and hi_p25 >= 225.0
+            and (hi_p25 / lo_p25) >= 1.15
+            and lo_m <= 232.0
+            and hi_m >= 235.0
+            and (hi_m >= 265.0 or hi_ch_med <= 0.085)
+        ):
             c0_is_male = p25_0 < p25_1
-        elif ch_0 and ch_1 and max(float(np.median(ch_0)), float(np.median(ch_1))) >= max(0.04, min(float(np.median(ch_0)), float(np.median(ch_1))) * 1.50):
-            c0_is_male = float(np.median(ch_0)) > float(np.median(ch_1))
-    elif ch_0 and ch_1 and max(float(np.median(ch_0)), float(np.median(ch_1))) >= max(0.04, min(float(np.median(ch_0)), float(np.median(ch_1))) * 1.50):
+        elif ch_0 and ch_1:
+            # 2) Same-Octave Tenor + Alto Cross-Sex Tiebreaker: ONLY when both singers sit in the anatomical
+            #    overlap band (not both baritones <190 Hz and not both sopranos >255 Hz), the female candidate
+            #    genuinely lacks male chest-fundamental resonance (<=0.075 — rejects M+M rock tenors!), AND
+            #    the male tail shows overwhelming chest-fundamental dominance (>= max(0.08, 1.65x other)).
+            mc0, mc1 = float(np.median(ch_0)), float(np.median(ch_1))
+            if (
+                190.0 <= lo_m <= 245.0
+                and 210.0 <= hi_m <= 275.0
+                and min(mc0, mc1) <= 0.075
+                and max(mc0, mc1) >= max(0.08, min(mc0, mc1) * 1.65)
+            ):
+                c0_is_male = mc0 > mc1
+    elif ch_0 and ch_1 and max(float(np.median(ch_0)), float(np.median(ch_1))) >= max(0.08, min(float(np.median(ch_0)), float(np.median(ch_1))) * 1.65):
         c0_is_male = float(np.median(ch_0)) > float(np.median(ch_1))
     if c0_is_male is None:
         return None

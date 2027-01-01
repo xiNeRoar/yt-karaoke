@@ -7876,6 +7876,7 @@ def _enforce_strict_monotonic_bounds(
             and ln.get("duet_track") == "counter"
             and lines[i - 1].get("duet_track") == "lead"
         )
+        is_allowed_overlap = i > 0 and bool(ln.get("_allow_overlap_prev"))
         if is_counter_pair:
             # Simultaneous duet counter line: NEVER start before lead (keeps content.js linear scan deterministic),
             # while intentionally preserving genuine overlapping [ls, le] counterpoint!
@@ -7883,6 +7884,19 @@ def _enforce_strict_monotonic_bounds(
             if ls < lead_s:
                 ls = lead_s
                 le = max(ls + 0.15, le)
+        elif is_allowed_overlap:
+            # Verified cross-sentence early-entry overlap (e.g. Singer B enters on Singer A's held tail):
+            # preserve monotonic start order (>= prev.start + 0.15s) WITHOUT truncating prev.end!
+            prev_s = float(lines[i - 1]["start"])
+            if ls < prev_s + 0.15:
+                ls = prev_s + 0.15
+                le = max(ls + 0.15, le)
+            # Still respect non-overlap against the same track (i - 2) so 2-slot rendering stays disjoint!
+            if i >= 2:
+                prev2_e = float(lines[i - 2]["end"])
+                if ls < prev2_e:
+                    ls = max(ls, prev2_e)
+                    le = max(ls + 0.15, le)
         elif i > 0:
             prev_idxs = (
                 [i - 2, i - 1]

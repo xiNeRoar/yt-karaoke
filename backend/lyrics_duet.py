@@ -214,6 +214,98 @@ def _project_synced_duet_lines_to_1d(lines: list[dict]) -> list[dict]:
     return out
 
 
+_PAREN_GROUP_RE = re.compile(r"[\(（]([^()（）]{1,80})[\)）]")
+
+_NON_SUNG_PAREN_RE = re.compile(
+    r"^\s*(?:x\s*\d+|\d+\s*x|repeat|rep\.?|again|ad-?lib|chorus|verse|intro|outro|bridge|solo|"
+    r"oh+|ah+|uh+|mm+|hm+|woo+|hey+|yo+|yeah+|ha+|la+|na+|啊+|哦+|喔+|哈+|嗯+|啦+|耶+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _decompose_bare_paren_counterpoint(
+    txt: str,
+    has_duet_context: bool,
+) -> Optional[tuple[str, str, Optional[int], bool, bool]]:
+    """Universal Parenthetical Layer Decomposition for duet counterpoint lines:
+    Handles single trailing parens ('沒靈魂 沒有心 (空心)', 'Lead (Counter)'), single mid-line parens
+    ('Prefix (Counter) Suffix'), AND multi-paren interleaved call-and-response
+    ('避開 (願你改) 一個 (小小意外)', '心 (話放開) 未放開 (雨驟來)') through one structural parser.
+    Strictly gated to `has_duet_context` + same-script parity (rejects translations/romanization) +
+    non-sung annotation filtering.
+    Returns `(lead_txt, cnt_txt, first_paren_prefix_toks, is_multi_paren, is_short_bare_paren)` or None.
+    """
+    if not has_duet_context or not txt or not any(ch in txt for ch in "(（"):
+        return None
+    if CREDIT_LINE_RE.match(txt) or "http" in txt.lower():
+        return None
+
+    valid_groups: list[tuple[int, int, str]] = []
+    for m in _PAREN_GROUP_RE.finditer(txt):
+        inner = m.group(1).strip()
+        if not inner:
+            continue
+        if (
+            SPEAKER_PREFIX_RE.fullmatch(inner)
+            or VERSION_TAG_RE.search(inner)
+            or SECTION_HEADER_RE.match(inner)
+            or _NON_SUNG_PAREN_RE.match(inner)
+        ):
+            continue
+        if estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", inner)) < 2.0:
+            continue
+        valid_groups.append((m.start(), m.end(), inner))
+
+    if not valid_groups:
+        return None
+
+    lead_segs: list[str] = []
+    cursor = 0
+    for gs, ge, _ in valid_groups:
+        seg = txt[cursor:gs].strip()
+        if seg:
+            lead_segs.append(seg)
+        cursor = ge
+    tail_seg = txt[cursor:].strip()
+    if tail_seg:
+        lead_segs.append(tail_seg)
+
+    if not lead_segs:
+        return None
+
+    # Join outside-paren lead pieces cleanly: preserve contiguous CJK words across a single mid-line paren
+    # ('逃離 (難逃) 這事情' -> '逃離這事情'), while keeping phrase spaces across multi-paren interleaved gaps
+    # ('避開 (願你改) 一個 (小小意外)' -> '避開 一個').
+    if (
+        len(valid_groups) == 1
+        and len(lead_segs) == 2
+        and re.search(r"[\u4e00-\u9fff\u3040-\u30ff]$", lead_segs[0])
+        and re.search(r"^[\u4e00-\u9fff\u3040-\u30ff]", lead_segs[1])
+    ):
+        lead_txt = f"{lead_segs[0]}{lead_segs[1]}".strip()
+    else:
+        lead_txt = " ".join(lead_segs).strip()
+    cnt_txt = " ".join(g[2] for g in valid_groups).strip()
+
+    sl_a = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", lead_txt))
+    sl_b = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", cnt_txt))
+    is_multi_paren = len(valid_groups) >= 2
+    min_lead_syl = 2.0 if is_multi_paren else 3.0
+    if sl_a < min_lead_syl or sl_b < 2.0:
+        return None
+    if _line_script_kind(lead_txt) != _line_script_kind(cnt_txt):
+        return None
+
+    # Prefix token count before the first valid paren group anchors staggered mid-line / interleaved entry
+    before_first = txt[: valid_groups[0][0]].strip()
+    first_prefix_toks: Optional[int] = None
+    if is_multi_paren or bool(tail_seg):
+        first_prefix_toks = len(_tokenize_line_for_ctc(before_first)) if before_first else 0
+
+    is_short_bare = (not is_multi_paren) and (not bool(tail_seg)) and (sl_b < 4.0)
+    return lead_txt, cnt_txt, first_prefix_toks, is_multi_paren, is_short_bare
+
+
 def _expand_and_align_duet_counterpoint(
     lines: list[dict],
     audio_dur: float,
@@ -417,11 +509,14 @@ def _expand_and_align_duet_counterpoint(
                     i += 1
                     continue
 
-        # Pattern A: Single-line counterpoint ('Lead（Speaker2：Counter）', 'Lead / Counter', duet 'Lead (Counter)', or mid-line 'Prefix (Counter) Suffix')
+        # Pattern A: Single-line counterpoint ('Lead（Speaker2：Counter）', 'Lead / Counter', OR universal
+        # parenthetical layer decomposition covering single trailing, mid-line & multi-paren interleaved duets!)
         lead_a_txt = ""
         cnt_a_txt = ""
         infer_cnt_opp = False
         mid_anchor_prefix_toks: Optional[int] = None
+        is_multi_paren_a = False
+        is_short_bare_paren_a = False
         loc_pace_i = _local_solo_pace(i)
         m_inl = DUET_INLINE_COUNTERPOINT_RE.match(txt)
         if m_inl:
@@ -442,38 +537,10 @@ def _expand_and_align_duet_counterpoint(
                     lead_a_txt, cnt_a_txt = cand_l, cand_c
                     infer_cnt_opp = not bool(DUET_LEAD_SPEAKER_RE.match(cnt_a_txt))
             elif has_duet_context:
-                m_bp = DUET_BARE_PAREN_COUNTERPOINT_RE.match(txt)
-                if m_bp:
-                    cand_l, cand_c = m_bp.group(1).strip(), m_bp.group(2).strip()
-                    sl_a = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", cand_l))
-                    sl_b = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", cand_c))
-                    if (
-                        sl_a >= 4.0
-                        and sl_b >= 4.0
-                        and not VERSION_TAG_RE.search(cand_c)
-                        and not SECTION_HEADER_RE.match(cand_c)
-                        and _line_script_kind(cand_l) == _line_script_kind(cand_c)
-                    ):
-                        lead_a_txt, cnt_a_txt = cand_l, cand_c
-                        infer_cnt_opp = not bool(DUET_LEAD_SPEAKER_RE.match(cnt_a_txt))
-                else:
-                    m_mp = DUET_MIDLINE_PAREN_RE.match(txt)
-                    if m_mp:
-                        pre_m, mid_c, suf_m = m_mp.group(1).strip(), m_mp.group(2).strip(), m_mp.group(3).strip()
-                        cjk_join = bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff]$", pre_m) and re.search(r"^[\u4e00-\u9fff\u3040-\u30ff]", suf_m))
-                        cand_l = f"{pre_m}{suf_m}" if cjk_join else f"{pre_m} {suf_m}"
-                        sl_a = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", cand_l))
-                        sl_b = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", mid_c))
-                        if (
-                            sl_a >= 5.0
-                            and sl_b >= 2.0
-                            and not VERSION_TAG_RE.search(mid_c)
-                            and not SECTION_HEADER_RE.match(mid_c)
-                            and _line_script_kind(cand_l) == _line_script_kind(mid_c)
-                        ):
-                            lead_a_txt, cnt_a_txt = cand_l, mid_c
-                            infer_cnt_opp = not bool(DUET_LEAD_SPEAKER_RE.match(cnt_a_txt))
-                            mid_anchor_prefix_toks = len(_tokenize_line_for_ctc(pre_m))
+                dec_p = _decompose_bare_paren_counterpoint(txt, has_duet_context=has_duet_context)
+                if dec_p is not None:
+                    lead_a_txt, cnt_a_txt, mid_anchor_prefix_toks, is_multi_paren_a, is_short_bare_paren_a = dec_p
+                    infer_cnt_opp = not bool(DUET_LEAD_SPEAKER_RE.match(cnt_a_txt))
 
         # Pattern A2: Single-line un-parenthesized 2-speaker duet ('男：Lead 女：Counter', e.g. 《羅生門》)!
         # Automatically splits sequential call-and-response cleanly AND aligns overlapping counterpoint in 20ms Dual-Track!
@@ -493,12 +560,20 @@ def _expand_and_align_duet_counterpoint(
         if lead_a_txt and cnt_a_txt:
             syl_a = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", lead_a_txt))
             syl_b = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", cnt_a_txt))
-            if syl_a >= 3.0 and syl_b >= 2.0:
+            min_a_req = 2.0 if is_multi_paren_a else 3.0
+            if syl_a >= min_a_req and syl_b >= 2.0:
                 a_toks = _tokenize_line_for_ctc(lead_a_txt)
                 b_toks = _tokenize_line_for_ctc(cnt_a_txt)
                 base_ws = _sung_words_only(ln.get("words") or [])
                 is_sequential = False
-                if mid_anchor_prefix_toks is None and len(base_ws) == len(a_toks) + len(b_toks) and a_toks and b_toks:
+                if (
+                    mid_anchor_prefix_toks is None
+                    and not is_multi_paren_a
+                    and not is_short_bare_paren_a
+                    and len(base_ws) == len(a_toks) + len(b_toks)
+                    and a_toks
+                    and b_toks
+                ):
                     ba = [dict(w) for w in base_ws[: len(a_toks)]]
                     bb = [dict(w) for w in base_ws[len(a_toks) :]]
                     seq_gap = float(bb[0]["start"]) - float(ba[-1]["end"])
@@ -541,7 +616,14 @@ def _expand_and_align_duet_counterpoint(
                         norm_cb = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", cnt_a_txt))
                         is_tail_echo_a = len(norm_cb) >= 4 and len(norm_la) > len(norm_cb) and norm_la.endswith(norm_cb)
                         b_e = w_e
-                        if mid_anchor_prefix_toks is not None and n_a > 0:
+                        if is_multi_paren_a and n_a > 0:
+                            # Interleaved multi-paren ('避開 (願你改) 一個 (小小意外)'): anchor counter entry cleanly
+                            # around the first paren position while letting counter span through the full bar end!
+                            anc_first = max(0, min(n_a - 1, (mid_anchor_prefix_toks or 1) - 1))
+                            b_s = max(w_s, float(la_sung[anc_first]["start"]) - 0.10)
+                            if b_e - b_s < 0.45:
+                                b_s = max(w_s, float(la_sung[0]["start"]) - 0.05)
+                        elif mid_anchor_prefix_toks is not None and n_a > 0:
                             anc_lo = max(0, min(n_a - 1, mid_anchor_prefix_toks - max(1, n_b)))
                             anc_hi = max(anc_lo, min(n_a - 1, mid_anchor_prefix_toks + max(1, n_b)))
                             b_s = max(w_s, float(la_sung[anc_lo]["start"]) - 0.15)
@@ -558,34 +640,45 @@ def _expand_and_align_duet_counterpoint(
                         res_b = align_text_fn(cnt_a_txt, b_s, b_e, min(nxt_b, b_e))
                         if res_b is not None:
                             lb_sung = res_b[0]
-                            wa = _attach_ctc_speaker_anchors(lead_a_txt, la_sung, min_start=prev_end)
-                            la_start = round(wa[0]["start"], 2)
-                            la_end = round(min(nxt_b, max(la_start + 0.15, wa[-1]["end"])), 2)
-                            wb = _attach_ctc_speaker_anchors(cnt_a_txt, lb_sung, min_start=la_start)
-                            lb_start = round(max(la_start, wb[0]["start"]), 2)
-                            lb_end = round(min(nxt_b, max(lb_start + 0.15, wb[-1]["end"])), 2)
-                            la_obj = {
-                                "start": la_start,
-                                "end": la_end,
-                                "text": lead_a_txt,
-                                "words": wa,
-                                "duet_track": "lead",
-                            }
-                            lb_obj: dict = {
-                                "start": lb_start,
-                                "end": lb_end,
-                                "text": cnt_a_txt,
-                                "words": wb,
-                                "duet_track": "counter",
-                                "_from_paren_counter": True,
-                            }
-                            if infer_cnt_opp:
-                                lb_obj["_infer_opp_speaker"] = True
-                            final_lines.append(la_obj)
-                            final_lines.append(lb_obj)
-                            duet_pairs += 1
-                            i += 1
-                            continue
+                            gm_b_a = float(res_b[2]) if len(res_b) >= 3 else 0.15
+                            cr_b_a = sum(1 for w in lb_sung if (float(w["end"]) - float(w["start"])) <= 0.065)
+                            # Acoustic verification gate for short (2-3 syl) bare-paren & multi-paren splits:
+                            # prevents non-sung lyric annotations from becoming ghost counter tracks!
+                            bare_acoustic_ok = True
+                            if is_short_bare_paren_a:
+                                lb_span = (float(lb_sung[-1]["end"]) - float(lb_sung[0]["start"])) if lb_sung else 0.0
+                                bare_acoustic_ok = (gm_b_a >= 0.020) and (cr_b_a == 0) and (lb_span >= 0.28)
+                            elif is_multi_paren_a:
+                                bare_acoustic_ok = (gm_b_a >= 0.012)
+                            if bare_acoustic_ok:
+                                wa = _attach_ctc_speaker_anchors(lead_a_txt, la_sung, min_start=prev_end)
+                                la_start = round(wa[0]["start"], 2)
+                                la_end = round(min(nxt_b, max(la_start + 0.15, wa[-1]["end"])), 2)
+                                wb = _attach_ctc_speaker_anchors(cnt_a_txt, lb_sung, min_start=la_start)
+                                lb_start = round(max(la_start, wb[0]["start"]), 2)
+                                lb_end = round(min(nxt_b, max(lb_start + 0.15, wb[-1]["end"])), 2)
+                                la_obj = {
+                                    "start": la_start,
+                                    "end": la_end,
+                                    "text": lead_a_txt,
+                                    "words": wa,
+                                    "duet_track": "lead",
+                                }
+                                lb_obj: dict = {
+                                    "start": lb_start,
+                                    "end": lb_end,
+                                    "text": cnt_a_txt,
+                                    "words": wb,
+                                    "duet_track": "counter",
+                                    "_from_paren_counter": True,
+                                }
+                                if infer_cnt_opp:
+                                    lb_obj["_infer_opp_speaker"] = True
+                                final_lines.append(la_obj)
+                                final_lines.append(lb_obj)
+                                duet_pairs += 1
+                                i += 1
+                                continue
 
         # Pattern B: Adjacent 2-line counterpoint:
         #   - P1: Lead + '（Speaker2：Counter）'
@@ -914,11 +1007,117 @@ def _expand_and_align_duet_counterpoint(
                                 i += 2
                                 continue
 
+        # Pattern B3 (Cross-Sentence Early-Entry Overlap Rescue — Running Canon / Held-Tail Entry):
+        # When Singer B (`lines[i+1]`, OR the leading speaker chunk of an inline-switch line like
+        # '（男）昨日 （合）如何完美...') enters early during Singer A (`lines[i]`)'s held tail, 1D monotonicity
+        # squeezes Singer B into an unsingable 0.20s stub! When genuinely squeezed AND overlapping alignment
+        # achieves strictly superior acoustic phoneme likelihood (Bayes Factor verified), unlock cross-sentence
+        # overlap cleanly WITHOUT truncating Singer A!
+        if has_duet_context and i + 1 < n and not DUET_PAREN_SPEAKER_LINE_RE.match(txt):
+            nxt_ov = lines[i + 1]
+            nxt_ov_txt = (nxt_ov.get("text") or "").strip()
+            ws_ov_raw = _sung_words_only(nxt_ov.get("words") or [])
+            spk_ms_ov = _iter_duet_spk_matches(nxt_ov_txt)
+            # Support BOTH whole squeezed line AND squeezed leading chunk before an inline speaker switch
+            is_inline_ov = (
+                len(spk_ms_ov) >= 2
+                and spk_ms_ov[0][0] == 0
+                and spk_ms_ov[1][0] > spk_ms_ov[0][1]
+            )
+            c1_txt = nxt_ov_txt[: spk_ms_ov[1][0]].strip() if is_inline_ov else nxt_ov_txt
+            c2_txt = nxt_ov_txt[spk_ms_ov[1][0] :].strip() if is_inline_ov else ""
+            n_tok_c1 = len(_tokenize_line_for_ctc(c1_txt)) if is_inline_ov else len(ws_ov_raw)
+            if is_inline_ov and (n_tok_c1 <= 0 or n_tok_c1 >= len(ws_ov_raw)):
+                is_inline_ov = False
+                c1_txt = nxt_ov_txt
+                c2_txt = ""
+            c1_ws = ws_ov_raw[:n_tok_c1] if is_inline_ov else ws_ov_raw
+            c2_ws = ws_ov_raw[n_tok_c1:] if is_inline_ov else []
+
+            m_ov_sp = DUET_LEAD_SPEAKER_RE.match(c1_txt)
+            ov_sp = _norm_speaker_key(m_ov_sp.group(1)) if m_ov_sp else ""
+            # Track the speaker AT THE TAIL of `lines[i]` (handles inline-switch lines like '（男）歲 （女）最愛什麼都會累'!)
+            cur_spk_ms = _iter_duet_spk_matches(txt)
+            tail_sp_cur = _norm_speaker_key(cur_spk_ms[-1][2]) if cur_spk_ms else cur_speaker
+            diff_spk_ok = (not ov_sp) or (not tail_sp_cur) or (ov_sp != tail_sp_cur)
+            syl_ov = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", c1_txt))
+            c1_s = float(c1_ws[0]["start"]) if c1_ws else float(nxt_ov["start"])
+            c1_e = float(c1_ws[-1]["end"]) if c1_ws else float(nxt_ov["end"])
+            dur_ov = max(0.05, c1_e - c1_s)
+            gap_ov = c1_s - float(ln["end"])
+            cr_ov_raw = sum(1 for w in c1_ws if (float(w["end"]) - float(w["start"])) <= 0.065)
+            is_squeezed_entry = (
+                diff_spk_ok
+                and syl_ov >= 2.0
+                and gap_ov <= 0.22
+                and (float(ln["end"]) - float(ln["start"])) >= 0.85
+                and (
+                    dur_ov < max(0.42, syl_ov * min(0.16, loc_pace_i * 0.50))
+                    or (cr_ov_raw >= 1 and dur_ov < 0.65)
+                )
+            )
+            if is_squeezed_entry:
+                if is_inline_ov and c2_ws:
+                    ov_hi = min(float(c2_ws[0]["start"]) + 0.04, float(nxt_ov["end"]))
+                else:
+                    nxt2_bound = float(lines[i + 2]["start"]) if (i + 2 < n) else audio_dur
+                    ov_hi = min(nxt2_bound, max(float(nxt_ov["end"]) + 0.08, nxt2_bound))
+                ov_lo = max(
+                    float(ln["start"]) + 0.35,
+                    float(ln["end"]) - min(2.40, max(0.95, syl_ov * loc_pace_i * 1.35)),
+                )
+                if ov_hi - ov_lo >= max(0.55, dur_ov * 1.50):
+                    seq_lo = max(float(ln["end"]) - 0.04, c1_s - 0.04)
+                    res_ov_seq = (
+                        align_text_fn(c1_txt, seq_lo, ov_hi, ov_hi)
+                        if (ov_hi - seq_lo) >= 0.18
+                        else None
+                    )
+                    res_ov_sim = align_text_fn(c1_txt, ov_lo, ov_hi, ov_hi)
+                    if res_ov_sim is not None and res_ov_sim[0]:
+                        ws_sim = res_ov_sim[0]
+                        gm_sim = float(res_ov_sim[2]) if len(res_ov_sim) >= 3 else 0.15
+                        gm_seq = float(res_ov_seq[2]) if (res_ov_seq is not None and len(res_ov_seq) >= 3) else 0.01
+                        cr_sim = sum(1 for w in ws_sim if (float(w["end"]) - float(w["start"])) <= 0.065)
+                        new_s = round(max(float(ln["start"]) + 0.25, float(ws_sim[0]["start"])), 2)
+                        new_e = round(min(ov_hi, max(new_s + 0.15, float(ws_sim[-1]["end"]))), 2)
+                        ov_gain_ok = (
+                            new_s <= float(ln["end"]) - 0.18
+                            and (new_e - new_s) >= max(0.42, dur_ov * 1.55)
+                            and cr_sim <= cr_ov_raw
+                            and (
+                                gm_sim >= max(0.025, gm_seq * 1.45)
+                                or (dur_ov <= 0.28 and gm_sim >= 0.020 and cr_sim == 0)
+                            )
+                        )
+                        if ov_gain_ok:
+                            wb_ov = _attach_ctc_speaker_anchors(c1_txt, ws_sim, min_start=new_s)
+                            c1_obj = {
+                                "start": round(float(wb_ov[0]["start"]), 2),
+                                "end": round(min(ov_hi, max(float(wb_ov[0]["start"]) + 0.15, float(wb_ov[-1]["end"]))), 2),
+                                "text": c1_txt,
+                                "words": wb_ov,
+                                "_allow_overlap_prev": True,
+                            }
+                            if is_inline_ov and c2_txt and c2_ws:
+                                wb_c2 = _attach_ctc_speaker_anchors(c2_txt, c2_ws, min_start=c1_obj["end"])
+                                c2_obj = {
+                                    "start": round(float(wb_c2[0]["start"]), 2),
+                                    "end": round(max(float(wb_c2[0]["start"]) + 0.15, float(wb_c2[-1]["end"])), 2),
+                                    "text": c2_txt,
+                                    "words": wb_c2,
+                                }
+                                lines[i + 1 : i + 2] = [c1_obj, c2_obj]
+                                n = len(lines)
+                            else:
+                                lines[i + 1] = {**nxt_ov, **c1_obj}
+
         # Normal solo / non-counterpoint line: attach speaker visual-width anchors cleanly!
         ws_att = _attach_ctc_speaker_anchors(txt, list(ln.get("words") or []), min_start=prev_end)
         if ws_att:
             ln["words"] = ws_att
-            ln["start"] = round(min(float(ln["start"]), float(ws_att[0]["start"])), 2)
+            if not ln.get("_allow_overlap_prev"):
+                ln["start"] = round(min(float(ln["start"]), float(ws_att[0]["start"])), 2)
         final_lines.append(ln)
         i += 1
 
@@ -1178,7 +1377,7 @@ def _normalize_duet_speakers_and_clean_text(
             is_paren_cnt = bool(ln.get("duet_track") == "counter" and ln.get("_from_paren_counter", True))
             if (exp_role or ln.get("_infer_opp_of_next")) and not is_paren_cnt and eff_role:
                 cur_speaker = eff_role
-            new_ln = {k: v for k, v in ln.items() if not str(k).startswith("_")}
+            new_ln = {k: v for k, v in ln.items() if (not str(k).startswith("_")) or k == "_allow_overlap_prev"}
             new_ln["text"] = clean_body
             if sung_ws:
                 new_ln["words"] = sung_ws

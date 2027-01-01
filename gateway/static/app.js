@@ -610,6 +610,7 @@
     rmLyricsPollTimer: null,
     rmWfNodes: [],
     rmWfActiveIdx: -1,
+    rmWfCounterIdx: -1,
     rmWfNextIdx: -1,
     rmWfManualUntil: 0,
   };
@@ -1659,6 +1660,7 @@
   function clearGuestFollowLyrics(emptyMsg = "載入歌詞中...") {
     stage.rmWfNodes = [];
     stage.rmWfActiveIdx = -1;
+    stage.rmWfCounterIdx = -1;
     stage.rmWfNextIdx = -1;
     const wfList = $("rm-wf-list");
     if (wfList) {
@@ -1689,7 +1691,7 @@
       if (!txt) continue;
       const spk = line.speaker || "male";
       const row = el("div", {
-        className: `rm-wf-line spk-${spk}`,
+        className: `rm-wf-line spk-${spk}${line.duet_track === "counter" ? " is-counter" : ""}`,
         textContent: txt,
         onClick: () => {
           const off = Number(room.snapshot?.player?.lyrics_offset || 0);
@@ -1703,6 +1705,7 @@
     wfList.appendChild(frag);
     stage.rmWfNodes = nodes;
     stage.rmWfActiveIdx = -2;
+    stage.rmWfCounterIdx = -1;
   }
 
   async function syncGuestFollowLyrics(videoId) {
@@ -1757,41 +1760,81 @@
     }
   }
 
+  function resolveActiveLyricState(lines, lt) {
+    if (!lines || lines.length === 0) {
+      return { activeIdx: -1, counterIdx: -1, nextIdx: -1, focusIdx: 0, isPair: false };
+    }
+    const s0 = Number(lines[0].start || 0);
+    if (lt < s0 - 0.15) {
+      return { activeIdx: -1, counterIdx: -1, nextIdx: 0, focusIdx: 0, isPair: false };
+    }
+    let idx = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (lt >= Number(lines[i].start || 0) - 0.15) idx = i;
+      else break;
+    }
+    const cur = lines[idx];
+    const nxt = idx + 1 < lines.length ? lines[idx + 1] : null;
+    const prev = idx > 0 ? lines[idx - 1] : null;
+    const curEnd = Number(cur.end || cur.start || 0);
+
+    if (cur.duet_track === "lead" && nxt && nxt.duet_track === "counter") {
+      const pairEnd = Math.max(curEnd, Number(nxt.end || 0));
+      const afterPair = idx + 2 < lines.length ? lines[idx + 2] : null;
+      if (afterPair && (Number(afterPair.start || 0) - pairEnd > 6.5) && lt > pairEnd + 1.5) {
+        return { activeIdx: -1, counterIdx: -1, nextIdx: idx + 2, focusIdx: lt >= Number(afterPair.start || 0) - 4.0 ? idx + 2 : idx, isPair: false };
+      }
+      return { activeIdx: idx, counterIdx: idx + 1, nextIdx: idx + 2 < lines.length ? idx + 2 : -1, focusIdx: idx, isPair: true };
+    }
+    if (cur.duet_track === "counter" && prev && prev.duet_track === "lead") {
+      const pairEnd = Math.max(curEnd, Number(prev.end || 0));
+      if (nxt && (Number(nxt.start || 0) - pairEnd > 6.5) && lt > pairEnd + 1.5) {
+        return { activeIdx: -1, counterIdx: -1, nextIdx: idx + 1, focusIdx: lt >= Number(nxt.start || 0) - 4.0 ? idx + 1 : idx - 1, isPair: false };
+      }
+      return { activeIdx: idx - 1, counterIdx: idx, nextIdx: idx + 1 < lines.length ? idx + 1 : -1, focusIdx: idx - 1, isPair: true };
+    }
+    // Cross-sentence natural vocal overlap (e.g. Singer B enters on Singer A's held tail):
+    // Keep BOTH lines active simultaneously until Singer A finishes so neither singer loses lyrics!
+    const prevEnd = prev ? Number(prev.end || 0) : -1;
+    const curStart = Number(cur.start || 0);
+    if (prev && prevEnd > curStart + 0.10 && lt <= prevEnd + 0.08) {
+      return { activeIdx: idx - 1, counterIdx: idx, nextIdx: idx + 1 < lines.length ? idx + 1 : -1, focusIdx: idx, isPair: false };
+    }
+    const inLongInterlude = Boolean(nxt && (Number(nxt.start || 0) - curEnd > 6.5) && lt > curEnd + 1.5);
+    if (inLongInterlude) {
+      return { activeIdx: -1, counterIdx: -1, nextIdx: idx + 1, focusIdx: lt >= Number(nxt.start || 0) - 4.0 ? idx + 1 : idx, isPair: false };
+    }
+    if (lt > curEnd + 2.5 && !nxt) {
+      return { activeIdx: -1, counterIdx: -1, nextIdx: -1, focusIdx: idx, isPair: false };
+    }
+    return { activeIdx: idx, counterIdx: -1, nextIdx: idx + 1 < lines.length ? idx + 1 : -1, focusIdx: idx, isPair: false };
+  }
+
   function renderGuestLyricsFrame(lt) {
     const nodes = stage.rmWfNodes;
     if (!nodes || nodes.length === 0 || !stage.rmFollowOpen) return;
-    let activeIdx = -1;
-    let nextIdx = -1;
-    if (lt < Number(nodes[0].line.start || 0) - 0.15) {
-      nextIdx = 0;
-    } else {
-      let idx = 0;
-      for (let i = 0; i < nodes.length; i++) {
-        if (lt >= Number(nodes[i].line.start || 0) - 0.15) idx = i;
-        else break;
-      }
-      activeIdx = idx;
-      nextIdx = idx + 1 < nodes.length ? idx + 1 : -1;
-    }
-    if (activeIdx !== stage.rmWfActiveIdx || nextIdx !== stage.rmWfNextIdx) {
+    const rmLines = nodes.map((n) => n.line);
+    const { activeIdx, counterIdx, nextIdx, focusIdx } = resolveActiveLyricState(rmLines, lt);
+    if (activeIdx !== stage.rmWfActiveIdx || counterIdx !== stage.rmWfCounterIdx || nextIdx !== stage.rmWfNextIdx) {
       const wasInit = stage.rmWfActiveIdx === -2;
       stage.rmWfActiveIdx = activeIdx;
+      stage.rmWfCounterIdx = counterIdx;
       stage.rmWfNextIdx = nextIdx;
       for (let i = 0; i < nodes.length; i++) {
         const n = nodes[i];
         let want = "";
-        if (i === activeIdx) want = "is-active";
+        if (i === activeIdx || i === counterIdx) want = "is-active";
         else if (i === nextIdx) want = "is-next";
-        else if ((activeIdx >= 0 && i < activeIdx) || (activeIdx < 0 && nextIdx > 0 && i < nextIdx)) want = "is-past";
+        else if ((activeIdx >= 0 && i < activeIdx) || (activeIdx < 0 && nextIdx > 0 && i < nextIdx) || (activeIdx < 0 && nextIdx < 0)) want = "is-past";
         if (n.cls !== want) {
           n.el.classList.remove("is-active", "is-next", "is-past");
           if (want) n.el.classList.add(want);
           n.cls = want;
         }
       }
-      const focusIdx = activeIdx >= 0 ? activeIdx : Math.max(0, nextIdx);
+      const scrollIdx = focusIdx >= 0 ? focusIdx : Math.max(0, nextIdx);
       const box = $("rm-lyrics-box");
-      const targetEl = nodes[focusIdx] && nodes[focusIdx].el;
+      const targetEl = nodes[scrollIdx] && nodes[scrollIdx].el;
       if (box && !box.hidden && targetEl && box.clientHeight >= 40 && (wasInit || performance.now() >= stage.rmWfManualUntil)) {
         const rawTop = targetEl.offsetTop - box.clientHeight * 0.36 + targetEl.offsetHeight * 0.5;
         const clamped = Math.max(0, Math.min(Math.max(0, box.scrollHeight - box.clientHeight), rawTop));
@@ -2965,49 +3008,7 @@
     const lines = stage.lyrics;
     if (!nodes || nodes.length === 0 || nodes.length !== lines.length) return;
 
-    let activeIdx = -1;
-    let counterIdx = -1;
-    let nextIdx = -1;
-    let focusIdx = 0;
-
-    if (lt < lines[0].start - 0.15) {
-      // Pre-intro: highlight line 0 as ready/next at top sweet spot
-      nextIdx = 0;
-      focusIdx = 0;
-    } else {
-      let idx = 0;
-      for (let i = 0; i < lines.length; i++) {
-        if (lt >= lines[i].start - 0.15) idx = i;
-        else break;
-      }
-      const cur = lines[idx];
-      const nxt = idx + 1 < lines.length ? lines[idx + 1] : null;
-      const inLongInterlude = nxt && (nxt.start - cur.end > 6.5) && lt > cur.end + 1.5;
-
-      if (inLongInterlude) {
-        activeIdx = -1;
-        nextIdx = idx + 1;
-        focusIdx = lt >= nxt.start - 4.0 ? (idx + 1) : idx;
-      } else if (cur.duet_track === "lead" && nxt && nxt.duet_track === "counter") {
-        activeIdx = idx;
-        counterIdx = idx + 1;
-        nextIdx = idx + 2 < lines.length ? idx + 2 : -1;
-        focusIdx = idx;
-      } else if (cur.duet_track === "counter" && idx > 0 && lines[idx - 1].duet_track === "lead") {
-        activeIdx = idx - 1;
-        counterIdx = idx;
-        nextIdx = idx + 1 < lines.length ? idx + 1 : -1;
-        focusIdx = idx - 1;
-      } else if (lt > cur.end + 2.5 && !nxt) {
-        // Outro after final line
-        activeIdx = -1;
-        focusIdx = idx;
-      } else {
-        activeIdx = idx;
-        nextIdx = idx + 1 < lines.length ? idx + 1 : -1;
-        focusIdx = idx;
-      }
-    }
+    const { activeIdx, counterIdx, nextIdx, focusIdx } = resolveActiveLyricState(lines, lt);
 
     const stateChanged = (
       activeIdx !== stage.wfActiveIdx ||
@@ -3105,26 +3106,35 @@
           // Cleanly blank lyric stage during long intro (>5s before first line), outro (>3s after last line),
           // or long silent interludes (>6.5s gap between adjacent lines)!
           if (lt >= firstLine.start - 5.0 && lt <= lastLine.end + 3.0) {
-            let idx = 0;
-            for (let i = 0; i < lines.length; i++) {
-              if (lt >= lines[i].start - 0.15) idx = i;
-              else break;
-            }
-            const cur = lines[idx];
-            const nxt = idx + 1 < lines.length ? lines[idx + 1] : null;
-            const inLongInterlude = nxt && (nxt.start - cur.end > 6.5) && lt > cur.end + 1.5 && lt < nxt.start - 4.5;
-            if (!inLongInterlude) {
-              if (cur.duet_track === "lead" && nxt && nxt.duet_track === "counter") {
-                topIdx = idx;
-                botIdx = idx + 1;
-              } else if (cur.duet_track === "counter" && idx > 0 && lines[idx - 1].duet_track === "lead") {
-                topIdx = idx - 1;
-                botIdx = idx;
+            const stTv = resolveActiveLyricState(lines, lt);
+            if (stTv.activeIdx >= 0 && stTv.counterIdx >= 0) {
+              // Dual-track simultaneous pair OR cross-sentence natural overlap:
+              // preserve slot parity (even=top, odd=bottom) on cross-sentence overlap to avoid mid-line jumps!
+              if (stTv.isPair) {
+                topIdx = stTv.activeIdx;
+                botIdx = stTv.counterIdx;
               } else {
-                const even = (idx % 2 === 0);
-                const nextPreviewOk = nxt && (nxt.start - cur.end <= 6.5 || lt >= nxt.start - 4.5);
-                topIdx = even ? idx : (nextPreviewOk ? idx + 1 : -1);
-                botIdx = even ? (nextPreviewOk ? idx + 1 : -1) : idx;
+                const evenA = (stTv.activeIdx % 2 === 0);
+                topIdx = evenA ? stTv.activeIdx : stTv.counterIdx;
+                botIdx = evenA ? stTv.counterIdx : stTv.activeIdx;
+              }
+            } else if (stTv.activeIdx >= 0) {
+              const idx = stTv.activeIdx;
+              const cur = lines[idx];
+              const nxt = idx + 1 < lines.length ? lines[idx + 1] : null;
+              const even = (idx % 2 === 0);
+              const nextPreviewOk = nxt && (nxt.start - cur.end <= 6.5 || lt >= nxt.start - 4.5);
+              topIdx = even ? idx : (nextPreviewOk ? idx + 1 : -1);
+              botIdx = even ? (nextPreviewOk ? idx + 1 : -1) : idx;
+            } else if (stTv.nextIdx >= 0) {
+              const nIdx = stTv.nextIdx;
+              const nLine = lines[nIdx];
+              if (lt >= Number(nLine.start || 0) - 4.5) {
+                const evenN = (nIdx % 2 === 0);
+                const n2 = nIdx + 1 < lines.length ? lines[nIdx + 1] : null;
+                const n2Ok = n2 && (Number(n2.start || 0) - Number(nLine.end || 0) <= 6.5);
+                topIdx = evenN ? nIdx : (n2Ok ? nIdx + 1 : -1);
+                botIdx = evenN ? (n2Ok ? nIdx + 1 : -1) : nIdx;
               }
             }
           }
