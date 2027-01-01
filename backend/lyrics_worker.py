@@ -3806,6 +3806,7 @@ def _download_json3_subtitles(json3_url: str, chosen_lang: str) -> Optional[list
                             })
                         continue
             raw_joined = " ".join(sub_lines)
+            has_music_note = bool(re.search(r"[♪♫♬♩🎵🎶]", raw_joined))
             text = re.sub(r"\s+", " ", raw_joined.replace("\n", " ")).strip()
             text = _clean_inline_lyric_markup(text, strip_unmatched=True)
             if (
@@ -3822,18 +3823,29 @@ def _download_json3_subtitles(json3_url: str, chosen_lang: str) -> Optional[list
                 "end": end_s,
                 "text": to_hk_traditional(text) if is_zh else text,
                 "words": [],
+                "_has_music_note": has_music_note,
             })
         lines.sort(key=lambda x: x["start"])
+        # Musical-Caption Track Contract: when YouTube CC systematically marks sung lyrics with ♪/♫
+        # (>=8 lines and >=55% of cues carry music notes), strip non-♪ spoken movie dialogue / skits
+        # (e.g. Disney/MV dialogue 'Do you trust me?' / 'Yes.' before the song starts!).
+        n_music_marked = sum(1 for ln in lines if ln.get("_has_music_note"))
+        if n_music_marked >= 8 and (n_music_marked / max(1, len(lines))) >= 0.55:
+            lines = [ln for ln in lines if ln.get("_has_music_note")]
+        for ln in lines:
+            ln.pop("_has_music_note", None)
         # Edge credit-block closure BEFORE per-line CREDIT_LINE_RE filtering (catches unseen edge roles!)
         lines = _drop_edge_credit_blocks(lines, lambda x: x["text"])
         lines = [ln for ln in lines if not CREDIT_LINE_RE.match(ln["text"])]
-        # Deduplicate separate same-timestamp JSON3 translation events (<0.15s apart with different scripts)
-        # while preserving same-script overlapping duet lines!
+        # Group same-timestamp JSON3 events (<0.25s apart):
+        # - Different scripts -> deduplicate bilingual translation track (keep preferred script)
+        # - Same script -> genuine simultaneous duet counterpoint! Project into 1D Lead + `_simul_counters`
+        #   with FULL shared duration instead of truncating Lead to 0.35s and doubling CTC syllables!
         deduped: list[dict] = []
         i_ev = 0
         while i_ev < len(lines):
             j_ev = i_ev + 1
-            while j_ev < len(lines) and abs(lines[j_ev]["start"] - lines[i_ev]["start"]) < 0.15:
+            while j_ev < len(lines) and abs(lines[j_ev]["start"] - lines[i_ev]["start"]) < 0.25:
                 j_ev += 1
             grp = lines[i_ev:j_ev]
             if len(grp) >= 2 and len({_line_script_kind(g["text"]) for g in grp}) >= 2:
@@ -3845,11 +3857,17 @@ def _download_json3_subtitles(json3_url: str, chosen_lang: str) -> Optional[list
                     is_zh=is_zh,
                 )
                 deduped.append(grp[pick_i])
+            elif len(grp) >= 2:
+                lead_g = dict(grp[0])
+                lead_g["end"] = round(max(float(g["end"]) for g in grp), 2)
+                lead_g["_simul_counters"] = [str(g["text"]).strip() for g in grp[1:] if str(g["text"]).strip()]
+                lead_g["_from_simul_timestamp"] = True
+                deduped.append(lead_g)
             else:
                 deduped.extend(grp)
             i_ev = j_ev
         lines = deduped
-        # Clamp overlapping dDurationMs spans cleanly
+        # Clamp overlapping dDurationMs spans cleanly (safe now that simultaneous same-timestamp pairs are projected!)
         for i in range(len(lines) - 1):
             if lines[i]["end"] > lines[i + 1]["start"]:
                 lines[i]["end"] = round(max(lines[i]["start"] + 0.35, lines[i + 1]["start"]), 2)
@@ -8479,6 +8497,7 @@ def _rescue_drifted_repeated_choruses(
                 else:
                     pws = _even_words_for_line(tgt_sub[m]["text"], ls, le)
                 proj_lines.append({
+                    **tgt_sub[m],
                     "start": round(ls, 2),
                     "end": round(le, 2),
                     "text": tgt_sub[m]["text"],
@@ -9337,6 +9356,7 @@ def refine_lines_with_ctc(
                 return None
             return (
                 {
+                    **ln_obj,
                     "start": round(lws[0]["start"], 2),
                     "end": round(max(lws[0]["start"] + 0.15, lws[-1]["end"]), 2),
                     "text": ln_obj.get("text", ""),

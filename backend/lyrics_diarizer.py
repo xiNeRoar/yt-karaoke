@@ -74,6 +74,48 @@ def _estimate_segment_pitch_hz(audio_16k: np.ndarray, start_s: float, end_s: flo
     return float(np.median(f0s))
 
 
+def _estimate_segment_aperiodicity(audio_16k: np.ndarray, start_s: float, end_s: float) -> Optional[float]:
+    """Median YIN CMNDF minimum (85-550 Hz) — First-Principles Monophonic vs Polyphonic Periodicity Index:
+    - Single solo human voice (even high-belt tenor or soaring soprano!) produces a cleanly periodic waveform
+      with ultra-low CMNDF minimum (~0.01..0.08).
+    - Two simultaneous singers (unison/harmony 'all') physically destroy single-periodicity via superposed
+      vocal tracts & micro-vibrato, raising CMNDF minimum 3x-8x (~0.14..0.30).
+    Returns None for constant/silent/synthetic buffers.
+    """
+    if audio_16k is None or len(audio_16k) < 1600:
+        return None
+    i0 = max(0, int(round(start_s * 16000)))
+    i1 = min(len(audio_16k), int(round(end_s * 16000)))
+    seg = audio_16k[i0:i1]
+    win, hop, tau_min, tau_max = 640, 320, 29, 188
+    if len(seg) < win + tau_max:
+        return None
+    if float(np.std(seg)) < 1e-4:
+        return None
+    n_fft = 2048
+    taus = np.arange(1, tau_max + 1, dtype=np.float64)
+    mins: list[float] = []
+    for pos in range(0, len(seg) - win - tau_max + 1, hop):
+        x = seg[pos : pos + win].astype(np.float64)
+        if float(np.sqrt(np.mean(x * x) + 1e-12)) < 0.015:
+            continue
+        w_ext = seg[pos : pos + win + tau_max].astype(np.float64)
+        csum = np.concatenate(([0.0], np.cumsum(w_ext * w_ext)))
+        e0 = csum[win] - csum[0]
+        e_tau = csum[win : win + tau_max + 1] - csum[0 : tau_max + 1]
+        conv = np.fft.irfft(
+            np.fft.rfft(x[::-1], n=n_fft) * np.fft.rfft(w_ext, n=n_fft), n=n_fft
+        )[win - 1 : win - 1 + tau_max + 1]
+        d = np.maximum(0.0, e0 + e_tau - 2.0 * conv)
+        running = np.cumsum(d[1:])
+        cmndf = np.ones(tau_max + 1, dtype=np.float64)
+        cmndf[1:] = np.where(running > 1e-12, d[1:] * taus / running, 1.0)
+        mins.append(float(np.min(cmndf[tau_min : tau_max + 1])))
+    if len(mins) < 4:
+        return None
+    return float(np.median(mins))
+
+
 def _estimate_segment_chest_ratio(audio_16k: np.ndarray, start_s: float, end_s: float) -> Optional[float]:
     """Fraction of vocal spectral energy in the adult male chest-fundamental band (80–235 Hz vs 80–4000 Hz)."""
     if audio_16k is None or len(audio_16k) < 2048:
@@ -444,7 +486,7 @@ def _infer_untagged_duet_speakers_with_campplus(
     if sess_tuple is None:
         return None
 
-    items: list[tuple[int, np.ndarray, Optional[float], Optional[float], float, float, float]] = []
+    items: list[tuple[int, np.ndarray, Optional[float], Optional[float], float, float, float, Optional[float]]] = []
     for idx, ln in enumerate(lines):
         if ln.get("duet_track") == "counter":
             continue
@@ -454,11 +496,12 @@ def _infer_untagged_duet_speakers_with_campplus(
             continue
         f0 = _estimate_segment_pitch_hz(audio_16k, s_t, e_t)
         ch = _estimate_segment_chest_ratio(audio_16k, s_t, e_t)
+        ap = _estimate_segment_aperiodicity(audio_16k, s_t, e_t)
         seg = audio_16k[max(0, int(round(s_t * 16000))) : min(len(audio_16k), int(round(e_t * 16000)))]
         rms_db = float(20.0 * np.log10(np.sqrt(np.mean(seg * seg) + 1e-12) + 1e-9)) if len(seg) > 0 else -60.0
         n_syl = max(1.0, estimate_syllable_units(ln.get("text", "")))
         dps = max(0.05, (e_t - s_t) / n_syl)
-        items.append((idx, emb, f0, ch, rms_db, 0.5 * (s_t + e_t), dps))
+        items.append((idx, emb, f0, ch, rms_db, 0.5 * (s_t + e_t), dps, ap))
 
     if len(items) < 8:
         return None
@@ -600,11 +643,24 @@ def _infer_untagged_duet_speakers_with_campplus(
     w_t = min(0.40, 0.28 + 0.18 * max(0.0, c_pure - 0.28))
     u_t = 0.22 + 0.12 * max(0.0, c_pure - 0.28)
 
+    # Song-adaptive Monophonic Periodicity Baseline from pure-solo extremal tails:
+    # A clean monophonic solo high-note belt (e.g. male tenor chorus at 220-285 Hz) can pull CAM++ toward
+    # the midpoint (pf ~ 0.50), but its waveform remains strictly single-periodic (`ap <= ~0.095`), whereas
+    # genuine simultaneous unison/harmony ('all') physically destroys single-periodicity (`ap >= ~0.14..0.30`)!
+    ap_m_vals = [items[k][7] for k in tail_male if items[k][7] is not None]
+    ap_f_vals = [items[k][7] for k in tail_female if items[k][7] is not None]
+    base_solo_ap = (
+        max(float(np.median(ap_m_vals)), float(np.median(ap_f_vals)))
+        if (ap_m_vals and ap_f_vals)
+        else None
+    )
+    mono_ap_ceil = min(0.115, max(0.085, base_solo_ap * 1.45)) if base_solo_ap is not None else None
+
     # True 3-State Gap-Aware Viterbi HMM ({0: male, 1: female, 2: all}) in barycentric oblique simplex space
     obs_by_idx: dict[int, tuple[float, float, float]] = {}
     sigma_p = 0.14
     inv_2var = 1.0 / (2.0 * sigma_p * sigma_p)
-    for k, (line_idx, _, _, _, _, _, _) in enumerate(items):
+    for k, (line_idx, _, _, _, _, _, _, ap_k) in enumerate(items):
         xm, xf = float(u_m[k]), float(u_f[k])
         pf = xf / (xm + xf + 1e-6)  # 0.0 = pure male, 1.0 = pure female
         dm = max(0.0, pf - 0.10)
@@ -616,6 +672,9 @@ def _infer_untagged_duet_speakers_with_campplus(
         ll_a = -((da_p * da_p + da_u * da_u) * inv_2var) - 0.65
         if lines[line_idx].get("duet_track"):
             ll_a -= 50.0
+        elif mono_ap_ceil is not None and ap_k is not None and ap_k <= mono_ap_ceil:
+            # Monophonic Periodicity Exclusion: physically single-voiced phrase CANNOT be 'all' (Yellow)!
+            ll_a -= 8.0
         obs_by_idx[line_idx] = (ll_m, ll_f, ll_a)
 
     seq_idxs = [idx for idx, ln in enumerate(lines) if ln.get("duet_track") != "counter"]

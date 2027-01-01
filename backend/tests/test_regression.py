@@ -7174,7 +7174,121 @@ def test_universal_duet_counterpoint_overlap_and_cross_sex_invariants() -> None:
     assert b_js == g_js, "backend/static/app.js and gateway/static/app.js drifted out of sync!"
     assert "function resolveActiveLyricState(" in b_js and "stage.rmWfCounterIdx" in b_js
     assert "if (i === activeIdx || i === counterIdx) want = \"is-active\";" in b_js
-    print("[PASS] Universal duet counterpoint, cross-sentence overlap, cross-sex register & frontend dual-track invariants")
+
+    # 5) Musical-Caption ♪ Dialogue Filter, [Speaker] ♪ Markup Strip, Same-Timestamp Duet Projection & Monophonic All-Guard
+    import lyrics_text as lt
+    assert lt._clean_inline_lyric_markup("[Aladdin] ♪ Now I'm in a whole new world ♪") == "Now I'm in a whole new world"
+    assert lt._clean_inline_lyric_markup("[together] ♪ Feeling ♪") == "Feeling"
+    assert lt._clean_inline_lyric_markup("[Jasmine] ♪ Soaring, tumbling ♪") == "Soaring, tumbling"
+
+    # Mock YouTube JSON3 response with spoken movie intro (no ♪) + sung ♪ lyrics + same-timestamp simultaneous duet pair
+    fake_json3 = {
+        "events": [
+            {"tStartMs": 9330, "dDurationMs": 1830, "segs": [{"utf8": "What?"}]},
+            {"tStartMs": 17000, "dDurationMs": 1000, "segs": [{"utf8": "Do you trust me?"}]},
+            {"tStartMs": 27530, "dDurationMs": 1000, "segs": [{"utf8": "Yes."}]},
+            {"tStartMs": 43170, "dDurationMs": 4430, "segs": [{"utf8": "♪ I can show you the world ♪"}]},
+            {"tStartMs": 47630, "dDurationMs": 3930, "segs": [{"utf8": "♪ Shining, shimmering, splendid ♪"}]},
+            {"tStartMs": 51600, "dDurationMs": 2100, "segs": [{"utf8": "♪ Tell me, princess ♪"}]},
+            {"tStartMs": 53730, "dDurationMs": 4870, "segs": [{"utf8": "♪ Now when did you last let your heart decide? ♪"}]},
+            {"tStartMs": 60130, "dDurationMs": 3930, "segs": [{"utf8": "♪ I can open your eyes ♪"}]},
+            {"tStartMs": 64100, "dDurationMs": 4070, "segs": [{"utf8": "♪ Take you wonder by wonder ♪"}]},
+            {"tStartMs": 68200, "dDurationMs": 3030, "segs": [{"utf8": "♪ Over, sideways and under ♪"}]},
+            {"tStartMs": 71270, "dDurationMs": 3830, "segs": [{"utf8": "♪ On a magic carpet ride ♪"}]},
+            {"tStartMs": 126100, "dDurationMs": 3900, "segs": [{"utf8": "♪ A whole new world ♪"}]},
+            {"tStartMs": 126100, "dDurationMs": 3900, "segs": [{"utf8": "♪ Don't you dare close your eyes ♪"}]},
+        ]
+    }
+    orig_httpx_get = lw.httpx.get
+    try:
+        class _FakeResp:
+            status_code = 200
+            def json(self):
+                return fake_json3
+        lw.httpx.get = lambda *_a, **_kw: _FakeResp()
+        parsed_j3 = lw._download_json3_subtitles("https://www.youtube.com/api/timedtext?v=test", "en")
+    finally:
+        lw.httpx.get = orig_httpx_get
+    assert parsed_j3 is not None and len(parsed_j3) == 9, f"Expected 9 sung lines (spoken dialogue dropped + duet projected): {parsed_j3}"
+    assert parsed_j3[0]["text"] == "I can show you the world", f"Spoken dialogue leaked at head: {parsed_j3[0]}"
+    last_j3 = parsed_j3[-1]
+    assert last_j3["text"] == "A whole new world" and (last_j3["end"] - last_j3["start"]) >= 3.5, f"Lead truncated to 0.35s: {last_j3}"
+    assert last_j3.get("_simul_counters") == ["Don't you dare close your eyes"] and last_j3.get("_from_simul_timestamp") is True
+    # Zero-Dropped-Counter Invariant: even when loud lead masks counter phonemes (align_text_fn returns None),
+    # a human-annotated `_from_simul_timestamp` counter MUST still emit as `duet_track='counter'`!
+    zdc_in = [{
+        "start": 127.22, "end": 131.56, "text": "A hundred thousand things to see",
+        "words": lw._even_words_for_line("A hundred thousand things to see", 127.22, 131.56),
+        "_simul_counters": ["Hold your breath"], "_from_simul_timestamp": True,
+    }]
+    zdc_out, zdc_pairs = lduet._expand_and_align_duet_counterpoint(zdc_in, 150.0, 0.0, lambda *_a: None, title_hint="Mena Massoud, Naomi Scott")
+    assert zdc_pairs == 1 and len(zdc_out) == 2 and zdc_out[1]["text"] == "Hold your breath" and zdc_out[1].get("duet_track") == "counter", f"Counter dropped: {zdc_out}"
+    # Line Metadata Preservation Invariant: M2h & M2j (`_align_single_local` / `_rescue_drifted_repeated_choruses`)
+    # MUST preserve `_simul_counters` & `_from_simul_timestamp` when rescuing a line before M4 duet expansion!
+    lw_src = (BACKEND / "lyrics_worker.py").read_text(encoding="utf-8")
+    assert "**ln_obj," in lw_src and "**tgt_sub[m]," in lw_src, "Line metadata preservation (**ln_obj / **tgt_sub[m]) missing in M2h/M2j!"
+    vh_lines = [
+        {"start": 0.0, "end": 3.0, "text": "line one sung here", "words": lw._even_words_for_line("line one sung here", 0.0, 3.0)},
+        {"start": 3.2, "end": 6.2, "text": "line two sung here", "words": lw._even_words_for_line("line two sung here", 3.2, 6.2)},
+        {"start": 6.4, "end": 9.4, "text": "line three sung here", "words": lw._even_words_for_line("line three sung here", 6.4, 9.4)},
+        {"start": 9.6, "end": 12.6, "text": "line four sung here", "words": lw._even_words_for_line("line four sung here", 9.6, 12.6)},
+        {"start": 15.2, "end": 17.0, "text": "A hundred thousand things to see", "words": lw._even_words_for_line("A hundred thousand things to see", 15.2, 17.0), "_simul_counters": ["Hold your breath"], "_from_simul_timestamp": True},
+        {"start": 17.2, "end": 20.2, "text": "line six sung here", "words": lw._even_words_for_line("line six sung here", 17.2, 20.2)},
+    ]
+    vh_db = np.full(1100, -15.0, dtype=np.float32)
+    vh_v = np.full(1100, 0.90, dtype=np.float32)
+    vh_res, vh_cnt = lw._rescue_uncovered_voiced_holes(
+        vh_lines, 22.0, vh_db, -40.0, vh_v,
+        lambda _i, ln_o, ws, we: ({**ln_o, "start": round(ws, 2), "end": round(we, 2), "words": lw._even_words_for_line(ln_o["text"], ws, we)}, 0.45),
+    )
+    assert vh_cnt >= 1 and vh_res[4].get("_simul_counters") == ["Hold your breath"] and vh_res[4].get("_from_simul_timestamp") is True, f"M2j stripped _simul_counters: {vh_res[4]}"
+
+    # Monophonic Periodicity Exclusion: clean single-voice high belt (ap=0.04, pf=0.50) MUST NOT become 'all',
+    # while genuine polyphonic unison (ap=0.24, pf=0.50) MUST stay 'all'!
+    ap_lines = [{"start": 2.0 + k * 3.0, "end": 4.5 + k * 3.0, "text": "test duet lyric line", "words": []} for k in range(24)]
+    ap_embs = {}
+    ap_f0s = {}
+    ap_vals = {}
+    for k in range(24):
+        if k < 10:
+            if k == 5:
+                # Simulated Aladdin soaring high-belt solo: embedding drifts halfway toward female, BUT waveform is monophonic (ap=0.04)!
+                v = 0.52 * u0 + 0.48 * u1
+                ap_f0s[k] = 225.0
+                ap_vals[k] = 0.04
+            else:
+                v = u0 + 0.06 * rng_cs.standard_normal(dim_cs) / np.sqrt(dim_cs)
+                ap_f0s[k] = 160.0 + 18.0 * float(np.sin(k))
+                ap_vals[k] = 0.045
+        elif k < 20:
+            v = u1 + 0.06 * rng_cs.standard_normal(dim_cs) / np.sqrt(dim_cs)
+            ap_f0s[k] = 360.0 + 35.0 * float(np.sin(k))
+            ap_vals[k] = 0.025
+        else:
+            # Genuine 2-voice polyphonic unison chorus (ap=0.24!)
+            v = 0.50 * u0 + 0.50 * u1
+            ap_f0s[k] = 280.0
+            ap_vals[k] = 0.24
+        ap_embs[k] = (v / (float(np.linalg.norm(v)) + 1e-12)).astype(np.float32)
+
+    orig_ap = ld._estimate_segment_aperiodicity
+    try:
+        ld._get_campplus_speaker_session = lambda: ("mock", "in", "out")
+        ld._extract_campplus_embedding = lambda _s, _a, st, _et: ap_embs.get(int(round((st - 2.0) / 3.0)))
+        ld._estimate_segment_pitch_hz = lambda _a, st, _et: ap_f0s.get(int(round((st - 2.0) / 3.0)), 200.0)
+        ld._estimate_segment_chest_ratio = lambda _a, st, _et: 0.35 if int(round((st - 2.0) / 3.0)) < 10 else 0.03
+        ld._estimate_segment_aperiodicity = lambda _a, st, _et: ap_vals.get(int(round((st - 2.0) / 3.0)))
+        res_ap = ld._infer_untagged_duet_speakers_with_campplus(ap_lines, dummy_a, strict_acoustic_only=False)
+    finally:
+        ld._get_campplus_speaker_session = orig_gs
+        ld._extract_campplus_embedding = orig_ee
+        ld._estimate_segment_pitch_hz = orig_f0
+        ld._estimate_segment_chest_ratio = orig_ch
+        ld._estimate_segment_aperiodicity = orig_ap
+    assert res_ap is not None, "Monophonic guard test duet returned None!"
+    assert res_ap[5].get("speaker") == "male", f"Monophonic male high belt MUST stay 'male', NOT 'all': {res_ap[5]}"
+    assert all(res_ap[k].get("speaker") == "all" for k in range(20, 24)), f"True polyphonic chorus MUST stay 'all': {res_ap[20:]}"
+    print("[PASS] Universal duet counterpoint, cross-sentence overlap, cross-sex register, musical CC & monophonic all-guard invariants")
 
 
 def main() -> int:

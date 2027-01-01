@@ -612,7 +612,10 @@ def _clean_inline_lyric_markup(text: str, strip_unmatched: bool = True) -> str:
     if any(b in s for b in "[【(（"):
         s = _CC_STAGE_CUE_RE.sub(" ", s)
         s = _LANG_OR_VOCAL_TAG_RE.sub(" ", s)
-    s = re.sub(r"^[♪♫♬♩\s]+|[♪♫♬♩\s]+$", "", s)
+        # Strip YouTube CC accessibility speaker brackets preceding a music-note marker
+        # (e.g. '[Aladdin] ♪ Now I'm...', '[Jasmine] ♪ Soaring...', '[together] ♪ Feeling ♪')
+        s = re.sub(r"^\s*\[[^\[\]]{1,28}\]\s*(?=[♪♫♬♩🎵🎶])", "", s)
+    s = re.sub(r"[♪♫♬♩🎵🎶]+", " ", s)
     if strip_unmatched:
         s = _strip_unmatched_brackets_on_line(s)
     s = _strip_lyric_question_marks(s)

@@ -454,8 +454,10 @@ def _expand_and_align_duet_counterpoint(
                         continue
                     syl_b0 = estimate_syllable_units(INLINE_SPEAKER_TAG_RE.sub("", cnt_t0))
                     gap_after = nxt_b0 - seq_cursor
+                    from_sim_ts = bool(ln.get("_from_simul_timestamp"))
+                    min_seq_gap = max(1.65, 0.22 * syl_b0) if from_sim_ts else max(1.10, 0.14 * syl_b0)
                     is_seq_gap = False
-                    if gap_after >= max(1.10, 0.14 * syl_b0) and db20 is not None and len(db20) > 0:
+                    if gap_after >= min_seq_gap and db20 is not None and len(db20) > 0:
                         fg0 = max(0, int((seq_cursor + 0.10) / 0.02))
                         fg1 = min(len(db20), int((nxt_b0 - 0.08) / 0.02))
                         if fg1 > fg0 + 10:
@@ -475,14 +477,18 @@ def _expand_and_align_duet_counterpoint(
                     n_b0 = len(_tokenize_line_for_ctc(cnt_t0))
                     norm_cb0 = _norm_lyrics_cmp(INLINE_SPEAKER_TAG_RE.sub("", cnt_t0))
                     is_tail_e0 = len(norm_cb0) >= 4 and len(norm_la0) > len(norm_cb0) and norm_la0.endswith(norm_cb0)
-                    if not is_tail_e0 and (n_b0 / max(1, n_a0)) >= 0.72:
+                    is_exact_echo0 = from_sim_ts and bool(norm_cb0) and norm_cb0 == norm_la0
+                    if is_exact_echo0:
+                        # Staggered identical-lyric canon echo ('A whole new world' -> 'A whole new world')
+                        bs_win = max(prev_end, la_s0 + 0.25 * max(0.4, la_e0 - la_s0))
+                    elif from_sim_ts or (not is_tail_e0 and (n_b0 / max(1, n_a0)) >= 0.72):
                         bs_win = max(prev_end, la_s0 - 0.05)
                     else:
                         tail_i0 = max(0, n_a0 - n_b0)
                         bs_win = max(prev_end, float(base_ws_a[tail_i0]["start"]) - 0.15)
                         if (la_e0 + 0.15) - bs_win < 0.35:
                             bs_win = max(prev_end, la_e0 - 0.50)
-                    be_win = min(nxt_b0, la_e0 + 0.18)
+                    be_win = min(nxt_b0, la_e0 + (0.30 if from_sim_ts else 0.18))
                     res_sm = align_text_fn(cnt_t0, bs_win, be_win, be_win)
                     if res_sm is not None:
                         wb_sm = _attach_ctc_speaker_anchors(cnt_t0, res_sm[0], min_start=la_s0)
@@ -494,7 +500,22 @@ def _expand_and_align_duet_counterpoint(
                             "text": cnt_t0,
                             "words": wb_sm,
                             "duet_track": "counter",
-                            "_from_paren_counter": True,
+                            "_from_paren_counter": not from_sim_ts,
+                        })
+                    elif from_sim_ts:
+                        # Zero-Dropped-Counter Invariant: when a human caption explicitly places a simultaneous
+                        # counter vocal inside [la_s0, la_e0] but loud lead singing masks its phonemes from CTC,
+                        # NEVER drop the singer's lyrics — fall back to clean bar-aligned proportional words!
+                        bs_fb = round(max(la_s0, bs_win), 2)
+                        be_fb = round(min(be_win, max(bs_fb + 0.35, la_e0)), 2)
+                        wb_fb = _even_words_for_line(cnt_t0, bs_fb, be_fb)
+                        emitted_sim.append({
+                            "start": bs_fb,
+                            "end": be_fb,
+                            "text": cnt_t0,
+                            "words": wb_fb,
+                            "duet_track": "counter",
+                            "_from_paren_counter": False,
                         })
                 if emitted_sim:
                     final_lines.append({"start": la_s0, "end": la_e0, "text": txt, "words": wa0, "duet_track": "lead"})
